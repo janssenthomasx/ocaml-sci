@@ -9588,7 +9588,13 @@ let test_slabob_rattle () =
      let t = \"hello\".span(1, 4); \
      return (*v.at(2) + *arr.at(2) + t.len() as i64 - 12) as i32; }"
     42;
-  expect_sla_error "slabob builtin trait mut ref return call frozen"
+  (* slabob r8a: at_mut/far_mut on Vec/array/slice inlines
+     to the element place borrow in mono, so no &mut return
+     value exists and the &mut-return freeze is not
+     triggered (bob has 310 such calls); a user struct's
+     at_mut and the trait/impl declaration stay frozen
+     (see the impl-declaration case above). *)
+  expect_run "slabob builtin trait at_mut place inline exit42"
     "@rattle_compat; \
      pub trait AtMut<T> { fn at_mut(&mut self, i: usize) -> &mut T; } \
      impl<T> AtMut<T> for Vec<T> { \
@@ -9596,8 +9602,10 @@ let test_slabob_rattle () =
          match self.get_mut(i) { Some(x) => x, \
            None => panic!(\"oob\") } } } \
      fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
-     v.push(1); *v.at_mut(0) = 42; return v[0] as i32; }"
-    "&mut return values are frozen";
+     v.push(1); v.push(2); *v.at_mut(0) = 40; \
+     let c = v.at_mut(1); *c = 2; \
+     return (v[0] + v[1]) as i32; }"
+    42;
   expect_run "slabob get range and get value option exit42"
     "@rattle_compat; \
      fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
@@ -10546,6 +10554,113 @@ let test_slabob_rattle () =
        let m = Model { links: Vec::new() }; \
        m.links.push((1, p)); \
        return (m.links[0].1.id + 2) as i32; }"
+    42;
+
+  (* slabob r8a io wall: std::io/fs modelling and the
+     combinator/inference surface bob's whole program
+     needed past cli.rt:439. *)
+  expect_run "slabob r8a io file roundtrip exit42"
+    "@rattle_compat; use std::io::{Read, Write}; \\
+     fn opened(path: &str, write: bool) -> std::io::Result<std::fs::File> { \\
+       std::fs::OpenOptions::new().read(!write).write(write) \\
+         .create(write).truncate(write).open(path) } \\
+     fn main() -> i32 { \\
+       let path = \"/tmp/slabob_r8a_io_test.txt\"; \\
+       let mut data: Vec<u8> = Vec::new(); \\
+       data.push(104); data.push(105); data.push(33); \\
+       let w = opened(path, true) \\
+         .and_then(|mut f| f.write_all(&data)) \\
+         .map_err(|e| e.raw_os_error().unwrap_or(0)); \\
+       let mut back: Vec<u8> = Vec::new(); \\
+       let r = opened(path, false) \\
+         .and_then(|mut f| f.read_to_end(&mut back)) \\
+         .map_err(|e| e.raw_os_error().unwrap_or(0)); \\
+       return match (w, r) { \\
+         (Ok(_), Ok(n)) => \\
+           if n == 3 && back[0] == 104 && back[2] == 33 \\
+           { 42 } else { 1 }, \\
+         _ => 2 }; }"
+    42;
+  expect_run "slabob r8a io open enoent raw_os_error exit42"
+    "@rattle_compat; use std::io::Write; \\
+     fn main() -> i32 { \\
+       let _ = std::io::Write::write_all( \\
+         &mut std::io::stdout(), \"hi\".as_bytes()); \\
+       return match std::fs::OpenOptions::new().read(true) \\
+           .open(\"/tmp/slabob_r8a_no_such_file_xyz\") { \\
+         Ok(_) => 1, \\
+         Err(e) => match e.raw_os_error() { \\
+           Some(2) => 42, _ => 3 } }; }"
+    42;
+  expect_run "slabob r8a result option combinators exit42"
+    "@rattle_compat; \\
+     fn inc(x: i64) -> Result<i64, i64> { Ok(x + 1) } \\
+     fn main() -> i32 { \\
+       let r: Result<i64, i64> = Ok(40); \\
+       let a = r.and_then(inc).map(|x| x + 1) \\
+         .map_err(|e| e + 100).unwrap_or(0); \\
+       let o: Option<i64> = Some(1); \\
+       let b = o.as_ref().map(|x| *x).unwrap_or(0); \\
+       let mut o2: Option<i64> = Some(0); \\
+       if let Some(p) = o2.as_mut() { *p = 0; } \\
+       let c = o2.ok_or(9).unwrap_or(0); \\
+       let d = o.map_or(0, |x| x - 1); \\
+       let e = o.and(Some(0)).or(Some(0)).unwrap_or(9); \\
+       return (a + b + c + d + e - 1) as i32; }"
+    42;
+  expect_run "slabob r8a alias mem cell exit42"
+    "@rattle_compat; use core::cell::Cell; \\
+     type Words = Vec<i64>; type Fail = Words; \\
+     fn main() -> i32 { \\
+       let mut v: Fail = Vec::new(); v.push(40); \\
+       let old = std::mem::replace(&mut v, Vec::new()); \\
+       let mut w: Words = Vec::new(); w.push(1); \\
+       std::mem::swap(&mut v, &mut w); \\
+       let taken = std::mem::take(&mut w); \\
+       let c: Cell<i64> = Cell::new(1); \\
+       c.set(c.get() + taken.len() as i64); \\
+       return (old[0] + v[0] + c.take() - 1) as i32; }"
+    42;
+  expect_run "slabob r8a room expected tuple zip rev exit42"
+    "@rattle_compat; \\
+     trait Put<T> { fn put(&mut self, v: T); } \\
+     impl<T> Put<T> for Vec<T> { \\
+       fn put(&mut self, v: T) { self.push(v); } } \\
+     fn room<T>(n: usize) -> Vec<T> { Vec::new() } \\
+     fn main() -> i32 { \\
+       let mut r = room(3); r.put(40); r.put(1); \\
+       let (mut a, mut b) = (0, 0); (a, b) = (r[0], r[1]); \\
+       let mut s = 0; \\
+       for (x, y) in r.iter().zip(r.iter()) { s = s + *x - *y; } \\
+       let mut t = 0; \\
+       for v in r.iter().rev() { t = t + *v; } \\
+       let m = (1.0, usize::MAX); \\
+       let u = if m.1 == usize::MAX { 1 } else { 0 }; \\
+       let mut ls; ls = r; \\
+       return (a + b + s + t + u + ls.len() as i64 - 41) as i32; }"
+    42;
+  expect_run "slabob r8a std misc from_utf8 string push exit42"
+    "@rattle_compat; \\
+     fn main() -> i32 { \\
+       let cores = match std::thread::available_parallelism() { \\
+         Ok(n) => n.get(), Err(_) => 0 }; \\
+       let t0 = std::time::Instant::now(); \\
+       std::thread::sleep(std::time::Duration::from_millis(1)); \\
+       let ms = t0.elapsed().as_millis(); \\
+       let mut s = String::new(); s.push('h'); s.push_str(\"i\"); \\
+       let good = match std::str::from_utf8(s.as_bytes()) { \\
+         Ok(t) => t.len(), Err(_) => 0 }; \\
+       let mut bad: Vec<u8> = Vec::new(); bad.push(255); \\
+       let badn = match std::str::from_utf8(&bad) { \\
+         Ok(_) => 0, Err(e) => e.valid_up_to() + 1 }; \\
+       return if cores >= 1 && ms >= 0 && good == 2 && badn == 1 \\
+         { 42 } else { 1 }; }"
+    42;
+  expect_run "slabob r8a unit struct value exit42"
+    "@rattle_compat; struct Sep; \\
+     trait Piece { fn val(&self) -> i64; } \\
+     impl Piece for Sep { fn val(&self) -> i64 { 42 } } \\
+     fn main() -> i32 { return Sep.val() as i32; }"
     42;
   let warns_of src =
     ignore (Sla_frontend.compile_to_sa src);

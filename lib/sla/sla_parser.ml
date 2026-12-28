@@ -937,7 +937,47 @@ and parse_ty_primary ?(sugar_ok = true) st =
         then String.concat "::" path
         else name
       in
-      if name = "MaybeNan"
+      if
+        st.rattle_compat
+        && (path = [ "std"; "io"; "Result" ]
+            || path = [ "io"; "Result" ])
+      then begin
+        (* slabob r8a: [std::io::Result<T>] is the one-argument
+           alias for [Result<T, std::io::Error>] (bob cli.rt
+           [opened]); the error payload is the generated
+           [__SlaIoError] struct injected by Sla_async.  Plain
+           SLA keeps the exact-two-arguments rejection. *)
+        expect_sym st Sla_lexer.Less_than "'<' after io::Result";
+        let elem = parse_ty ~sugar_ok st in
+        expect_gt st "io::Result element type";
+        Generic_ty ("Result", [ elem; Struct_ty "__SlaIoError" ])
+      end else if
+        st.rattle_compat
+        && (match path with
+            | [ "std"; "io"; _ ] | [ "io"; _ ]
+            | [ "std"; "fs"; _ ] ->
+                true
+            | _ -> false)
+        && List.mem name
+             [ "Error"; "ErrorKind"; "Stdin"; "Stdout"; "Stderr";
+               "File"; "OpenOptions" ]
+      then
+        (* slabob r8a: modelled std io/fs handle types read as
+           the generated [__SlaIo*] structs/enum (Sla_async
+           injects the declarations and method impls); the
+           qualified path is what distinguishes them from a
+           user type of the same last segment. *)
+        if name = "ErrorKind" then Enum_ty "__SlaIoErrorKind"
+        else Struct_ty ("__SlaIo" ^ name)
+      else if
+        st.rattle_compat
+        && (path = [ "std"; "time"; "Instant" ]
+            || path = [ "std"; "time"; "Duration" ]
+            || path = [ "std"; "num"; "NonZeroUsize" ])
+      then
+        (* slabob r8a: modelled std time/num value types. *)
+        Struct_ty ("__Sla" ^ name)
+      else if name = "MaybeNan"
          && not (Hashtbl.mem st.struct_names name)
          && not (Hashtbl.mem st.enum_names name)
       then begin
@@ -1953,15 +1993,30 @@ and parse_postfix st =
     | Sla_lexer.Symbol Sla_lexer.Question_dot ->
         let sp = span st in
         advance st;
-        (match kind st with
-         | Sla_lexer.Symbol Sla_lexer.L_bracket ->
-             advance st;
-             opt_step sp (parse_bracket_step sp)
-         | Sla_lexer.Symbol Sla_lexer.L_paren ->
-             let args = parse_call_args () in
-             opt_step sp (fun base ->
-                 { edesc = Apply (base, args); espan = sp })
-         | _ -> opt_step sp (parse_dot_step sp))
+        if Sla_error.is_rattle_compat () && absorb = None then
+          (* slabob r8a: Rattle [e?.m()] is try-then-method
+             ([count_of(..)?.max(k)]), not optional chaining *)
+          let try_e = { edesc = Try e; espan = sp } in
+          (match kind st with
+           | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+               advance st;
+               loop (parse_bracket_step sp try_e) None
+           | Sla_lexer.Symbol Sla_lexer.L_paren ->
+               let args = parse_call_args () in
+               loop
+                 { edesc = Apply (try_e, args); espan = sp }
+                 None
+           | _ -> loop (parse_dot_step sp try_e) None)
+        else
+          (match kind st with
+           | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+               advance st;
+               opt_step sp (parse_bracket_step sp)
+           | Sla_lexer.Symbol Sla_lexer.L_paren ->
+               let args = parse_call_args () in
+               opt_step sp (fun base ->
+                   { edesc = Apply (base, args); espan = sp })
+           | _ -> opt_step sp (parse_dot_step sp))
     | Sla_lexer.Symbol Sla_lexer.L_bracket ->
         let sp = span st in
         advance st;
@@ -3669,7 +3724,65 @@ and desugar_ext_match sp scrut arms fallback =
    index; nested tuple places recurse, [_] places skip. *)
 and tuple_assign_stmts sp targets value =
   let counter = ref 0 in
+  (* slabob r8a: a tuple-literal value whose elements do
+     not read any target root assigns elementwise directly
+     (each element then sees its place type; a heterogeneous
+     tuple temporary has no array type).  Swaps and other
+     aliasing shapes keep the evaluate-once temporary. *)
+  let rec root_of (e : expr) =
+    match e.edesc with
+    | Ident n -> Some n
+    | Field (b, _) | Index (b, _) | Deref b -> root_of b
+    | _ -> None
+  in
+  let rec idents_of (e : expr) acc =
+    match e.edesc with
+    | Ident n -> n :: acc
+    | Field (b, _) | Deref b | Ref b | Ref_mut b | Borrow b
+    | Unary (_, b) | Cast (b, _) | Try b ->
+        idents_of b acc
+    | Index (a, b) | Binary (_, a, b) ->
+        idents_of a (idents_of b acc)
+    | Call (_, args) | Method_call (_, _, args)
+    | Assoc_call (_, _, args) | Array_lit args ->
+        List.fold_left (fun acc a -> idents_of a acc) acc args
+    | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ -> acc
+    | _ -> "\x00unknown" :: acc
+  in
   let rec go targets value =
+    match value.edesc with
+    | Array_lit elems
+      when List.length elems = List.length targets
+           && (let roots =
+                 List.filter_map root_of targets
+               in
+               let used =
+                 List.fold_left
+                   (fun acc el -> idents_of el acc)
+                   [] elems
+               in
+               (not (List.mem "\x00unknown" used))
+               && List.for_all
+                    (fun r -> not (List.mem r used))
+                    roots) ->
+        List.concat
+          (List.map2
+             (fun target elem ->
+                match target.edesc with
+                | Ident "_" -> []
+                | Ident _ | Field _ | Index _ | Deref _ ->
+                    [ { sdesc =
+                          Place_assign (target, None, elem);
+                        sspan = sp } ]
+                | Array_lit nested -> go nested elem
+                | _ ->
+                    Sla_error.error sp
+                      "tuple assignment target must be a \
+                       variable, a field path, an array \
+                       index, _ or a nested tuple of those")
+             targets elems)
+    | _ -> go_tmp targets value
+  and go_tmp targets value =
     incr counter;
     let tmp =
       Printf.sprintf "__sla_tassign%d_%d" sp.Sla_error.start
@@ -3830,7 +3943,18 @@ and parse_pattern st =
            let segs = List.rev !segs in
            let (name, variant) =
              match List.rev segs with
-             | v :: rest -> (String.concat "::" (List.rev rest), v)
+             | v :: rest ->
+                 let ename = String.concat "::" (List.rev rest) in
+                 (* slabob r8a: [std::io::ErrorKind::InvalidData]
+                    pattern (bob text.rt) is the generated
+                    [__SlaIoErrorKind] enum. *)
+                 ( (if
+                      st.rattle_compat
+                      && (ename = "std::io::ErrorKind"
+                          || ename = "io::ErrorKind")
+                    then "__SlaIoErrorKind"
+                    else ename),
+                   v )
              | [] -> assert false
            in
            let bindings =
@@ -4896,6 +5020,11 @@ and parse_let st =
               { edesc = String_lit ""; espan = sp }
           | Some (Vec_ty _) ->
               { edesc = Assoc_call ("Vec", "new", []); espan = sp }
+          | None ->
+              (* slabob r8a: unannotated uninitialized let
+                 ([let mut ls;] in lang.rt sketch) takes its
+                 type from later assignments in mono *)
+              { edesc = Call ("__sla_uninit", []); espan = sp }
           | _ -> { edesc = Int_lit ("0", None); espan = sp }
         in
         [ { sdesc = Let (name, ann, zero); sspan = sp } ]
@@ -5213,26 +5342,99 @@ and parse_for st =
         | Method_call (recv, "iter_mut", []) -> unwrap true recv
         | _ -> (mut_elem, e)
       in
-      let (mut_elem, coll) = unwrap false lo in
+      (* slabob r8a: [for v in coll.iter().rev()] indexes
+         from the end; the binder is [&elem] as written *)
+      let (rev_iter, lo) =
+        match lo.edesc with
+        | Method_call (inner, "rev", []) -> (true, inner)
+        | _ -> (false, lo)
+      in
+      (* slabob r8a: [for (a, b) in x.zip(y)] desugars to
+         the index loop over the shorter collection, each
+         binder reading its own collection element (with
+         [iter_mut] yielding [&mut elem] as usual). *)
+      let zip =
+        match lo.edesc with
+        | Method_call (inner, "zip", [ other ]) ->
+            Some (unwrap false inner, unwrap false other)
+        | _ -> None
+      in
+      let (mut_elem, coll) =
+        match zip with
+        | Some ((m, c), _) -> (m, c)
+        | None -> unwrap false lo
+      in
       let idx = Printf.sprintf "__for_idx_%d" sp.start in
-      let (pre, coll_expr) =
+      let bind_coll suffix coll =
         match coll.edesc with
         | Ident _ | Field _ | Index _ -> ([], coll)
         | _ ->
-            let cname = Printf.sprintf "__for_coll_%d" sp.start in
+            let cname =
+              Printf.sprintf "__for_coll%s_%d" suffix sp.start
+            in
             ( [ { sdesc = Let (cname, None, coll); sspan = sp } ],
               { edesc = Ident cname; espan = sp } )
       in
+      let (pre, coll_expr) = bind_coll "" coll in
+      let (pre2, coll2_expr, mut2) =
+        match zip with
+        | Some (_, (m2, c2)) ->
+            let (p2, e2) = bind_coll "2" c2 in
+            (p2, Some e2, m2)
+        | None -> ([], None, false)
+      in
+      let pre = pre @ pre2 in
       let elem_expr =
-        { edesc =
-            Index (coll_expr, { edesc = Ident idx; espan = sp });
-          espan = sp }
+        let index =
+          if rev_iter then
+            { edesc =
+                Binary
+                  ( Sub,
+                    { edesc =
+                        Binary
+                          ( Sub,
+                            { edesc =
+                                Method_call
+                                  (coll_expr, "len", []);
+                              espan = sp },
+                            { edesc = Int_lit ("1", None);
+                              espan = sp } );
+                      espan = sp },
+                    { edesc = Ident idx; espan = sp } );
+              espan = sp }
+          else { edesc = Ident idx; espan = sp }
+        in
+        { edesc = Index (coll_expr, index); espan = sp }
       in
       let elem_value =
         if mut_elem then { edesc = Ref_mut elem_expr; espan = sp }
+        else if rev_iter then
+          { edesc = Ref elem_expr; espan = sp }
         else elem_expr
       in
       let bind_stmts =
+        match (zip, coll2_expr, binder) with
+        | Some _, Some coll2, BTuple [ ba; bb ] ->
+            let elem2 =
+              { edesc =
+                  Index
+                    ( coll2,
+                      { edesc = Ident idx; espan = sp } );
+                espan = sp }
+            in
+            let elem2_value =
+              if mut2 then
+                { edesc = Ref_mut elem2; espan = sp }
+              else elem2
+            in
+            destructure_stmts sp ~immutable:false ba elem_value
+            @ destructure_stmts sp ~immutable:false bb
+                elem2_value
+        | Some _, _, _ ->
+            err st
+              "zip() iteration takes a tuple binder in the \
+               sla subset (for (a, b) in x.zip(y))"
+        | _ ->
         if enumerate then
           match binder with
           | BTuple [ index_binder; elem_binder ] ->
@@ -5253,8 +5455,29 @@ and parse_for st =
             For
               ( idx,
                 { edesc = Int_lit ("0", None); espan = sp },
-                { edesc = Method_call (coll_expr, "len", []);
-                  espan = sp },
+                (match coll2_expr with
+                 | Some coll2 ->
+                     let len_of c =
+                       { edesc = Method_call (c, "len", []);
+                         espan = sp }
+                     in
+                     { edesc =
+                         If_expr
+                           ( { edesc =
+                                 Binary
+                                   ( Lt, len_of coll_expr,
+                                     len_of coll2 );
+                               espan = sp },
+                             { stmts = [];
+                               tail = Some (len_of coll_expr) },
+                             Some
+                               { stmts = [];
+                                 tail = Some (len_of coll2) } );
+                       espan = sp }
+                 | None ->
+                     { edesc =
+                         Method_call (coll_expr, "len", []);
+                       espan = sp }),
                 { stmts = bind_stmts @ body.stmts; tail = body.tail } );
           sspan = sp }
       in
@@ -5516,11 +5739,14 @@ let parse_struct_decl st =
       (* face8 opaque struct ([struct S;] / [struct S<T>;],
          referee is_opaque): external layout, no fields; only
          [*S] / [ptr] handles may travel (mono rejects
-         by-value use, construction and field access). *)
+         by-value use, construction and field access).
+         Slabob r8a: in rattle mode [struct Sep;] is a Rust
+         unit struct (zero-sized value, impls attach), not
+         an FFI opaque handle. *)
       advance st;
       Struct
-        { sname; stparams; sfields = []; sopaque = true;
-          sspan = sp }
+        { sname; stparams; sfields = [];
+          sopaque = not st.rattle_compat; sspan = sp }
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
       (* slabob P0-B: tuple struct [struct S(pub T, U);]
          (Rattle/Rust form).  Fields are named ["0"], ["1"],
@@ -6016,9 +6242,21 @@ let parse_trait_path st =
      ([crate::conv::Strict] trait, [crate::mesh::Mesh] impl
      target) for the whole-program module resolver; plain
      SLA keeps the last-segment reading. *)
-  if st.rattle_compat && List.length segs > 1 && List.hd segs <> "std"
-  then String.concat "::" segs
-  else List.hd (List.rev segs)
+  match segs with
+  | [ "std"; ("io" | "fs"); name ]
+    when st.rattle_compat
+         && List.mem name
+              [ "Error"; "ErrorKind"; "Stdin"; "Stdout"; "Stderr";
+                "File"; "OpenOptions" ] ->
+      (* slabob r8a: impl target [std::fs::File] is the
+         generated handle struct, as in type position. *)
+      "__SlaIo" ^ name
+  | _ ->
+      if
+        st.rattle_compat && List.length segs > 1
+        && List.hd segs <> "std"
+      then String.concat "::" segs
+      else List.hd (List.rev segs)
 
 (* slabob P0-E: an associated const in an impl/trait body,
    [[pub] const NAME: Ty = expr;], desugars to a receiverless
@@ -6120,6 +6358,14 @@ let parse_impl_decl st =
              ( (if mut then "__SlabobBuiltin_RefMut"
                 else "__SlabobBuiltin_Ref"),
                [ (if !name = "String" then Struct_ty "String"
+                  else if
+                    (* slabob r8a: [impl Piece for
+                       &std::io::Error] targets the generated
+                       error struct. *)
+                    st.rattle_compat
+                    && (!name = "std::io::Error"
+                        || !name = "io::Error")
+                  then Struct_ty "__SlaIoError"
                   else
                     match prim_of_name !name with
                     | Some t -> Prim t
@@ -6959,6 +7205,45 @@ let parse_derive_decl st =
    their written names; Sla_rattle_mod resolves them
    against the module scope in whole-program builds, and
    in single-module feed they resolve flat as before. *)
+(* Slabob r8a: [type Name<T> = RHS;] parses for real; the
+   monomorphizer expands resolvable aliases. *)
+let parse_type_alias_decl st : decl =
+  let aspan = span st in
+  expect_kw st "type";
+  let aname = expect_ident st "a type alias name" in
+  let atparams = parse_tparams st in
+  (* where-clause bounds are dropped like tparam bounds *)
+  if accept_kw st "where" then begin
+    let depth = ref 0 in
+    let rec go () =
+      match kind st with
+      | Sla_lexer.Symbol Sla_lexer.Equal when !depth = 0 -> ()
+      | Sla_lexer.Symbol
+          (Sla_lexer.Less_than | Sla_lexer.L_paren
+          | Sla_lexer.L_bracket) ->
+          incr depth; advance st; go ()
+      | Sla_lexer.Symbol
+          (Sla_lexer.Greater_than | Sla_lexer.R_paren
+          | Sla_lexer.R_bracket) ->
+          decr depth; advance st; go ()
+      | Sla_lexer.Eof -> err st "unterminated type alias"
+      | _ -> advance st; go ()
+    in
+    go ()
+  end;
+  expect_sym st Sla_lexer.Equal "'=' in a type alias";
+  let saved = st.tparams in
+  st.tparams <- atparams @ saved;
+  let arhs =
+    try parse_ty st
+    with e ->
+      st.tparams <- saved;
+      raise e
+  in
+  st.tparams <- saved;
+  expect_sym st Sla_lexer.Semicolon "';' after a type alias";
+  Type_alias { aname; atparams; arhs; aspan }
+
 let rec parse_mod_decl st prefix : decl list =
   expect_kw st "mod";
   let name = expect_ident st "a module name" in
@@ -7006,6 +7291,8 @@ let rec parse_mod_decl st prefix : decl list =
     | Enum ed -> Enum { ed with ename = prefix ^ "__" ^ ed.ename }
     | Const cd -> Const { cd with cname = prefix ^ "__" ^ cd.cname }
     | Macro md -> Macro { md with mname = prefix ^ "__" ^ md.mname }
+    | Type_alias ad ->
+        Type_alias { ad with aname = prefix ^ "__" ^ ad.aname }
     | Impl im ->
         if
           starts_with "__BtTrait_" im.itype
@@ -7038,10 +7325,11 @@ let rec parse_mod_decl st prefix : decl list =
     | Sla_lexer.Ident "use" -> skip_to_semi "use"; loop ()
     | Sla_lexer.Keyword "pub" when peek1 () = Sla_lexer.Ident "use" ->
         skip_to_semi "pub use"; loop ()
-    | Sla_lexer.Keyword "type" -> skip_to_semi "type alias"; loop ()
+    | Sla_lexer.Keyword "type" ->
+        add [ parse_type_alias_decl st ]; loop ()
     | Sla_lexer.Keyword "pub"
       when peek1 () = Sla_lexer.Keyword "type" ->
-        skip_to_semi "type alias"; loop ()
+        advance st; add [ parse_type_alias_decl st ]; loop ()
     | Sla_lexer.Ident "static" -> skip_to_semi "static"; loop ()
     | Sla_lexer.Keyword "pub"
       when peek1 () = Sla_lexer.Ident "static" ->
@@ -7859,9 +8147,7 @@ let rec parse_decl st : decl list =
                 [ Func f ]
             | _ -> [ parse_const_decl st ])
        | Sla_lexer.Keyword "macro" ->  [parse_macro_decl st]
-       | Sla_lexer.Keyword "type" ->
-           skip_recorded_decl st "type alias";
-           parse_decl st
+       | Sla_lexer.Keyword "type" -> [ parse_type_alias_decl st ]
        | Sla_lexer.Ident "use" ->
            skip_recorded_decl st "pub use";
            parse_decl st
@@ -7910,9 +8196,7 @@ let rec parse_decl st : decl list =
       parse_inline_rest st
   | Sla_lexer.Ident name when List.mem name st.sublanguages ->
       [parse_shader_decl st]
-  | Sla_lexer.Keyword "type" ->
-      skip_recorded_decl st "type alias";
-      parse_decl st
+  | Sla_lexer.Keyword "type" -> [ parse_type_alias_decl st ]
   | Sla_lexer.Ident "static" ->
       skip_recorded_decl st "static";
       parse_decl st
@@ -8349,7 +8633,7 @@ let desugar_defers (prog : program) : program =
                 i.imethods }
     | Macro m -> Macro { m with mbody = process_block [] m.mbody }
     | Const c -> Const { c with cvalue = process_expr [] c.cvalue }
-    | (Import _ | Struct _ | Enum _ | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _) as d -> d
+    | (Import _ | Struct _ | Enum _ | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ | Type_alias _) as d -> d
   in
   { decls = List.map process_decl prog.decls }
 

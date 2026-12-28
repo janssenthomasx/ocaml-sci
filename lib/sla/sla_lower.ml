@@ -797,7 +797,7 @@ let slabob_prim_of_name = function
   | "i32" -> Some Sa_types.I32
   | "i64" | "int" | "isize" -> Some Sa_types.I64
   | "u8" -> Some Sa_types.U8 | "u16" -> Some Sa_types.U16
-  | "u32" -> Some Sa_types.U32
+  | "u32" | "char" -> Some Sa_types.U32
   | "u64" | "usize" -> Some Sa_types.U64
   | "f32" -> Some Sa_types.F32
   | "f64" | "float" -> Some Sa_types.F64
@@ -3600,6 +3600,10 @@ and opt_closure_result_ty ctx env payload (c : expr) : ty option =
            in
            let env' = (p.cpname, ("", pty, false)) :: env in
            static_ty ctx env' body
+       | [] ->
+           (* slabob r8a: zero-parameter closure
+              ([ok_or_else(|| ...)]). *)
+           static_ty ctx env body
        | _ -> None)
   | Ident name ->
       (match List.assoc_opt name env with
@@ -3706,6 +3710,12 @@ and static_ty ctx env (e : expr) : ty option =
   | Call (("println" | "print" | "eprintln" | "eprint"), _) ->
       Some (Prim Sa_types.Void)
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
+  | Call ("__sla_char_str", _) -> Some (Prim Sa_types.Ptr)
+  | Call ("__sla_from_utf8", _) ->
+      Some
+        (Enum_ty
+           (res_enum_name (Prim Sa_types.Ptr)
+              (Struct_ty "__SlaUtf8Error")))
   | Call ("len", _) -> Some (Prim Sa_types.I32)
   | Call (("__slice_view" | "VEC_AS_SLICE"), [ a ]) ->
       (match static_ty ctx env a with
@@ -4088,11 +4098,52 @@ and static_ty ctx env (e : expr) : ty option =
             | "join" -> Some elem
             | _ -> None)
        | Some (Enum_ty tname) when res_payloads_ty ctx tname <> None ->
-           let (ok_ty, _) = Option.get (res_payloads_ty ctx tname) in
+           let (ok_ty, err_ty) =
+             Option.get (res_payloads_ty ctx tname)
+           in
            (match mname with
             | "is_ok" | "is_err" -> Some (Prim Sa_types.I1)
             | "unwrap" | "unwrap_or" -> Some ok_ty
             | "clone" -> Some (Enum_ty tname)
+            (* slabob r8a: Result combinators (rattle only,
+               mirroring Sla_mono). *)
+            | "expect" | "unwrap_or_else"
+              when Sla_error.is_rattle_compat () ->
+                Some ok_ty
+            | "ok" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (opt_enum_name ok_ty))
+            | "err" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (opt_enum_name err_ty))
+            | "as_ref" when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty
+                     (res_enum_name (Ref_ty ok_ty)
+                        (Ref_ty err_ty)))
+            | "map" when Sla_error.is_rattle_compat () -> (
+                match e.edesc with
+                | Method_call (_, _, [ c ]) -> (
+                    match
+                      opt_closure_result_ty ctx env ok_ty c
+                    with
+                    | Some u ->
+                        Some (Enum_ty (res_enum_name u err_ty))
+                    | None -> None)
+                | _ -> None)
+            | "map_err" when Sla_error.is_rattle_compat () -> (
+                match e.edesc with
+                | Method_call (_, _, [ c ]) -> (
+                    match
+                      opt_closure_result_ty ctx env err_ty c
+                    with
+                    | Some f ->
+                        Some (Enum_ty (res_enum_name ok_ty f))
+                    | None -> None)
+                | _ -> None)
+            | "and_then" when Sla_error.is_rattle_compat () -> (
+                match e.edesc with
+                | Method_call (_, _, [ c ]) ->
+                    opt_closure_result_ty ctx env ok_ty c
+                | _ -> None)
             | _ -> None)
        | Some (Enum_ty tname) when opt_payload_ty ctx tname <> None ->
            let payload = Option.get (opt_payload_ty ctx tname) in
@@ -4117,6 +4168,39 @@ and static_ty ctx env (e : expr) : ty option =
                  | Method_call (_, _, [ c ]) ->
                      opt_closure_result_ty ctx env payload c
                  | _ -> None)
+            (* slabob r8a: Option combinators (rattle only). *)
+            | "expect" when Sla_error.is_rattle_compat () ->
+                Some payload
+            | "as_ref" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (opt_enum_name (Ref_ty payload)))
+            | "as_mut" when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty (opt_enum_name (Mut_ref_ty payload)))
+            | "filter" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty tname)
+            | "ok_or" when Sla_error.is_rattle_compat () -> (
+                match e.edesc with
+                | Method_call (_, _, [ d ]) -> (
+                    match static_ty ctx env d with
+                    | Some err_ty ->
+                        Some
+                          (Enum_ty
+                             (res_enum_name payload err_ty))
+                    | None -> None)
+                | _ -> None)
+            | "ok_or_else" when Sla_error.is_rattle_compat () -> (
+                match e.edesc with
+                | Method_call (_, _, [ c ]) -> (
+                    match
+                      opt_closure_result_ty ctx env
+                        (Prim Sa_types.Void) c
+                    with
+                    | Some err_ty ->
+                        Some
+                          (Enum_ty
+                             (res_enum_name payload err_ty))
+                    | None -> None)
+                | _ -> None)
             | _ -> None)
        | Some (Struct_ty tname) ->
            (match slabob_user_methods ctx tname mname with
@@ -4131,7 +4215,7 @@ and static_ty ctx env (e : expr) : ty option =
        | Some (Refcell_ty elem) ->
            (match mname with
             | "borrow" | "borrow_mut" -> Some (Ref_ty elem)
-            | "get" -> Some elem
+            | "get" | "take" | "replace" | "into_inner" -> Some elem
             | "set" -> Some (Prim Sa_types.Void)
             | _ -> None)
        | Some (Rc_ty (kind, elem)) ->
@@ -4324,6 +4408,20 @@ and static_ty ctx env (e : expr) : ty option =
        | "f64", "to_bits" -> Some (Prim Sa_types.U64)
        | "f32", "to_bits" -> Some (Prim Sa_types.U32)
        | ("Display" | "Debug"), "fmt" -> Some (Prim Sa_types.I32)
+       | "mem", ("replace" | "take") -> (
+           let pointee a =
+             match static_ty ctx env a with
+             | Some (Ref_ty t | Mut_ref_ty t) -> Some t
+             | other -> other
+           in
+           match args with
+           | [ place; x ] -> (
+               match static_ty ctx env x with
+               | Some _ as t -> t
+               | None -> pointee place)
+           | [ place ] -> pointee place
+           | _ -> None)
+       | "mem", ("swap" | "forget") -> Some (Prim Sa_types.Void)
        | _ ->
       match Hashtbl.find_opt ctx.methods (tname, mname) with
        | Some (f, _) -> Some f.ret_ty
@@ -15728,17 +15826,90 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
   let str_coerced = ref false in
   let texts =
   if p.pref then begin
-    let inner =
-      match arg.edesc with
-      | Ref inner | Ref_mut inner -> inner
-      | Ident name when Hashtbl.mem ctx.ref_params name -> arg
-      | _ ->
-          err arg.espan
-            (Printf.sprintf
-               "argument for & parameter '%s' must be a ref \
-                argument (&place) in sla unit 21" p.pname)
-    in
-    [ ref_place_addr ctx env p inner ]
+    match arg.edesc with
+    | Ref inner | Ref_mut inner ->
+        [ ref_place_addr ctx env p inner ]
+    | Ident name when Hashtbl.mem ctx.ref_params name ->
+        [ ref_place_addr ctx env p arg ]
+    | _ when Sla_error.is_rattle_compat () ->
+        (* slabob r8a: Rust auto-ref of a temporary against
+           a [&T] parameter ([opened(OpenOptions::new()
+           .write(true)..., path)], bob cli.rt): materialise
+           the value in a caller home/slot and pass its
+           address; the temporary lives for the call (temp
+           release after it, like a by-value aggregate
+           argument).  Plain SLA keeps the &place rule. *)
+        (match p.pty with
+         | Struct_ty _ | Enum_ty _ ->
+             let (home, ty) = aggregate_home ctx env arg in
+             if ty <> p.pty then
+               err arg.espan
+                 ("argument for '" ^ p.pname ^ "' has type "
+                  ^ ty_name ty ^ ", expected "
+                  ^ ty_name p.pty);
+             note_temp home ty;
+             [ home ]
+         | Vec_ty elem ->
+             let (home, selem) =
+               lower_vec_value ctx env ~expected:elem arg
+             in
+             if Vec_ty selem <> p.pty then
+               err arg.espan
+                 ("argument for '" ^ p.pname
+                  ^ "' has the wrong Vec element type");
+             note_temp home p.pty;
+             [ home ]
+         | Array_ty _ ->
+             let (home, aelem, an) =
+               lower_array_value ctx env arg
+             in
+             if Array_ty (aelem, an) <> p.pty then
+               err arg.espan
+                 ("argument for '" ^ p.pname
+                  ^ "' has the wrong array type");
+             note_temp home p.pty;
+             [ home ]
+         | Prim Sa_types.Ptr ->
+             let (ptr, len) = string_operand ctx env arg in
+             let slot = fresh_reg ctx in
+             emit ctx (slot ^ " = stack_alloc 16");
+             emit ctx
+               ("store " ^ slot ^ "+0, " ^ ptr ^ " as ptr");
+             emit ctx
+               ("store " ^ slot ^ "+8, " ^ len ^ " as u64");
+             [ slot ]
+         | Prim t ->
+             let (opnd, ty) =
+               lower_expr ctx env ~expected:(Some p.pty) arg
+             in
+             let opnd = coerce ctx arg.espan opnd ty p.pty in
+             let slot = fresh_reg ctx in
+             emit ctx (slot ^ " = stack_alloc 8");
+             emit ctx
+               (Printf.sprintf "store %s+0, %s as %s" slot
+                  (operand_text opnd) (prim_name t));
+             [ slot ]
+         | Raw_ptr | Box_ty _ | Refcell_ty _ | Rc_ty _ ->
+             let (opnd, _ty) =
+               lower_expr ctx env ~expected:(Some p.pty) arg
+             in
+             let slot = fresh_reg ctx in
+             emit ctx (slot ^ " = stack_alloc 8");
+             emit ctx
+               ("store " ^ slot ^ "+0, " ^ operand_text opnd
+                ^ " as ptr");
+             [ slot ]
+         | _ ->
+             err arg.espan
+               (Printf.sprintf
+                  "argument for & parameter '%s' must be a \
+                   ref argument (&place) in sla unit 21"
+                  p.pname))
+    | _ ->
+        err arg.espan
+          (Printf.sprintf
+             "argument for & parameter '%s' must be a ref \
+              argument (&place) in sla unit 21" p.pname)
   end else begin
     (match arg.edesc with
      | Ref _ | Ref_mut _
@@ -16640,7 +16811,8 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
      nothing owned. *)
   (match mname with
    | "unwrap" | "unwrap_or" | "unwrap_or_else"
-   | "unwrap_or_default" | "map" | "and_then"
+   | "unwrap_or_default" | "map" | "and_then" | "expect"
+   | "filter" | "ok_or" | "ok_or_else"
      when ty_is_owned ctx e.espan [] payload -> (
        match recv.edesc with
        | Ident name when List.mem_assoc name env ->
@@ -17150,6 +17322,245 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
       (Reg result_home, rty)
   | "and_then", _ ->
       err e.espan "and_then takes exactly one argument (a closure)"
+  (* slabob r8a: Option combinators bob uses, rattle only. *)
+  | "expect", [ _msg ] when Sla_error.is_rattle_compat () ->
+      Sla_error.warn e.espan
+        "Option.expect panics without printing its message \
+         (downgrade)";
+      let result = make_result_slot ctx e.espan payload 1 in
+      let (l_some, l_none, l_end) = branch_on_tag () in
+      emit_label ctx l_some;
+      let env' =
+        bind_payload_field ~transfer:true ctx env e.espan home
+          payload payload_off "__sla_opt_payload"
+      in
+      lower_block_into ctx env' (payload_tail "__sla_opt_payload")
+        result;
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_none;
+      emit_terminator ctx "panic(17)";
+      emit_label ctx l_end;
+      result_operand result
+  | ("as_ref" | "as_mut"), []
+    when Sla_error.is_rattle_compat () ->
+      let rname =
+        opt_enum_name
+          (if mname = "as_mut" then Mut_ref_ty payload
+           else Ref_ty payload)
+      in
+      let rel = enum_layout ctx e.espan rname in
+      let (_, rdisc, rfields, _) =
+        List.find (fun (n, _, _, _) -> n = "Some") rel.el_variants
+      in
+      let r_off =
+        match rfields with [ (_, _, off) ] -> off | _ -> 8
+      in
+      let result_home = aggregate_alloc ctx rel.el_size in
+      let (l_some, l_none, l_end) = branch_on_tag () in
+      emit_label ctx l_some;
+      let p = addr_of ctx home payload_off in
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" result_home
+           r_off p);
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           rdisc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_none;
+      emit ctx
+        (Printf.sprintf "store %s+0, 0 as i64" result_home);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      (Reg result_home, Enum_ty rname)
+  | "filter", [ c ] when Sla_error.is_rattle_compat () ->
+      let (params, body, denv) = opt_closure c in
+      let pname =
+        match params with
+        | [ p ] -> p.cpname
+        | _ ->
+            err e.espan
+              "Option.filter takes a one-parameter closure \
+               in the slabob subset"
+      in
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in the slabob \
+           subset (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result_home =
+        aggregate_alloc ctx (aggregate_size ctx e.espan
+                               (Enum_ty tname))
+      in
+      let (l_some, l_none, l_end) = branch_on_tag () in
+      emit_label ctx l_some;
+      let env' =
+        bind_payload_field ctx denv e.espan home payload
+          payload_off pname
+      in
+      let (cond, _cty) =
+        lower_expr ctx env' ~expected:(Some (Prim Sa_types.I1))
+          body
+      in
+      let l_keep = fresh_label ctx "OPT_FILTER_KEEP" in
+      let l_drop = fresh_label ctx "OPT_FILTER_DROP" in
+      emit_terminator ctx
+        (Printf.sprintf "br %s -> %s, %s" (operand_text cond)
+           l_keep l_drop);
+      emit_label ctx l_keep;
+      copy_aggregate ctx e.espan result_home home (Enum_ty tname);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_drop;
+      emit ctx
+        (Printf.sprintf "store %s+0, 0 as i64" result_home);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_none;
+      emit ctx
+        (Printf.sprintf "store %s+0, 0 as i64" result_home);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      (Reg result_home, Enum_ty tname)
+  | "ok_or", [ d ] when Sla_error.is_rattle_compat () ->
+      let err_ty =
+        match static_ty ctx env d with
+        | Some t -> t
+        | None ->
+            err e.espan
+              "cannot infer the Option.ok_or error type in \
+               the slabob subset"
+      in
+      let rname = res_enum_name payload err_ty in
+      let rel = enum_layout ctx e.espan rname in
+      let (_, ok_disc, ok_fields, _) =
+        List.find (fun (n, _, _, _) -> n = "Ok") rel.el_variants
+      in
+      let (_, err_disc, err_fields, _) =
+        List.find (fun (n, _, _, _) -> n = "Err") rel.el_variants
+      in
+      let ok_off =
+        match ok_fields with [ (_, _, off) ] -> off | _ -> 8
+      in
+      let err_off =
+        match err_fields with [ (_, _, off) ] -> off | _ -> 8
+      in
+      (* Rust evaluates the error eagerly. *)
+      let result_home = aggregate_alloc ctx rel.el_size in
+      store_value_at ctx env e.espan result_home err_off err_ty d;
+      let (l_some, l_none, l_end) = branch_on_tag () in
+      emit_label ctx l_some;
+      (match payload with
+       | Prim Sa_types.Void -> ()
+       | Prim Sa_types.Ptr | Slice_ty _ ->
+           copy_bytes ctx (addr_of ctx result_home ok_off)
+             (addr_of ctx home payload_off) 16
+       | Prim t ->
+           let r = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+%d as %s" r home
+                payload_off (prim_name t));
+           emit ctx
+             (Printf.sprintf "store %s+%d, %s as %s"
+                result_home ok_off r (prim_name t))
+       | Ref_ty _ | Raw_ptr | Rc_ty _ | Box_ty _ ->
+           let r = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+%d as ptr" r home
+                payload_off);
+           emit ctx
+             (Printf.sprintf "store %s+%d, %s as ptr"
+                result_home ok_off r)
+       | _ ->
+           copy_aggregate ctx e.espan
+             (addr_of ctx result_home ok_off)
+             (addr_of ctx home payload_off) payload);
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           ok_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_none;
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           err_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      (Reg result_home, Enum_ty rname)
+  | "ok_or_else", [ c ] when Sla_error.is_rattle_compat () ->
+      let err_ty =
+        match
+          opt_closure_result_ty ctx env (Prim Sa_types.Void) c
+        with
+        | Some t -> t
+        | None ->
+            err e.espan
+              "cannot infer the Option.ok_or_else error type \
+               in the slabob subset"
+      in
+      let (params, body, denv) = opt_closure c in
+      if params <> [] then
+        err e.espan
+          "Option.ok_or_else takes a zero-parameter closure \
+           in the slabob subset";
+      let rname = res_enum_name payload err_ty in
+      let rel = enum_layout ctx e.espan rname in
+      let (_, ok_disc, ok_fields, _) =
+        List.find (fun (n, _, _, _) -> n = "Ok") rel.el_variants
+      in
+      let (_, err_disc, err_fields, _) =
+        List.find (fun (n, _, _, _) -> n = "Err") rel.el_variants
+      in
+      let ok_off =
+        match ok_fields with [ (_, _, off) ] -> off | _ -> 8
+      in
+      let err_off =
+        match err_fields with [ (_, _, off) ] -> off | _ -> 8
+      in
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in the slabob \
+           subset (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result_home = aggregate_alloc ctx rel.el_size in
+      let (l_some, l_none, l_end) = branch_on_tag () in
+      emit_label ctx l_some;
+      (match payload with
+       | Prim Sa_types.Void -> ()
+       | Prim Sa_types.Ptr | Slice_ty _ ->
+           copy_bytes ctx (addr_of ctx result_home ok_off)
+             (addr_of ctx home payload_off) 16
+       | Prim t ->
+           let r = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+%d as %s" r home
+                payload_off (prim_name t));
+           emit ctx
+             (Printf.sprintf "store %s+%d, %s as %s"
+                result_home ok_off r (prim_name t))
+       | Ref_ty _ | Raw_ptr | Rc_ty _ | Box_ty _ ->
+           let r = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+%d as ptr" r home
+                payload_off);
+           emit ctx
+             (Printf.sprintf "store %s+%d, %s as ptr"
+                result_home ok_off r)
+       | _ ->
+           copy_aggregate ctx e.espan
+             (addr_of ctx result_home ok_off)
+             (addr_of ctx home payload_off) payload);
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           ok_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_none;
+      store_value_at ctx denv e.espan result_home err_off err_ty
+        body;
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           err_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      (Reg result_home, Enum_ty rname)
   | _ ->
       err e.espan
         (Printf.sprintf
@@ -17175,7 +17586,8 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, err_ty)
      consumed and stays reusable.  is_ok/is_err only borrow
      (aggregate_home above already rejects a moved receiver). *)
   (match mname with
-   | "unwrap" | "unwrap_or"
+   | "unwrap" | "unwrap_or" | "expect" | "unwrap_or_else"
+   | "map" | "and_then" | "map_err" | "ok" | "err"
      when ty_is_owned ctx e.espan [] ok_ty
           || ty_is_owned ctx e.espan [] err_ty -> (
        match recv.edesc with
@@ -17194,11 +17606,84 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, err_ty)
   let (_, ok_disc, ok_fields, _) =
     List.find (fun (n, _, _, _) -> n = "Ok") el.el_variants
   in
-  let (_, err_disc, _, _) =
+  let (_, err_disc, err_fields, _) =
     List.find (fun (n, _, _, _) -> n = "Err") el.el_variants
   in
   let ok_off =
     match ok_fields with [ (_, _, off) ] -> off | _ -> 8
+  in
+  let err_off =
+    match err_fields with [ (_, _, off) ] -> off | _ -> 8
+  in
+  (* slabob r8a combinator helpers: copy one payload slot
+     between enum homes, bind a closure parameter from a
+     payload slot (unit payloads bind a dummy), and read a
+     closure literal/binding like [opt_closure]. *)
+  let copy_payload dst_home dst_off src_home src_off ty =
+    match ty with
+    | Prim Sa_types.Void -> ()
+    | Prim Sa_types.Ptr | Slice_ty _ ->
+        copy_bytes ctx (addr_of ctx dst_home dst_off)
+          (addr_of ctx src_home src_off) 16
+    | Prim t ->
+        let r = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = load %s+%d as %s" r src_home
+             src_off (prim_name t));
+        emit ctx
+          (Printf.sprintf "store %s+%d, %s as %s" dst_home
+             dst_off r (prim_name t))
+    | Ref_ty _ | Mut_ref_ty _ | Raw_ptr | Rc_ty _ | Box_ty _
+    | Refcell_ty _ ->
+        let r = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = load %s+%d as ptr" r src_home
+             src_off);
+        emit ctx
+          (Printf.sprintf "store %s+%d, %s as ptr" dst_home
+             dst_off r)
+    | _ ->
+        copy_aggregate ctx e.espan
+          (addr_of ctx dst_home dst_off)
+          (addr_of ctx src_home src_off) ty
+  in
+  let bind_param denv ty off pname =
+    match ty with
+    | Prim Sa_types.Void ->
+        (pname, ("0", Prim Sa_types.Void, false)) :: denv
+    | _ ->
+        bind_payload_field ctx denv e.espan home ty off pname
+  in
+  let res_closure c =
+    match c.edesc with
+    | Closure (params, body) -> (params, body, env)
+    | Ident name ->
+        let (reg, ty, _pinned) = lookup_env c.espan env name in
+        (match ty with
+         | Closure_ty _ ->
+             (match Hashtbl.find_opt ctx.closure_lits reg with
+              | Some (params, body, denv) -> (params, body, denv)
+              | None ->
+                  err c.espan
+                    "closure binding lost its literal in the \
+                     slabob subset")
+         | _ ->
+             err c.espan
+               "Result combinator argument must be a closure \
+                literal or closure binding in the slabob \
+                subset")
+    | _ ->
+        err c.espan
+          "Result combinator argument must be a closure \
+           literal or closure binding in the slabob subset"
+  in
+  let variant_layout rname vname =
+    let rel = enum_layout ctx e.espan rname in
+    let (_, disc, fields, _) =
+      List.find (fun (n, _, _, _) -> n = vname) rel.el_variants
+    in
+    let off = match fields with [ (_, _, o) ] -> o | _ -> 8 in
+    (rel, disc, off)
   in
   let bind_default d =
     match ok_ty with
@@ -17338,6 +17823,296 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, err_ty)
            emit_label ctx l_end;
            result_operand result)
   | "unwrap_or", _ -> err e.espan "unwrap_or takes exactly one argument"
+  (* slabob r8a: Result combinators, rattle only (plain SLA
+     keeps the unit-14 surface above and this rejection). *)
+  | "expect", [ _msg ] when Sla_error.is_rattle_compat () ->
+      (* The message is not printed (no Display surface for
+         the error payload here); the panic code matches
+         [unwrap]. *)
+      Sla_error.warn e.espan
+        "Result.expect panics without printing its message \
+         (downgrade)";
+      let result = make_result_slot ctx e.espan ok_ty 1 in
+      let (l_ok, l_err, l_end) = branch_on_tag () in
+      emit_label ctx l_ok;
+      let env' =
+        bind_param env ok_ty ok_off "__sla_res_payload"
+      in
+      lower_block_into ctx env' (payload_tail "__sla_res_payload")
+        result;
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_err;
+      emit_terminator ctx "panic(17)";
+      emit_label ctx l_end;
+      result_operand result
+  | "unwrap_or_else", [ c ] when Sla_error.is_rattle_compat () ->
+      let (params, body, denv) = res_closure c in
+      let pname =
+        match params with
+        | [ p ] -> p.cpname
+        | _ ->
+            err e.espan
+              "Result.unwrap_or_else takes a one-parameter \
+               closure in the slabob subset"
+      in
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in the slabob \
+           subset (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result = make_result_slot ctx e.espan ok_ty 1 in
+      let (l_ok, l_err, l_end) = branch_on_tag () in
+      emit_label ctx l_ok;
+      let env' =
+        bind_param env ok_ty ok_off "__sla_res_payload"
+      in
+      lower_block_into ctx env' (payload_tail "__sla_res_payload")
+        result;
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_err;
+      let env'' = bind_param denv err_ty err_off pname in
+      lower_block_into ctx env'' { stmts = []; tail = Some body }
+        result;
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      result_operand result
+  | "map", [ c ] when Sla_error.is_rattle_compat () ->
+      let u =
+        match opt_closure_result_ty ctx env ok_ty c with
+        | Some u -> u
+        | None ->
+            err e.espan
+              "cannot infer the Result.map result type in the \
+               slabob subset"
+      in
+      let rname = res_enum_name u err_ty in
+      let (rel, r_ok_disc, r_ok_off) =
+        variant_layout rname "Ok"
+      in
+      let (_, r_err_disc, r_err_off) =
+        variant_layout rname "Err"
+      in
+      let (params, body, denv) = res_closure c in
+      let pname =
+        match params with
+        | [ p ] -> p.cpname
+        | _ ->
+            err e.espan
+              "Result.map takes a one-parameter closure in \
+               the slabob subset"
+      in
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in the slabob \
+           subset (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result_home = aggregate_alloc ctx rel.el_size in
+      let (l_ok, l_err, l_end) = branch_on_tag () in
+      emit_label ctx l_ok;
+      let env' = bind_param denv ok_ty ok_off pname in
+      (match u with
+       | Prim Sa_types.Void ->
+           let (_opnd, _ty) =
+             lower_expr ctx env' ~expected:None body
+           in
+           ()
+       | _ ->
+           store_value_at ctx env' e.espan result_home r_ok_off
+             u body);
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           r_ok_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_err;
+      copy_payload result_home r_err_off home err_off err_ty;
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           r_err_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      (Reg result_home, Enum_ty rname)
+  | "map_err", [ c ] when Sla_error.is_rattle_compat () ->
+      let f =
+        match opt_closure_result_ty ctx env err_ty c with
+        | Some f -> f
+        | None ->
+            err e.espan
+              "cannot infer the Result.map_err error type in \
+               the slabob subset"
+      in
+      let rname = res_enum_name ok_ty f in
+      let (rel, r_ok_disc, r_ok_off) =
+        variant_layout rname "Ok"
+      in
+      let (_, r_err_disc, r_err_off) =
+        variant_layout rname "Err"
+      in
+      let (params, body, denv) = res_closure c in
+      let pname =
+        match params with
+        | [ p ] -> p.cpname
+        | _ ->
+            err e.espan
+              "Result.map_err takes a one-parameter closure \
+               in the slabob subset"
+      in
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in the slabob \
+           subset (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result_home = aggregate_alloc ctx rel.el_size in
+      let (l_ok, l_err, l_end) = branch_on_tag () in
+      emit_label ctx l_ok;
+      copy_payload result_home r_ok_off home ok_off ok_ty;
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           r_ok_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_err;
+      let env' = bind_param denv err_ty err_off pname in
+      (match f with
+       | Prim Sa_types.Void ->
+           let (_opnd, _ty) =
+             lower_expr ctx env' ~expected:None body
+           in
+           ()
+       | _ ->
+           store_value_at ctx env' e.espan result_home r_err_off
+             f body);
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           r_err_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      (Reg result_home, Enum_ty rname)
+  | "and_then", [ c ] when Sla_error.is_rattle_compat () ->
+      let rty =
+        match opt_closure_result_ty ctx env ok_ty c with
+        | Some (Enum_ty rname)
+          when res_payloads_ty ctx rname <> None ->
+            let (_, f) =
+              Option.get (res_payloads_ty ctx rname)
+            in
+            if f <> err_ty then
+              err e.espan
+                (Printf.sprintf
+                   "Result.and_then closure returns \
+                    Result<_, %s>; the error type must stay \
+                    %s in the slabob subset"
+                   (ty_name f) (ty_name err_ty));
+            Enum_ty rname
+        | Some t ->
+            err e.espan
+              (Printf.sprintf
+                 "Result.and_then closure returns %s; it must \
+                  return a Result in the slabob subset"
+                 (ty_name t))
+        | None ->
+            err e.espan
+              "cannot infer the Result.and_then result type \
+               in the slabob subset"
+      in
+      let rname =
+        match rty with Enum_ty n -> n | _ -> assert false
+      in
+      let (rel, _, _) = variant_layout rname "Ok" in
+      let (_, r_err_disc, r_err_off) =
+        variant_layout rname "Err"
+      in
+      let (params, body, denv) = res_closure c in
+      let pname =
+        match params with
+        | [ p ] -> p.cpname
+        | _ ->
+            err e.espan
+              "Result.and_then takes a one-parameter \
+               closure in the slabob subset"
+      in
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in the slabob \
+           subset (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result_home = aggregate_alloc ctx rel.el_size in
+      let (l_ok, l_err, l_end) = branch_on_tag () in
+      emit_label ctx l_ok;
+      let env' = bind_param denv ok_ty ok_off pname in
+      let (src, sty) = aggregate_home ctx env' body in
+      if sty <> rty then
+        err body.espan
+          ("Result.and_then closure returns " ^ ty_name sty
+           ^ ", expected " ^ ty_name rty);
+      copy_aggregate ctx e.espan result_home src rty;
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_err;
+      copy_payload result_home r_err_off home err_off err_ty;
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           r_err_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      (Reg result_home, rty)
+  | "as_ref", [] when Sla_error.is_rattle_compat () ->
+      let rname =
+        res_enum_name (Ref_ty ok_ty) (Ref_ty err_ty)
+      in
+      let (rel, r_ok_disc, r_ok_off) =
+        variant_layout rname "Ok"
+      in
+      let (_, r_err_disc, r_err_off) =
+        variant_layout rname "Err"
+      in
+      let result_home = aggregate_alloc ctx rel.el_size in
+      let (l_ok, l_err, l_end) = branch_on_tag () in
+      emit_label ctx l_ok;
+      let p = addr_of ctx home ok_off in
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" result_home
+           r_ok_off p);
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           r_ok_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_err;
+      let p = addr_of ctx home err_off in
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" result_home
+           r_err_off p);
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           r_err_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      (Reg result_home, Enum_ty rname)
+  | ("ok" | "err"), [] when Sla_error.is_rattle_compat () ->
+      let payload = if mname = "ok" then ok_ty else err_ty in
+      let src_off = if mname = "ok" then ok_off else err_off in
+      let rname = opt_enum_name payload in
+      let (rel, some_disc, some_off) =
+        variant_layout rname "Some"
+      in
+      let result_home = aggregate_alloc ctx rel.el_size in
+      let (l_ok, l_err, l_end) = branch_on_tag () in
+      let (l_some, l_none) =
+        if mname = "ok" then (l_ok, l_err) else (l_err, l_ok)
+      in
+      emit_label ctx l_some;
+      copy_payload result_home some_off home src_off payload;
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" result_home
+           some_disc);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_none;
+      emit ctx
+        (Printf.sprintf "store %s+0, 0 as i64" result_home);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      (Reg result_home, Enum_ty rname)
   | _ ->
       err e.espan
         (Printf.sprintf
@@ -19273,21 +20048,98 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
          holding the block base, an owned receiver as the base
          itself. *)
       (match mname with
-       | "get" ->
-           if args <> [] then err e.espan "get takes no arguments";
-           (match elem with
-            | Prim t ->
-                let (opnd, _ty) =
-                  lower_expr ctx env ~expected:None recv
-                in
-                let (base, _mat) = ptr_reg_of ctx opnd in
-                let r = fresh_reg ctx in
-                emit ctx
-                  (r ^ " = load " ^ base ^ "+0 as " ^ prim_name t);
-                (Reg r, elem)
+       | "get" | "take" | "replace" | "into_inner" ->
+           (* Slabob r8a Cell surface: payload inline at +0;
+              [take] leaves the default, [replace] returns the
+              old value, [get] copies (Copy payloads). *)
+           let (opnd, _ty) = lower_expr ctx env ~expected:None recv in
+           let (base, _mat) = ptr_reg_of ctx opnd in
+           let size =
+             match elem with
+             | Prim Sa_types.Ptr | Slice_ty _ -> 16
+             | Prim t -> elem_stride t
+             | Struct_ty _ | Enum_ty _ | Array_ty _ ->
+                 aggregate_size ctx e.espan elem
+             | Vec_ty _ | Map_ty _ | Set_ty _ -> 32
+             | _ -> 8
+           in
+           let old = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = stack_alloc %d" old (max 8 size));
+           note_fresh_home old;
+           copy_bytes ctx old base size;
+           (match (mname, args) with
+            | "get", [] | "into_inner", [] -> ()
+            | "take", [] ->
+                (match elem with
+                 | Prim Sa_types.Ptr ->
+                     let ptr = string_const ctx "" in
+                     emit ctx
+                       ("store " ^ base ^ "+0, " ^ ptr ^ " as ptr");
+                     emit ctx ("store " ^ base ^ "+8, 0 as u64")
+                 | Vec_ty _ | Map_ty _ | Set_ty _ ->
+                     let buf = fresh_reg ctx in
+                     emit ctx (buf ^ " = alloc 8");
+                     emit ctx
+                       ("store " ^ base ^ "+0, " ^ buf ^ " as ptr");
+                     emit ctx ("store " ^ base ^ "+8, 0 as u64");
+                     emit ctx ("store " ^ base ^ "+16, 0 as u64");
+                     emit ctx ("store " ^ base ^ "+24, 0 as u64")
+                 | Enum_ty name ->
+                     let el = enum_layout ctx e.espan name in
+                     (match
+                        List.find_opt
+                          (fun (vn, _, fields, _) ->
+                             vn = "None" && fields = [])
+                          el.el_variants
+                      with
+                      | Some (_, disc, _, _) ->
+                          emit ctx
+                            (Printf.sprintf
+                               "store %s+0, %s as i64" base
+                               (Int64.to_string disc))
+                      | None ->
+                          err e.espan
+                            "Cell::take of an enum without a unit \
+                             None default is not in the slabob subset")
+                 | Prim t ->
+                     emit ctx
+                       ("store " ^ base ^ "+0, 0 as " ^ prim_name t)
+                 | Struct_ty name ->
+                     let sl = struct_layout ctx e.espan name in
+                     List.iter
+                       (fun (_, fty, off) ->
+                          match fty with
+                          | Prim t ->
+                              emit ctx
+                                (Printf.sprintf
+                                   "store %s+%d, 0 as %s" base off
+                                   (prim_name t))
+                          | _ ->
+                              err e.espan
+                                "Cell::take of a struct with a \
+                                 non-primitive field is not in the \
+                                 slabob subset")
+                       sl.sl_fields
+                 | _ ->
+                     emit ctx ("store " ^ base ^ "+0, 0 as u64"))
+            | "replace", [ v ] ->
+                store_value_at ctx env v.espan base 0 elem v
             | _ ->
                 err e.espan
-                  "Cell::get of a non-primitive payload is not                    in the sla subset")
+                  (Printf.sprintf "Cell::%s argument count" mname));
+           (match elem with
+            | Prim Sa_types.Ptr | Slice_ty _ ->
+                let (ptr, _l) = slice_pair_load ctx old in
+                Hashtbl.replace ctx.str_durable ptr true;
+                (Reg ptr, elem)
+            | Prim t ->
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as %s" r old
+                     (prim_name t));
+                (Reg r, elem)
+            | _ -> (Reg old, elem))
        | "set" ->
            (match args with
             | [ v ] ->
@@ -19692,6 +20544,201 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
           err e.espan
             "FloatCast::cast needs an expected primitive type \
              in the slabob subset (recorded blocker)")
+  | "mem", ("replace" | "take" | "swap"), _ -> (
+      (* Slabob r8a: [std::mem::replace/take/swap] as a
+         shallow home transfer -- the old value's bytes move
+         to a fresh home (ownership transfers, no deep copy,
+         no drop of the overwritten value), the new value /
+         default lands in the place, and pref-slot
+         write-backs sync scalar/string bindings. *)
+      let ty_size = function
+        | Prim Sa_types.Ptr | Slice_ty _ -> 16
+        | Prim t -> elem_stride t
+        | Struct_ty _ | Enum_ty _ | Array_ty _ as ty ->
+            aggregate_size ctx e.espan ty
+        | Vec_ty _ | Map_ty _ | Set_ty _ -> 32
+        | Box_ty _ | Refcell_ty _ | Rc_ty _ | Ref_ty _
+        | Mut_ref_ty _ | Raw_ptr -> 8
+        | ty ->
+            err e.espan
+              (Printf.sprintf
+                 "mem::%s of type %s is not in the slabob subset"
+                 mname (ty_name ty))
+      in
+      let place_addr a =
+        match a.edesc with
+        | Ref_mut inner | Ref inner -> ref_value_addr ctx env inner
+        | _ -> (
+            match static_ty ctx env a with
+            | Some (Ref_ty t | Mut_ref_ty t) ->
+                let (opnd, _ty) =
+                  lower_expr ctx env ~expected:None a
+                in
+                (operand_text opnd, t)
+            | _ -> ref_value_addr ctx env a)
+      in
+      let value_home x ty =
+        match ty with
+        | Struct_ty _ | Enum_ty _ -> fst (aggregate_home ctx env x)
+        | Array_ty _ ->
+            (fun (h, _, _) -> h) (lower_array_value ctx env x)
+        | Vec_ty _ | Map_ty _ | Set_ty _ ->
+            let (opnd, _ty) =
+              lower_expr ctx env ~expected:(Some ty) x
+            in
+            operand_text opnd
+        | Prim Sa_types.Ptr ->
+            let (ptr, len) = string_operand ctx env x in
+            let slot = fresh_reg ctx in
+            emit ctx (slot ^ " = stack_alloc 16");
+            emit ctx ("store " ^ slot ^ "+0, " ^ ptr ^ " as ptr");
+            emit ctx ("store " ^ slot ^ "+8, " ^ len ^ " as u64");
+            slot
+        | Slice_ty _ ->
+            let (ptr, len, _elem) = slice_pair ctx env x in
+            let slot = fresh_reg ctx in
+            emit ctx (slot ^ " = stack_alloc 16");
+            emit ctx ("store " ^ slot ^ "+0, " ^ ptr ^ " as ptr");
+            emit ctx ("store " ^ slot ^ "+8, " ^ len ^ " as u64");
+            slot
+        | Prim t ->
+            let (opnd, ity) =
+              lower_expr ctx env ~expected:(Some ty) x
+            in
+            let opnd = coerce ctx x.espan opnd ity ty in
+            let slot = fresh_reg ctx in
+            emit ctx (slot ^ " = stack_alloc 8");
+            emit ctx
+              ("store " ^ slot ^ "+0, " ^ operand_text opnd
+               ^ " as " ^ prim_name t);
+            slot
+        | _ ->
+            let (opnd, _ty) =
+              lower_expr ctx env ~expected:(Some ty) x
+            in
+            let slot = fresh_reg ctx in
+            emit ctx (slot ^ " = stack_alloc 8");
+            emit ctx
+              ("store " ^ slot ^ "+0, " ^ operand_text opnd
+               ^ " as ptr");
+            slot
+      in
+      let rec default_into addr ty =
+        match ty with
+        | Vec_ty _ | Map_ty _ | Set_ty _ ->
+            let buf = fresh_reg ctx in
+            emit ctx (buf ^ " = alloc 8");
+            emit ctx ("store " ^ addr ^ "+0, " ^ buf ^ " as ptr");
+            emit ctx ("store " ^ addr ^ "+8, 0 as u64");
+            emit ctx ("store " ^ addr ^ "+16, 0 as u64");
+            emit ctx ("store " ^ addr ^ "+24, 0 as u64")
+        | Prim Sa_types.Ptr ->
+            let ptr = string_const ctx "" in
+            emit ctx ("store " ^ addr ^ "+0, " ^ ptr ^ " as ptr");
+            emit ctx ("store " ^ addr ^ "+8, 0 as u64")
+        | Slice_ty _ ->
+            let p = fresh_reg ctx in
+            emit ctx (p ^ " = 0 as ptr");
+            emit ctx ("store " ^ addr ^ "+0, " ^ p ^ " as ptr");
+            emit ctx ("store " ^ addr ^ "+8, 0 as u64")
+        | Prim t ->
+            emit ctx ("store " ^ addr ^ "+0, 0 as " ^ prim_name t)
+        | Struct_ty name ->
+            let sl = struct_layout ctx e.espan name in
+            List.iter
+              (fun (_, fty, off) ->
+                 default_into (addr_of ctx addr off) fty)
+              sl.sl_fields
+        | Enum_ty name ->
+            let el = enum_layout ctx e.espan name in
+            (match
+               List.find_opt
+                 (fun (vn, _, fields, _) ->
+                    vn = "None" && fields = [])
+                 el.el_variants
+             with
+             | Some (_, disc, _, _) ->
+                 emit ctx
+                   (Printf.sprintf "store %s+0, %s as i64" addr
+                      (Int64.to_string disc))
+             | None ->
+                 err e.espan
+                   (Printf.sprintf
+                      "mem::take of enum '%s' has no unit None \
+                       default in the slabob subset"
+                      name))
+        | Array_ty (elem, n) ->
+            let stride =
+              match elem with
+              | Prim t -> elem_stride t
+              | _ -> aggregate_size ctx e.espan elem
+            in
+            for i = 0 to n - 1 do
+              default_into (addr_of ctx addr (i * stride)) elem
+            done
+        | Box_ty _ | Rc_ty _ | Refcell_ty _ ->
+            err e.espan
+              (Printf.sprintf
+                 "mem::take of type %s has no default in the \
+                  slabob subset"
+                 (ty_name ty))
+        | _ -> emit ctx ("store " ^ addr ^ "+0, 0 as u64")
+      in
+      let finish_old old ty =
+        match ty with
+        | Prim Sa_types.Ptr | Slice_ty _ ->
+            let (p, _l) = slice_pair_load ctx old in
+            Hashtbl.replace ctx.str_durable p true;
+            (Reg p, ty)
+        | Prim t ->
+            let r = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = load %s+0 as %s" r old
+                 (prim_name t));
+            (Reg r, ty)
+        | _ -> (Reg old, ty)
+      in
+      match (mname, args) with
+      | "swap", [ a; b ] ->
+          let (addr_a, ty) = place_addr a in
+          let (addr_b, _ty_b) = place_addr b in
+          let size = ty_size ty in
+          let tmp = fresh_reg ctx in
+          emit ctx
+            (Printf.sprintf "%s = stack_alloc %d" tmp (max 8 size));
+          copy_bytes ctx tmp addr_a size;
+          copy_bytes ctx addr_a addr_b size;
+          copy_bytes ctx addr_b tmp size;
+          drain_pending ctx;
+          (Imm "0", Prim Sa_types.Void)
+      | "replace", [ place; x ] ->
+          let (addr, ty) = place_addr place in
+          let size = ty_size ty in
+          let old = fresh_reg ctx in
+          emit ctx
+            (Printf.sprintf "%s = stack_alloc %d" old (max 8 size));
+          note_fresh_home old;
+          copy_bytes ctx old addr size;
+          let src = value_home x ty in
+          copy_bytes ctx addr src size;
+          (match place_of_expr x with
+           | Some p ->
+               mark_place_moved ctx env x.espan p "by mem::replace"
+           | None -> ());
+          drain_pending ctx;
+          finish_old old ty
+      | "take", [ place ] ->
+          let (addr, ty) = place_addr place in
+          let size = ty_size ty in
+          let old = fresh_reg ctx in
+          emit ctx
+            (Printf.sprintf "%s = stack_alloc %d" old (max 8 size));
+          note_fresh_home old;
+          copy_bytes ctx old addr size;
+          default_into addr ty;
+          drain_pending ctx;
+          finish_old old ty
+      | _ -> err e.espan (Printf.sprintf "mem::%s argument count" mname))
   | ("Display" | "Debug"), "fmt", [ v; _f ] ->
       (* Formatting sink not modelled: the value is evaluated
          for its effects and nothing is written (recorded
@@ -20825,6 +21872,12 @@ and lower_raw_ptr_arg ctx env (a : expr) : operand =
   let (opnd, ty) = lower_expr ctx env ~expected:(Some Raw_ptr) a in
   match ty with
   | Raw_ptr -> opnd
+  | Ref_ty _ | Mut_ref_ty _ ->
+      (* slabob r8a: a borrow value ([buf.as_ptr()] over a
+         slice) already rides in a register holding the
+         pointee address; inside the unsafe-gated raw-ptr
+         primitives it is the byte base. *)
+      opnd
   | Prim Sa_types.Ptr ->
       let (text, _len) = string_operand ctx env a in
       if String.length text > 0 && text.[0] = '&' then Imm text
@@ -21543,6 +22596,103 @@ and lower_call ctx env ~expected (e : expr) name args =
                 "len(...) takes an array, a Vec, a map, a set, or \
                  a string in sla unit 10")
      | _ -> err e.espan "len takes exactly one argument in sla unit 7")
+  end else if name = "__sla_char_str" then begin
+    (* slabob r8a: one-char String (String::push surface):
+       UTF-8 encode the codepoint into a stack buffer and
+       build the computed string from those bytes. *)
+    (match args with
+     | [ a ] ->
+         let (opnd, _ty) =
+           lower_expr ctx env ~expected:(Some (Prim Sa_types.U32)) a
+         in
+         let cp = fst (ptr_reg_of ctx opnd) in
+         let buf = fresh_reg ctx in
+         emit ctx (buf ^ " = stack_alloc 4");
+         let lenslot = fresh_reg ctx in
+         emit ctx (lenslot ^ " = stack_alloc 8");
+         let l1 = fresh_label ctx "CHAR1" in
+         let l2 = fresh_label ctx "CHAR2" in
+         let l3 = fresh_label ctx "CHAR3" in
+         let l4 = fresh_label ctx "CHAR4" in
+         let lend = fresh_label ctx "CHAREND" in
+         let cmp imm =
+           let r = fresh_reg ctx in
+           emit ctx (r ^ " = lt " ^ cp ^ ", " ^ imm);
+           r
+         in
+         let store_byte off expr_text =
+           emit ctx
+             ("store " ^ buf ^ "+" ^ string_of_int off ^ ", "
+              ^ expr_text ^ " as u8")
+         in
+         let bin op a b =
+           let r = fresh_reg ctx in
+           emit ctx (r ^ " = " ^ op ^ " " ^ a ^ ", " ^ b);
+           r
+         in
+         emit_terminator ctx
+           ("br " ^ cmp "128" ^ " -> " ^ l1 ^ ", " ^ l2);
+         emit_label ctx l1;
+         store_byte 0 cp;
+         emit ctx ("store " ^ lenslot ^ "+0, 1 as u64");
+         emit_terminator ctx ("jmp " ^ lend);
+         emit_label ctx l2;
+         emit_terminator ctx
+           ("br " ^ cmp "2048" ^ " -> " ^ l2 ^ "B, " ^ l3);
+         emit_label ctx (l2 ^ "B");
+         store_byte 0
+           (bin "or" "192" (bin "shr" cp "6"));
+         store_byte 1
+           (bin "or" "128" (bin "and" cp "63"));
+         emit ctx ("store " ^ lenslot ^ "+0, 2 as u64");
+         emit_terminator ctx ("jmp " ^ lend);
+         emit_label ctx l3;
+         emit_terminator ctx
+           ("br " ^ cmp "65536" ^ " -> " ^ l3 ^ "B, " ^ l4);
+         emit_label ctx (l3 ^ "B");
+         store_byte 0
+           (bin "or" "224" (bin "shr" cp "12"));
+         store_byte 1
+           (bin "or" "128"
+              (bin "and" (bin "shr" cp "6") "63"));
+         store_byte 2
+           (bin "or" "128" (bin "and" cp "63"));
+         emit ctx ("store " ^ lenslot ^ "+0, 3 as u64");
+         emit_terminator ctx ("jmp " ^ lend);
+         emit_label ctx l4;
+         store_byte 0
+           (bin "or" "240" (bin "shr" cp "18"));
+         store_byte 1
+           (bin "or" "128"
+              (bin "and" (bin "shr" cp "12") "63"));
+         store_byte 2
+           (bin "or" "128"
+              (bin "and" (bin "shr" cp "6") "63"));
+         store_byte 3
+           (bin "or" "128" (bin "and" cp "63"));
+         emit ctx ("store " ^ lenslot ^ "+0, 4 as u64");
+         emit_terminator ctx ("jmp " ^ lend);
+         emit_label ctx lend;
+         let lenr = fresh_reg ctx in
+         emit ctx (lenr ^ " = load " ^ lenslot ^ "+0 as u64");
+         lower_computed_pieces ctx e.espan
+           [ `Arg (`Str (buf, lenr)) ] (Some 4)
+     | _ -> err e.espan "__sla_char_str takes one argument")
+  end else if name = "__sla_abort_at" then begin
+    (match args with
+     | msg :: _ ->
+         let println_e =
+           { edesc =
+               Call
+                 ( "println",
+                   [ { edesc = String_lit "{}"; espan = e.espan };
+                     msg ] );
+             espan = e.espan }
+         in
+         ignore (lower_expr ctx env ~expected:None println_e);
+         emit_terminator ctx "panic(101)";
+         (Imm "0", Prim Sa_types.I32)
+     | [] -> err e.espan "abort_at takes a message")
   end else if name = "panic" then begin
     (match args with
      | [ { edesc = String_lit msg; _ } ] ->
@@ -30490,7 +31640,7 @@ let slabob_self_assoc_rewrite (prog : program) : program =
              Option.fold ~none:false ~some:ty_needs p.mpty)
           m.mparams
     | Import _ | Using _ | Sublanguage_reg _ | Shader _
-    | Check_hook _ -> false
+    | Check_hook _ | Type_alias _ -> false
   in
   if not (List.exists decl_needs prog.decls) then prog
   else begin
@@ -31013,7 +32163,7 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                  Impl
                    { im with imethods = methods @ inherited_consts }
              | (Import _ | Using _ | Sublanguage_reg _ | Shader _
-               | Check_hook _) as d -> d)
+               | Check_hook _ | Type_alias _) as d -> d)
         prog.decls
     in
     { decls }
@@ -32042,7 +33192,7 @@ let lower_program (prog : program) : string =
              im.imethods
        | Test t -> lower_test ctx t
        | Import _ | Struct _ | Enum _ | Const _ | Macro _
-       | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ -> ())
+       | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ | Type_alias _ -> ())
     prog.decls;
   (* Unit 19 fix4: emit the generated deep-copy helpers for
      recursive aggregate types.  Each body is the same byte copy

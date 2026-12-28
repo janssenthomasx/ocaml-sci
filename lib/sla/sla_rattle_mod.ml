@@ -1216,6 +1216,12 @@ let rename_decl env (decl : decl) : decl list =
             which the module loader does not splice (recorded \
             limit)"
            (String.concat "::" path) p)
+  | Type_alias ad ->
+      let ctx = decl_ctx env ad.aname in
+      [ Type_alias
+          { ad with
+            aname = mangle path ad.aname;
+            arhs = rename_ty env ~ctx ad.arhs } ]
   | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ -> [ decl ]
 
 (* ---- registration ---- *)
@@ -1299,7 +1305,14 @@ let register_file tables module_paths enum_variants (file : mfile) =
     file.scan.aliases
 
 (* [pub use] re-exports, to a fixpoint (a re-export may
-   itself re-export). *)
+   itself re-export).  Slabob r8a: glob imports and private
+   explicit imports register into the importing module's
+   table too (own declarations shadow, first glob wins):
+   a child module's [use super::*] must see the parent's
+   glob-imported names ([impl Call for V3] in
+   render/draw.rt, where V3 reaches render through
+   [use crate::math::*]), and visibility is already not
+   enforced in this resolver. *)
 let register_reexports tables module_paths enum_variants files =
   let envs =
     List.map
@@ -1312,16 +1325,53 @@ let register_reexports tables module_paths enum_variants files =
       let changed = ref false in
       List.iter
         (fun env ->
+          (* slabob r8a: explicit imports shadow glob
+             imports ([use crate::text::{find}] over
+             [use crate::mesh::*] in lang.rt): the explicit
+             branch below overwrites a glob-imported entry,
+             never an own declaration *)
           List.iter
             (fun u ->
-              if u.upub && not u.uglob then
+              if u.uglob then
+                match
+                  resolve_module_path env ~ctx:u.uctx u.upath
+                with
+                | Some base ->
+                    let here = env.file.path @ u.uctx in
+                    (match
+                       ( table_of env base,
+                         Hashtbl.find_opt tables
+                           (path_key here) )
+                     with
+                     | Some src, Some dst ->
+                         let entries =
+                           Hashtbl.fold
+                             (fun n e acc -> (n, e) :: acc)
+                             src []
+                         in
+                         List.iter
+                           (fun (n, e) ->
+                              if not (Hashtbl.mem dst n) then begin
+                                Hashtbl.replace dst n e;
+                                changed := true
+                              end)
+                           entries
+                     | _ -> ())
+                | None -> ()
+              else
                 match u.uname with
                 | Some item -> (
                     let bound =
                       Option.value u.ualias ~default:item
                     in
                     let here = env.file.path @ u.uctx in
-                    if lookup env here bound = None then
+                    if
+                      bound <> "_"
+                      && (match lookup env here bound with
+                          | None -> true
+                          | Some e ->
+                              e.mangled <> mangle here bound)
+                    then
                       match
                         resolve_module_path env ~ctx:u.uctx u.upath
                       with
@@ -1365,7 +1415,7 @@ let register_reexports tables module_paths enum_variants files =
         envs;
       if !changed then pass (fuel - 1)
   in
-  pass 8
+  pass 16
 
 (* ---- whole-program expansion ---- *)
 

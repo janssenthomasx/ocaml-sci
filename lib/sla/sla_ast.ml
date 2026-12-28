@@ -707,8 +707,20 @@ type shader_decl = {
   shspan : Sla_error.span;
 }
 
+(* Slabob r8a: [type Name<T> = RHS;] alias.  The
+   monomorphizer expands uses whose right-hand side fully
+   resolves; an unresolvable right-hand side keeps the
+   historic opaque-name behaviour with a warning. *)
+type alias_decl = {
+  aname : string;
+  atparams : string list;
+  arhs : ty;
+  aspan : Sla_error.span;
+}
+
 type decl =
   | Func of func_decl
+  | Type_alias of alias_decl
   | Test of test_decl
   | Import of string * Sla_error.span
   | Struct of struct_decl

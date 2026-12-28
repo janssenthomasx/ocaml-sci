@@ -72,6 +72,13 @@ type ctx = {
          collected before any [resolve_ty] so by-value use
          is rejected regardless of declaration order *)
   plain_enums : (string, enum_decl) Hashtbl.t;
+  aliases : (string, alias_decl) Hashtbl.t;
+      (* slabob r8a: [type Name<T> = RHS;] declarations;
+         [resolve_ty] expands uses whose RHS fully
+         resolves, otherwise keeps the opaque name with a
+         recorded warning *)
+  alias_warned : (string, unit) Hashtbl.t;
+  alias_depth : int ref;
   plain_struct_names : (string, unit) Hashtbl.t;
   plain_enum_names : (string, unit) Hashtbl.t;
       (* slabob r7 merge: every plain (non-generic, incl.
@@ -119,6 +126,10 @@ type ctx = {
          rewrite (mangled name, self type, substitution,
          template), drained by [monomorphize] *)
   none_anns : (string * ty) list ref;
+  gen_anns : (string * ty) list ref;
+      (* slabob r8a: [let mut out = room(n)] return-only
+         generic inference from later push/tail uses,
+         scoped by [rewrite_block] like [none_anns] *)
       (* slabob R5-D: [let mut x = None] payload types
          inferred from later assignments in the block,
          scoped by [rewrite_block] *)
@@ -218,6 +229,53 @@ let register_opt ctx payload =
   end;
   m
 
+(* slabob r8a: pair struct for iterator zip/enumerate
+   element types, same generated name the async tuple
+   rewrite uses. *)
+let register_pair ctx a b =
+  let m =
+    "__SlaPair2_" ^ Sla_ast.ty_mangle a ^ "_"
+    ^ Sla_ast.ty_mangle b
+  in
+  if
+    not
+      (Hashtbl.mem ctx.plain_structs m
+       || Hashtbl.mem ctx.inst_structs m)
+  then begin
+    let sd =
+      { sname = m; stparams = [];
+        sfields = [ ("0", a); ("1", b) ]; sopaque = false;
+        sspan = Sla_error.dummy_span }
+    in
+    Hashtbl.add ctx.inst_structs m sd;
+    Hashtbl.replace ctx.plain_structs m sd
+  end;
+  m
+
+let register_tuple ctx tys =
+  match tys with
+  | [ a; b ] -> register_pair ctx a b
+  | _ ->
+      let m =
+        Printf.sprintf "__SlaTuple%d_%s" (List.length tys)
+          (String.concat "_" (List.map Sla_ast.ty_mangle tys))
+      in
+      if
+        not
+          (Hashtbl.mem ctx.plain_structs m
+           || Hashtbl.mem ctx.inst_structs m)
+      then begin
+        let sd =
+          { sname = m; stparams = [];
+            sfields =
+              List.mapi (fun i t -> (string_of_int i, t)) tys;
+            sopaque = false; sspan = Sla_error.dummy_span }
+        in
+        Hashtbl.add ctx.inst_structs m sd;
+        Hashtbl.replace ctx.plain_structs m sd
+      end;
+      m
+
 (* Slabob P0-D: primitive impl targets and primitive
    inherent methods.  [slabob_prim_of_name] accepts the
    canonical names plus the [usize]/[isize]/[int]/[float]/
@@ -229,7 +287,7 @@ let slabob_prim_of_name = function
   | "i32" -> Some Sa_types.I32
   | "i64" | "int" | "isize" -> Some Sa_types.I64
   | "u8" -> Some Sa_types.U8 | "u16" -> Some Sa_types.U16
-  | "u32" -> Some Sa_types.U32
+  | "u32" | "char" -> Some Sa_types.U32
   | "u64" | "usize" -> Some Sa_types.U64
   | "f32" -> Some Sa_types.F32
   | "f64" | "float" -> Some Sa_types.F64
@@ -684,7 +742,89 @@ let gmethod_tparams (f : func_decl) =
   List.filter (fun tp -> List.mem tp mentioned) f.ftparams
 
 
+(* Slabob r8a: a type alias expands only when its
+   right-hand side fully resolves to declared types;
+   otherwise the historic opaque-name reading stands and
+   the downgrade is warned once per alias (file:line). *)
+let alias_rhs_resolvable ctx (ad : alias_decl) : bool =
+  let rec go tparams seen = function
+    | Prim _ | Raw_ptr | Map_ty _ | Set_ty _ -> true
+    | Ty_var n -> List.mem n tparams
+    | Struct_ty n | Enum_ty n ->
+        Hashtbl.mem ctx.plain_struct_names n
+        || Hashtbl.mem ctx.plain_enum_names n
+        || Hashtbl.mem ctx.plain_structs n
+        || Hashtbl.mem ctx.plain_enums n
+        || Hashtbl.mem ctx.gstructs n
+        || Hashtbl.mem ctx.genums n
+        || Hashtbl.mem ctx.opaque_structs n
+        || (match Hashtbl.find_opt ctx.aliases n with
+            | Some ad' when not (List.mem n seen) ->
+                go ad'.atparams (n :: seen) ad'.arhs
+            | _ -> false)
+    | Generic_ty (n, args) ->
+        (List.mem n [ "Option"; "Result"; "__SlaTuple"; "Mutex"; "Chan" ]
+         || Hashtbl.mem ctx.gstructs n
+         || Hashtbl.mem ctx.genums n
+         || (match Hashtbl.find_opt ctx.aliases n with
+             | Some ad' when not (List.mem n seen) ->
+                 go ad'.atparams (n :: seen) ad'.arhs
+             | _ -> false))
+        && List.for_all (go tparams seen) args
+    | Vec_ty t | Iter_ty t | Slice_ty t | Ref_ty t
+    | Mut_ref_ty t | Box_ty t | Refcell_ty t | Future_ty t
+    | Task_ty t | Rc_ty (_, t) | Array_ty (t, _) ->
+        go tparams seen t
+    | Closure_ty (ps, r) ->
+        List.for_all (go tparams seen) ps && go tparams seen r
+  in
+  go ad.atparams [ ad.aname ] ad.arhs
+
 let rec resolve_ty ctx subst span ty =
+  let expand_alias name args fallback =
+    match Hashtbl.find_opt ctx.aliases name with
+    | None -> None
+    | Some ad ->
+        if alias_rhs_resolvable ctx ad then begin
+          if !(ctx.alias_depth) > 32 then
+            err span
+              (Printf.sprintf
+                 "type alias '%s' expands recursively" name);
+          let args' = List.map (resolve_ty ctx subst span) args in
+          let subst' =
+            if List.length args' = List.length ad.atparams then
+              List.combine ad.atparams args' @ subst
+            else if args' = [] then subst
+            else
+              err span
+                (Printf.sprintf
+                   "type alias '%s' takes %d type argument(s), \
+                    got %d"
+                   name (List.length ad.atparams)
+                   (List.length args'))
+          in
+          incr ctx.alias_depth;
+          let r =
+            try resolve_ty ctx subst' span ad.arhs
+            with e ->
+              decr ctx.alias_depth;
+              raise e
+          in
+          decr ctx.alias_depth;
+          Some r
+        end else begin
+          if not (Hashtbl.mem ctx.alias_warned name) then begin
+            Hashtbl.replace ctx.alias_warned name ();
+            Sla_error.warn ad.aspan
+              (Printf.sprintf
+                 "type alias '%s' right-hand side does not \
+                  fully resolve; kept as an opaque type name \
+                  (downgrade)"
+                 name)
+          end;
+          Some fallback
+        end
+  in
   match ty with
   | Ty_var n ->
       (match List.assoc_opt n subst with
@@ -731,7 +871,10 @@ let rec resolve_ty ctx subst span ty =
              (Printf.sprintf
                 "Option takes exactly one type argument, got %d"
                 (List.length args)))
-  | Generic_ty (name, args) ->
+  | Generic_ty (name, args) -> (
+      match expand_alias name args ty with
+      | Some t -> t
+      | None ->
       if Hashtbl.mem ctx.opaque_structs name then
         err span
           (Printf.sprintf
@@ -777,8 +920,11 @@ let rec resolve_ty ctx subst span ty =
           (Printf.sprintf
              "generic type '%s' is not declared in this program \
               in sla unit 13"
-             name)
-  | Struct_ty name ->
+             name))
+  | Struct_ty name -> (
+      match expand_alias name [] ty with
+      | Some t -> t
+      | None ->
       if Hashtbl.mem ctx.opaque_structs name then
         err span
           (Printf.sprintf
@@ -792,15 +938,18 @@ let rec resolve_ty ctx subst span ty =
              "generic struct '%s' needs type arguments in sla \
               unit 13 (write %s<T>)"
              name name)
-      else ty
-  | Enum_ty name ->
+      else ty)
+  | Enum_ty name -> (
+      match expand_alias name [] ty with
+      | Some t -> t
+      | None ->
       if Hashtbl.mem ctx.genums name then
         err span
           (Printf.sprintf
              "generic enum '%s' needs type arguments in sla \
               unit 21 S4d (write %s<T>)"
              name name)
-      else ty
+      else ty)
   | Vec_ty t -> Vec_ty (resolve_ty ctx subst span t)
   | Future_ty t -> Future_ty (resolve_ty ctx subst span t)
   | Task_ty t -> Task_ty (resolve_ty ctx subst span t)
@@ -1427,6 +1576,10 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
       (match List.assoc_opt name env with
        | Some t -> Some t
        | None ->
+           (match Hashtbl.find_opt ctx.plain_structs name with
+            | Some sd when sd.sfields = [] && not sd.sopaque ->
+                Some (Struct_ty name)
+            | _ ->
            (match Hashtbl.find_opt ctx.const_tys name with
             | Some _ as t -> t
             | None ->
@@ -1440,11 +1593,17 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                        (Closure_ty
                           ( List.map (fun (p : param) -> p.pty) f.params,
                             f.ret_ty ))
-                 | None -> None)))
+                 | None -> None))))
   | Call ("str_eq", _) -> Some (Prim Sa_types.I1)
   | Call (("println" | "print" | "eprintln" | "eprint"), _) ->
       Some (Prim Sa_types.Void)
   | Call ("panic", _) -> Some (Prim Sa_types.Void)
+  | Call ("__sla_char_str", _) -> Some (Prim Sa_types.Ptr)
+  | Call ("__sla_from_utf8", _) ->
+      Some
+        (Enum_ty
+           (register_res ctx (Prim Sa_types.Ptr)
+              (Struct_ty "__SlaUtf8Error")))
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
   | Call ("len", _) -> Some (Prim Sa_types.I32)
   | Call ("__str_slice", base :: _) -> (
@@ -1498,7 +1657,8 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
              Some (resolve_overload ctx subst env e.espan name args).ret_ty
            else
              (match Hashtbl.find_opt ctx.fn_sigs name with
-              | Some f -> Some f.ret_ty
+              | Some f ->
+                  Some (resolve_ty ctx subst e.espan f.ret_ty)
               | None ->
                   (* slabob P0-E: operator dispatch calls the
                      mangled method name directly *)
@@ -1545,9 +1705,14 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
       let targs' = List.map (resolve_ty ctx subst e.espan) targs in
       Some (Enum_ty (instantiate_enum ctx e.espan name targs'))
   | Field (base, fname) ->
-      (match infer_ty ctx subst env base with
-       | Some (Ref_ty (Struct_ty sname))
-       | Some (Mut_ref_ty (Struct_ty sname))
+      (match
+         (let rec strip = function
+            | Ref_ty t | Mut_ref_ty t | Rc_ty (_, t) | Box_ty t ->
+                strip t
+            | t -> t
+          in
+          Option.map strip (infer_ty ctx subst env base))
+       with
        | Some (Struct_ty sname) ->
            (match struct_fields_of ctx sname with
             | Some fields ->
@@ -1570,6 +1735,43 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
             | _ -> tname)
       in
       (match (tname, mname) with
+       | ("std::mem" | "mem"), ("replace" | "take") -> (
+           (* slabob r8a: mem::replace/take yield the place
+              pointee type *)
+           let pointee a =
+             match infer_ty ctx subst env a with
+             | Some (Ref_ty t | Mut_ref_ty t) -> Some t
+             | other -> other
+           in
+           match args with
+           | [ place; x ] -> (
+               match infer_ty ctx subst env x with
+               | Some _ as t -> t
+               | None -> pointee place)
+           | [ place ] -> pointee place
+           | _ -> None)
+       | ("std::mem" | "mem"), ("swap" | "forget") ->
+           Some (Prim Sa_types.Void)
+       | ("std::thread" | "thread"), "available_parallelism" ->
+           Some
+             (Generic_ty
+                ( "Result",
+                  [ Struct_ty "__SlaNonZeroUsize";
+                    Struct_ty "__SlaIoError" ] ))
+       | ("std::time::Instant" | "time::Instant" | "Instant"), "now" ->
+           Some (Struct_ty "__SlaInstant")
+       | ("std::time::Duration" | "time::Duration" | "Duration"), _ ->
+           Some (Struct_ty "__SlaDuration")
+       | (("std::thread" | "thread"), "sleep") | (("std::process" | "process"), "exit") ->
+           Some (Prim Sa_types.Void)
+       | "String", ("new" | "with_capacity" | "from") ->
+           Some (Prim Sa_types.Ptr)
+       | ( ("std::str" | "str" | "String"),
+           ("from_utf8" | "from_utf8_unchecked") ) ->
+           Some
+             (Enum_ty
+                (register_res ctx (Prim Sa_types.Ptr)
+                   (Struct_ty "__SlaUtf8Error")))
        | "MaybeNan", "new" -> (
            match args with
            | [ a ] -> infer_ty ctx subst env a
@@ -1717,9 +1919,13 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                  | Some (ok_ty, _) -> Some ok_ty
                  | None -> None))
        | None -> None)
-  | Ref e' | Ref_mut e' ->
+  | Ref e' ->
       (match infer_ty ctx subst env e' with
        | Some t -> Some (Ref_ty t)
+       | None -> None)
+  | Ref_mut e' ->
+      (match infer_ty ctx subst env e' with
+       | Some t -> Some (Mut_ref_ty t)
        | None -> None)
   | Unsafe_expr b -> block_tail_ty ctx subst env b
   | If_expr (_, then_b, else_b) ->
@@ -1754,15 +1960,17 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
        | Some elem -> Some (Array_ty (elem, n))
        | None -> None)
   | Index (target, idx) ->
-      (match infer_ty ctx subst env target with
+      (match
+         (let rec strip = function
+            | Ref_ty t | Mut_ref_ty t | Rc_ty (_, t) | Box_ty t ->
+                strip t
+            | t -> t
+          in
+          Option.map strip (infer_ty ctx subst env target))
+       with
        | Some (Array_ty (elem, _)) -> Some elem
        | Some (Vec_ty elem) -> Some elem
        | Some (Slice_ty elem) -> Some elem
-       | Some (Ref_ty (Vec_ty elem)) | Some (Mut_ref_ty (Vec_ty elem))
-       | Some (Ref_ty (Slice_ty elem))
-       | Some (Mut_ref_ty (Slice_ty elem))
-       | Some (Ref_ty (Array_ty (elem, _)))
-       | Some (Mut_ref_ty (Array_ty (elem, _))) -> Some elem
        | Some (Prim Sa_types.Ptr) -> Some (Prim Sa_types.U8)
        | Some (Struct_ty name) -> (
            (* slabob P0-C: [pair[i]] / [arr[i]] over the
@@ -1772,7 +1980,12 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                match struct_fields_of ctx name with
                | Some fields -> List.assoc_opt lexeme fields
                | None -> None)
-           | _ -> None)
+           | _ -> (
+               match struct_fields_of ctx name with
+               | Some ((_, t) :: rest)
+                 when List.for_all (fun (_, ft) -> ft = t) rest ->
+                   Some t
+               | _ -> None))
        | _ -> None)
   | Opt_chain (recv, ph, template) ->
       (* Optional chaining (2026-12-24): the template type
@@ -1852,6 +2065,30 @@ and block_tail_ty ctx subst env (b : block) : ty option =
                          | _ -> None))
              in
              (match ty with Some t -> (name, t) :: env | None -> env)
+         | Expr_stmt
+             { edesc =
+                 Method_call
+                   ( { edesc = Ident name; _ },
+                     ("push" | "put" | "push_within_capacity"),
+                     [ v ] );
+               _ } -> (
+             match
+               (try infer_ty ctx subst env v with _ -> None)
+             with
+             | Some elem -> (name, Vec_ty elem) :: env
+             | None -> env)
+         | Expr_stmt
+             { edesc =
+                 Method_call
+                   ( { edesc = Ident name; _ },
+                     "resize",
+                     [ _; v ] );
+               _ } -> (
+             match
+               (try infer_ty ctx subst env v with _ -> None)
+             with
+             | Some elem -> (name, Vec_ty elem) :: env
+             | None -> env)
          | _ -> env)
       env b.stmts
   in
@@ -1888,6 +2125,11 @@ and closure_result_ty _ctx _subst env name _args =
   | _ -> None
 
 and arm_env ctx _subst env sty (arm : match_arm) : env =
+  let sty =
+    match sty with
+    | Some (Ref_ty t | Mut_ref_ty t) -> Some t
+    | other -> other
+  in
   match (arm.pat.pdesc, sty) with
   | PSome [ b ], Some sty' ->
       (match opt_payload_of ctx sty' with
@@ -1915,6 +2157,11 @@ and arm_env ctx _subst env sty (arm : match_arm) : env =
        | _ -> env)
   | PEnum (pe, pv, bindings), Some (Enum_ty ename)
     when pe = ename
+         || (String.length ename > String.length pe + 2
+             && String.sub ename
+                  (String.length ename - String.length pe - 2)
+                  (String.length pe + 2)
+                = "__" ^ pe)
          || (match Hashtbl.find_opt ctx.inst_info ename with
              | Some (tname, _) -> tname = pe
              | None -> false) ->
@@ -1959,6 +2206,33 @@ and arm_env ctx _subst env sty (arm : match_arm) : env =
 
 and infer_method_ty ctx subst env e recv mname args =
   let rty = infer_ty ctx subst env recv in
+  (* slabob r8a: checked-index [at_mut]/[far_mut] on a
+     Vec/array/slice inlines to the element place (below),
+     so no [&mut] return value ever exists; infer the
+     place borrow type directly instead of instantiating
+     the trait template (which the &mut freeze rejects). *)
+  let at_mut_ty =
+    match (mname, rty) with
+    | ("at_mut" | "far_mut" | "at" | "far"), Some ty -> (
+        let rec elem_of = function
+          | Vec_ty elem | Array_ty (elem, _) | Slice_ty elem ->
+              Some elem
+          | Ref_ty t | Mut_ref_ty t | Box_ty t | Rc_ty (_, t) ->
+              elem_of t
+          | _ -> None
+        in
+        match elem_of ty with
+        | Some elem ->
+            Some
+              (if mname = "at_mut" || mname = "far_mut" then
+                 Mut_ref_ty elem
+               else Ref_ty elem)
+        | None -> None)
+    | _ -> None
+  in
+  match at_mut_ty with
+  | Some _ as t -> t
+  | None -> (
   let gmethod_ret =
     match rty with
     | Some ty -> (
@@ -2010,6 +2284,32 @@ and infer_method_ty ctx subst env e recv mname args =
   match bt_ret with
   | Some _ as t -> t
   | None -> (
+  (* slabob r8a: inherent method through a borrow/deref
+     chain ([m.mat.bind()] with [m: &Shared]) *)
+  let inherent_ret =
+    match rty with
+    | Some ty -> (
+        let rec strip = function
+          | Ref_ty t | Mut_ref_ty t | Rc_ty (_, t) | Box_ty t ->
+              strip t
+          | t -> t
+        in
+        match strip ty with
+        | Struct_ty tname | Enum_ty tname
+          when not
+                 (mname = "clone"
+                  && (match ty with
+                      | Rc_ty _ | Box_ty _ | Refcell_ty _ -> true
+                      | _ -> false)) -> (
+            match slabob_user_method ctx tname mname with
+            | Some (f, _) -> Some f.ret_ty
+            | None -> None)
+        | _ -> None)
+    | None -> None
+  in
+  match inherent_ret with
+  | Some _ as t -> t
+  | None -> (
   match (rty, mname, args) with
   | Some (Prim _), ("f64" | "f32" | "i64" | "i32" | "u64" | "u32"
                     | "usize" | "isize" | "u8" | "i8"), [] ->
@@ -2029,11 +2329,66 @@ and infer_method_ty ctx subst env e recv mname args =
   match rty with
   | Some ty ->
       (match res_payloads_of ctx ty with
-       | Some (ok_ty, _) ->
+       | Some (ok_ty, err_ty) ->
            (match mname with
             | "is_ok" | "is_err" -> Some (Prim Sa_types.I1)
             | "unwrap" | "unwrap_or" -> Some ok_ty
             | "clone" -> Some ty
+            (* slabob r8a: Result combinators (rattle only;
+               plain SLA keeps the unit-14 method surface and
+               its loud rejection in the lowering). *)
+            | "expect" when Sla_error.is_rattle_compat () ->
+                Some ok_ty
+            | "unwrap_or_else" when Sla_error.is_rattle_compat () ->
+                Some ok_ty
+            | "ok" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (register_opt ctx ok_ty))
+            | "err" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (register_opt ctx err_ty))
+            | "as_ref" when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty
+                     (register_res ctx (Ref_ty ok_ty)
+                        (Ref_ty err_ty)))
+            | "map" when Sla_error.is_rattle_compat () -> (
+                match args with
+                | [ c ] -> (
+                    match
+                      closure_result_with ctx subst env c ok_ty
+                    with
+                    | Some u ->
+                        Some
+                          (Enum_ty (register_res ctx u err_ty))
+                    | None -> None)
+                | _ -> None)
+            | "map_err" when Sla_error.is_rattle_compat () -> (
+                match args with
+                | [ c ] -> (
+                    match
+                      closure_result_with ctx subst env c err_ty
+                    with
+                    | Some f ->
+                        Some
+                          (Enum_ty (register_res ctx ok_ty f))
+                    | None -> None)
+                | _ -> None)
+            | "and_then" when Sla_error.is_rattle_compat () -> (
+                match args with
+                | [ c ] ->
+                    closure_result_with ctx subst env c ok_ty
+                | _ -> None)
+            | ("and" | "or" | "or_else")
+              when Sla_error.is_rattle_compat () ->
+                Some ty
+            | "map_or" when Sla_error.is_rattle_compat () -> (
+                match args with
+                | [ d; c ] -> (
+                    match
+                      closure_result_with ctx subst env c ok_ty
+                    with
+                    | Some _ as t -> t
+                    | None -> infer_ty ctx subst env d)
+                | _ -> None)
             | _ -> None)
        | None ->
       (match opt_payload_of ctx ty with
@@ -2058,6 +2413,64 @@ and infer_method_ty ctx subst env e recv mname args =
                 (match args with
                  | [ c ] -> closure_result_with ctx subst env c payload
                  | _ -> None)
+            (* slabob r8a: Option combinators bob uses
+               (rattle only). *)
+            | "expect" when Sla_error.is_rattle_compat () ->
+                Some payload
+            | "as_ref" when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty (register_opt ctx (Ref_ty payload)))
+            | "as_mut" when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty
+                     (register_opt ctx (Mut_ref_ty payload)))
+            | "filter" when Sla_error.is_rattle_compat () ->
+                Some ty
+            | "take" when Sla_error.is_rattle_compat () ->
+                Some ty
+            | "cloned"
+              when Sla_error.is_rattle_compat () -> (
+                match payload with
+                | Ref_ty t | Mut_ref_ty t ->
+                    Some (Enum_ty (register_opt ctx t))
+                | _ -> Some ty)
+            | ("or" | "and" | "xor" | "or_else")
+              when Sla_error.is_rattle_compat () ->
+                Some ty
+            | "replace" when Sla_error.is_rattle_compat () ->
+                Some payload
+            | "map_or" when Sla_error.is_rattle_compat () -> (
+                match args with
+                | [ d; c ] -> (
+                    match
+                      closure_result_with ctx subst env c payload
+                    with
+                    | Some _ as t -> t
+                    | None -> infer_ty ctx subst env d)
+                | _ -> None)
+            | "ok_or" when Sla_error.is_rattle_compat () -> (
+                match args with
+                | [ e ] -> (
+                    match infer_ty ctx subst env e with
+                    | Some err_ty ->
+                        Some
+                          (Enum_ty
+                             (register_res ctx payload err_ty))
+                    | None -> None)
+                | _ -> None)
+            | "ok_or_else" when Sla_error.is_rattle_compat () -> (
+                match args with
+                | [ c ] -> (
+                    match
+                      closure_result_with ctx subst env c
+                        (Prim Sa_types.Void)
+                    with
+                    | Some err_ty ->
+                        Some
+                          (Enum_ty
+                             (register_res ctx payload err_ty))
+                    | None -> None)
+                | _ -> None)
             | _ -> None)
        | None ->
            (match ty with
@@ -2147,18 +2560,56 @@ and infer_method_ty ctx subst env e recv mname args =
                  | "pop" ->
                      if ctx.user_option then None
                      else Some (Enum_ty (register_opt ctx elem))
-                 | "push" -> Some (Prim Sa_types.Void)
-                 | "len" -> Some (Prim Sa_types.I32)
-                 | "clone" -> Some (Vec_ty elem)
-                 | "remove" -> Some elem
-                 | "iter" -> Some (Iter_ty elem)
+                 | "push" | "insert" | "truncate" | "clear"
+                 | "resize" | "extend" | "extend_from_slice"
+                 | "sort" | "sort_by" | "sort_by_key" | "retain"
+                 | "dedup" | "reverse" | "append" ->
+                     Some (Prim Sa_types.Void)
+                 | "len" | "capacity" -> Some (Prim Sa_types.U64)
+                 | "contains" -> Some (Prim Sa_types.I1)
+                 | "clone" | "split_off" -> Some (Vec_ty elem)
+                 | "remove" | "swap_remove" -> Some elem
+                 | "drain" -> Some (Iter_ty elem)
+                 | "as_mut_slice" -> Some (Slice_ty elem)
+                 | "first_mut" | "last_mut" ->
+                     Some
+                       (Enum_ty
+                          (register_opt ctx (Mut_ref_ty elem)))
+                 | "iter" | "iter_mut" -> Some (Iter_ty elem)
                  | _ -> None)
             | Iter_ty elem ->
                 (match mname with
-                 | "rev" | "skip" | "take" -> Some (Iter_ty elem)
-                 | "count" -> Some (Prim Sa_types.I32)
-                 | "sum" -> Some elem
-                 | "find" | "max" -> Some (Enum_ty (register_opt ctx elem))
+                 | "enumerate" ->
+                     Some
+                       (Iter_ty
+                          (Struct_ty
+                             (register_pair ctx
+                                (Prim Sa_types.U64) elem)))
+                 | "zip" -> (
+                     match args with
+                     | [ other ] -> (
+                         match infer_ty ctx subst env other with
+                         | Some (Iter_ty elem2) ->
+                             Some
+                               (Iter_ty
+                                  (Struct_ty
+                                     (register_pair ctx elem
+                                        elem2)))
+                         | _ -> Some (Iter_ty elem))
+                     | _ -> Some (Iter_ty elem))
+                 | "rev" | "skip" | "take" | "filter" | "chain"
+                 | "cloned" | "copied" ->
+                     Some (Iter_ty elem)
+                 | "count" -> Some (Prim Sa_types.U64)
+                 | "any" | "all" -> Some (Prim Sa_types.I1)
+                 | "position" | "rposition" ->
+                     Some
+                       (Enum_ty
+                          (register_opt ctx (Prim Sa_types.U64)))
+                 | "sum" | "product" -> Some elem
+                 | "find" | "max" | "min" | "last" | "nth" | "next" ->
+                     Some (Enum_ty (register_opt ctx elem))
+                 | "collect" -> Some (Vec_ty elem)
                  | "fold" ->
                      (match args with
                       | [ init; c ] -> fold_acc_ty ctx subst env init c elem
@@ -2171,6 +2622,13 @@ and infer_method_ty ctx subst env e recv mname args =
                            | None -> None)
                       | _ -> None)
                  | _ -> None)
+            | Box_ty elem ->
+                (match mname with
+                 | "clone" -> Some (Box_ty elem)
+                 | _ ->
+                     infer_method_ty ctx subst env e
+                       { recv with edesc = Deref recv }
+                       mname args)
             | Rc_ty (kind, elem) ->
                 (match mname with
                  | "clone" -> Some (Rc_ty (kind, elem))
@@ -2183,15 +2641,9 @@ and infer_method_ty ctx subst env e recv mname args =
                        (Enum_ty
                           (register_opt ctx (Rc_ty (Rc, elem))))
                  | _ ->
-                     (match elem with
-                      | Struct_ty tname | Enum_ty tname ->
-                          (match
-                             Hashtbl.find_opt ctx.methods
-                               (tname, mname)
-                           with
-                           | Some (f, _) -> Some f.ret_ty
-                           | None -> None)
-                      | _ -> None))
+                     infer_method_ty ctx subst env e
+                       { recv with edesc = Deref recv }
+                       mname args)
             | Array_ty (elem, _) ->
                 (match mname with
                  | "iter" -> Some (Iter_ty elem)
@@ -2233,6 +2685,10 @@ and infer_method_ty ctx subst env e recv mname args =
                 (match mname with
                  | "len" -> Some (Prim Sa_types.I32)
                  | "is_empty" -> Some (Prim Sa_types.I1)
+                 | "as_bytes" -> Some (Slice_ty (Prim Sa_types.U8))
+                 | "bytes" -> Some (Iter_ty (Prim Sa_types.U8))
+                 | "as_str" -> Some (Prim Sa_types.Ptr)
+                 | "chars" -> Some (Iter_ty (Prim Sa_types.U32))
                  | "get" -> (
                      match args with
                      | [ { edesc = Call ("__sla_range", _); _ } ] ->
@@ -2261,6 +2717,9 @@ and infer_method_ty ctx subst env e recv mname args =
             | Refcell_ty elem ->
                 (match mname with
                  | "borrow" | "borrow_mut" -> Some (Ref_ty elem)
+                 | "get" | "take" | "replace" | "into_inner" ->
+                     Some elem
+                 | "set" -> Some (Prim Sa_types.Void)
                  | _ -> None)
             | Map_ty _ ->
                 (match mname with
@@ -2326,7 +2785,7 @@ and infer_method_ty ctx subst env e recv mname args =
                  | Some (Map_ty _) -> Some (Prim Sa_types.I32)
                  | _ -> None)
             | _ -> None)
-       | _ -> None))))
+       | _ -> None))))))
 
 (* Result type of a one-parameter closure applied to a
    payload of type [payload] (the [Option.map]/[and_then]
@@ -2338,11 +2797,19 @@ and closure_result_with ctx subst env (c : expr) payload : ty option =
        | [ p ] ->
            let env' = (p.cpname, payload) :: env in
            infer_ty ctx subst env' body
+       | [] ->
+           (* slabob r8a: zero-parameter closure
+              ([ok_or_else(|| ...)]); the payload is unused. *)
+           infer_ty ctx subst env body
        | _ -> None)
   | Ident name ->
       (match List.assoc_opt name env with
        | Some (Closure_ty (_, ret)) -> Some ret
-       | _ -> None)
+       | _ -> (
+           match Hashtbl.find_opt ctx.fn_sigs name with
+           | Some f ->
+               Some (resolve_ty ctx subst c.espan f.ret_ty)
+           | None -> None))
   | _ -> None
 
 (* An integer expression with no width anchor of its own: an
@@ -2463,7 +2930,7 @@ and instantiate_fn ctx span name args =
     mangled
   end
 
-and infer_generic_targs ctx subst env (e : expr) name args : ty list =
+and infer_generic_targs ?expected ctx subst env (e : expr) name args : ty list =
   let template =
     match Hashtbl.find_opt ctx.gfns name with
     | Some f -> f
@@ -2481,7 +2948,20 @@ and infer_generic_targs ctx subst env (e : expr) name args : ty list =
   List.iter2
     (fun (p : param) a ->
        match infer_ty ctx subst env a with
-       | Some aty -> unify ctx e.espan name subst_ref p.pty aty a
+       | Some aty ->
+           (* slabob r8a: a [&]/[&mut] parameter is stored
+              unwrapped ([pref] + pointee type), so a
+              reference argument unifies through its
+              pointee ([renew(&mut verts, ...)] binds
+              [T = Vec<...>], not [T = &Vec<...>]). *)
+           let aty =
+             if p.pref then
+               match aty with
+               | Ref_ty t | Mut_ref_ty t -> t
+               | t -> t
+             else aty
+           in
+           unify ctx e.espan name subst_ref p.pty aty a
        | None -> deferred := (p, a) :: !deferred)
     template.params args;
   List.iter
@@ -2528,24 +3008,49 @@ and infer_generic_targs ctx subst env (e : expr) name args : ty list =
                   in
                   Some (Enum_ty (register_res ctx t' vt))
               | None -> None)
-         | _ -> None
+         | _ ->
+             (* slabob r8a: [lots.put(Vec::new())] -- the
+                argument type is already fixed by the other
+                parameters; the rewrite passes it as the
+                expected type *)
+             let concrete =
+               resolve_ty ctx !subst_ref a.espan p.pty
+             in
+             if ty_var_names concrete = [] then Some concrete
+             else None
        in
        match aty with
        | Some aty -> unify ctx e.espan name subst_ref p.pty aty a
        | None ->
            err a.espan
              (Printf.sprintf
-                "cannot infer the type of this argument to generic \
-                 function '%s' in sla unit 13 (annotate the \
-                 binding or write %s<T>(...) explicitly)"
+                "cannot infer the type of this argument (%s) \
+                 to generic function '%s' in sla unit 13 \
+                 (annotate the binding or write %s<T>(...) \
+                 explicitly)"
+                (match a.edesc with
+                 | Ident n -> n
+                 | Call (n, _) -> n ^ "(...)"
+                 | Method_call (_, m, _) -> "." ^ m ^ "(...)"
+                 | Field (_, f) -> "." ^ f
+                 | _ -> "...")
                 name name))
     (List.rev !deferred);
+  (* slabob r8a: return-only type parameters ([room<T>(n)
+     -> Vec<T>]) bind from the expected result type *)
+  (match expected with
+   | Some (Some ety) ->
+       (try unify ctx e.espan name subst_ref template.ret_ty ety e
+        with _ -> ())
+   | _ -> ());
   let targs =
     List.map
       (fun tp ->
          match List.assoc_opt tp !subst_ref with
          | Some t -> t
          | None ->
+             if ctx.validate then Ty_var tp
+             else
              err e.espan
                (Printf.sprintf
                   "cannot infer type argument '%s' for generic \
@@ -2677,6 +3182,40 @@ and check_compat ctx span fname bound aty (_a : expr) =
   else
     match (bound, aty) with
     | Prim _, Prim _ -> ()
+    | Struct_ty n, Array_ty _
+      when String.length n > 9
+           && (String.sub n 0 9 = "__SlaPair"
+               || String.sub n 0 9 = "__SlaTupl"
+               || String.sub n 0 8 = "__SlaArr") ->
+        (* slabob r8a: a tuple literal infers as an array of
+           its first element; the expected generated pair
+           struct is the same value *)
+        ()
+    | Array_ty _, Struct_ty n
+      when String.length n > 9
+           && (String.sub n 0 9 = "__SlaPair"
+               || String.sub n 0 9 = "__SlaTupl"
+               || String.sub n 0 8 = "__SlaArr") ->
+        ()
+    | Ref_ty b, (Ref_ty a | Mut_ref_ty a) when b = a -> ()
+    | Ref_ty b, aty
+      when (let rec derefs = function
+              | Rc_ty (_, t) | Box_ty t | Ref_ty t
+              | Mut_ref_ty t ->
+                  derefs t
+              | t -> t
+            in
+            derefs aty = b) ->
+        (* slabob r8a: Deref coercion ([Arc<Box<Mesh>>]
+           where [&Mesh] is expected, bob cli render_image);
+           the argument rewrite materialises the derefs. *)
+        ()
+    | Mut_ref_ty b, Mut_ref_ty a when b = a -> ()
+    | Vec_ty b, Vec_ty a -> check_compat ctx span fname b a _a
+    | Box_ty b, Box_ty a -> check_compat ctx span fname b a _a
+    | Refcell_ty b, Refcell_ty a ->
+        check_compat ctx span fname b a _a
+    | Slice_ty b, Slice_ty a -> check_compat ctx span fname b a _a
     | _ ->
         err span
           (Printf.sprintf
@@ -3189,8 +3728,8 @@ and gmethod_target_of_ty = function
    shape: [T] from the [x: T] argument).  [soft] inference
    probes return [None] instead of raising when [T] cannot
    be bound yet. *)
-and instantiate_gmethod ctx subst env (e : expr) target mname
-    unify_args ~soft =
+and instantiate_gmethod ?(expected : ty option) ctx subst env
+    (e : expr) target mname unify_args ~soft =
   match Hashtbl.find_opt ctx.gmethods (target, mname) with
   | None -> None
   | Some (template, kind, self_ty) -> (
@@ -3243,6 +3782,13 @@ and instantiate_gmethod ctx subst env (e : expr) target mname
                     it, otherwise [T] stays unbound below. *)
                  ())
           (List.rev !deferred);
+        (match expected with
+         | Some ety ->
+             (try
+                unify ctx e.espan mname subst_ref
+                  template.ret_ty ety e
+              with _ -> ())
+         | None -> ());
         let targs =
           List.map
             (fun tp ->
@@ -3587,6 +4133,13 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                   name (ov_candidate_list name members)
                   (List.hd members).fname)
            end else if Hashtbl.mem ctx.const_tys name then e
+           else if
+             (match Hashtbl.find_opt ctx.plain_structs name with
+              | Some sd -> sd.sfields = [] && not sd.sopaque
+              | None -> false)
+           then
+             (* slabob r8a: unit struct value ([Sep]) *)
+             mk (Struct_lit (name, [], None))
            else
              (match Hashtbl.find_opt ctx.fn_sigs name with
               | Some f ->
@@ -3635,9 +4188,16 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
              | Some p -> p
              | None ->
                  err e.espan
-                   "cannot infer the payload type of Some(...) \
-                    in sla unit 13 (annotate the binding, e.g. \
-                    let o: Option<int> = Some(v);)")
+                   (Printf.sprintf
+                      "cannot infer the payload type of Some(%s) \
+                       in sla unit 13 (annotate the binding, e.g. \
+                       let o: Option<int> = Some(v);)"
+                      (match v.edesc with
+                       | Call (n, _) -> n ^ "(...)"
+                       | Assoc_call (t, m, _) -> t ^ "::" ^ m ^ "(...)"
+                       | Method_call (_, m, _) -> "." ^ m ^ "(...)"
+                       | Ident n -> n
+                       | _ -> "...")))
       in
       let m = register_opt ctx payload in
       let v' = rewrite_expr ctx subst env ~expected:(Some payload) v in
@@ -3736,7 +4296,10 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
              in
              mk (Call (clone, args'))
            end else if Hashtbl.mem ctx.gfns name then begin
-             let targs = infer_generic_targs ctx subst env e name args in
+             let targs =
+               infer_generic_targs ~expected:expected ctx subst
+                 env e name args
+             in
              let mangled = instantiate_fn ctx e.espan name targs in
              let f = Hashtbl.find ctx.fn_sigs mangled in
              let args' =
@@ -3952,7 +4515,8 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       in
       mk (Enum_lit (mangled, vname, fields'))
   | Method_call (recv, mname, args) ->
-      rewrite_method_call ctx subst env e recv mname args
+      rewrite_method_call ?expected ctx subst env e recv mname
+        args
   | Assoc_call (tname, mname, args) -> (
       (* slabob P0-E qualified trait call [Trait::m(recv, ...)]
          / [super::Trait::m(recv, ...)]: dispatch on the
@@ -3979,10 +4543,106 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
         | _ -> None
       in
       match (tname, mname, args) with
+      | ( ("Cell" | "RefCell" | "Box" | "Rc" | "Arc"),
+          "new",
+          [ v ] ) ->
+          let elem_expected =
+            match expected with
+            | Some (Refcell_ty t | Box_ty t | Rc_ty (_, t)) ->
+                Some t
+            | Some (Generic_ty (_, [ t ])) -> Some t
+            | _ -> None
+          in
+          mk
+            (Assoc_call
+               ( tname, mname,
+                 [ rewrite_expr ctx subst env
+                     ~expected:elem_expected v ] ))
+      | ("core::panicking" | "panicking"), "abort_at", _ ->
+          (* slabob r8a: [core::panicking::abort_at(msg, _)]
+             prints the message and panics 101 *)
+          mk
+            (Call
+               ( "__sla_abort_at",
+                 List.map
+                   (rewrite_expr ctx subst env ~expected:None)
+                   args ))
+      | ("std::thread" | "thread"), "available_parallelism", _ ->
+          mk (Call ("__sla_available_parallelism", []))
+      | ("std::time::Instant" | "time::Instant" | "Instant"), "now", _ ->
+          mk (Call ("__sla_instant_now", []))
+      | ( ("std::time::Duration" | "time::Duration" | "Duration"),
+          ("from_millis" | "from_secs" | "from_micros"
+          | "from_nanos"),
+          _ ) ->
+          mk
+            (Assoc_call
+               ( "__SlaDuration", mname,
+                 List.map
+                   (rewrite_expr ctx subst env ~expected:None)
+                   args ))
+      | ("std::thread" | "thread"), "sleep", _ ->
+          mk
+            (Call
+               ( "__sla_thread_sleep",
+                 List.map
+                   (rewrite_expr ctx subst env ~expected:None)
+                   args ))
+      | ("std::process" | "process"), "exit", _ ->
+          Sla_error.warn e.espan
+            "std::process::exit is downgraded to a panic in \
+             the slabob subset (the exit code is not preserved)";
+          mk
+            (Call
+               ( "__sla_process_exit",
+                 List.map
+                   (rewrite_expr ctx subst env ~expected:None)
+                   args ))
+      | _, ("at_mut" | "far_mut" | "at" | "far"), [ recv; idx ]
+        when (let rec indexable = function
+                | Vec_ty _ | Array_ty _ | Slice_ty _ -> true
+                | Ref_ty t | Mut_ref_ty t -> indexable t
+                | _ -> false
+              in
+              match infer_ty ctx subst env recv with
+              | Some ty -> indexable ty
+              | None -> false) ->
+          (* slabob r8a: qualified checked-index trait call
+             ([AtMut::at_mut(self, i)] in at.rt cold impls)
+             inlines to the place borrow, like the method
+             form; no [&mut] return value exists. *)
+          let recv' =
+            rewrite_expr ctx subst env ~expected:None recv
+          in
+          let idx' =
+            rewrite_expr ctx subst env ~expected:None idx
+          in
+          let place =
+            { edesc = Index (recv', idx'); espan = e.espan }
+          in
+          if mname = "at_mut" || mname = "far_mut" then
+            mk (Ref_mut place)
+          else mk (Ref place)
+      | ("std::mem" | "mem"), ("replace" | "take" | "swap" | "forget"), _ ->
+          mk
+            (Assoc_call
+               ( "mem", mname,
+                 List.map
+                   (rewrite_expr ctx subst env ~expected:None)
+                   args ))
       | "String", ("new" | "with_capacity"), _ ->
           (* slabob R7-C: [String::new()] is the empty owned
              string (capacity is not observable in the subset) *)
           mk (String_lit "")
+      | ( ("std::str" | "str" | "String"),
+          ("from_utf8" | "from_utf8_unchecked"),
+          _ ) ->
+          mk
+            (Call
+               ( "__sla_from_utf8",
+                 List.map
+                   (rewrite_expr ctx subst env ~expected:None)
+                   args ))
       | "String", "from", [ x ] ->
           rewrite_expr ctx subst env ~expected:(Some (Prim Sa_types.Ptr)) x
       | _ -> (
@@ -4216,10 +4876,16 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
             let ta = infer_ty ctx subst env a in
             let tb = infer_ty ctx subst env b in
             ( (match tb with
-               | Some t when opt_payload_of ctx t <> None -> Some t
+               | Some t
+                 when opt_payload_of ctx t <> None
+                      || res_payloads_of ctx t <> None ->
+                   Some t
                | _ -> None),
               match ta with
-              | Some t when opt_payload_of ctx t <> None -> Some t
+              | Some t
+                when opt_payload_of ctx t <> None
+                     || res_payloads_of ctx t <> None ->
+                  Some t
               | _ -> None )
         | _ -> (None, None)
       in
@@ -4250,10 +4916,19 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       rewrite_opt_chain ctx subst env expected e recv ph template
   | Nullish (lhs, rhs) ->
       rewrite_nullish ctx subst env expected e lhs rhs
-  | Ref e' ->
-      mk (Ref (rewrite_expr ctx subst env ~expected:None e'))
-  | Ref_mut e' ->
-      mk (Ref_mut (rewrite_expr ctx subst env ~expected:None e'))
+  | Ref e' | Ref_mut e' ->
+      let inner_expected =
+        match expected with
+        | Some (Ref_ty t | Mut_ref_ty t) -> Some t
+        | other -> other
+      in
+      let e'' =
+        rewrite_expr ctx subst env ~expected:inner_expected e'
+      in
+      mk
+        (match e.edesc with
+         | Ref _ -> Ref e''
+         | _ -> Ref_mut e'')
   | Cast (e', ty) ->
       mk
         (Cast
@@ -4262,6 +4937,135 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   | Unsafe_expr b ->
       mk (Unsafe_expr (rewrite_block ctx subst env ~expected b))
   | If_expr (cond, then_b, else_b) ->
+      (* slabob r8a: branch expected type from the sibling
+         branch ([if c { Ok(s) } else { render_frames(..) }]) *)
+      let expected =
+        match expected with
+        | Some (Array_ty _) | None -> (
+            (* slabob r8a: tuple branches merge element
+               types: a None element takes the sibling
+               Some type (get-match desugar arms) *)
+            let branch_elems blk =
+              match blk.tail with
+              | Some { edesc = Array_lit elems; _ }
+                when List.length elems >= 2 ->
+                  let env' =
+                    List.fold_left
+                      (fun env (st : stmt) ->
+                         match st.sdesc with
+                         | Let (name, ann, value)
+                         | Let_const (name, ann, value) -> (
+                             let ty =
+                               match ann with
+                               | Some t -> (
+                                   try
+                                     Some
+                                       (resolve_ty ctx subst
+                                          st.sspan t)
+                                   with _ -> None)
+                               | None -> (
+                                   try
+                                     infer_ty ctx subst env
+                                       value
+                                   with _ -> None)
+                             in
+                             match ty with
+                             | Some t -> (name, t) :: env
+                             | None -> env)
+                         | _ -> env)
+                      env blk.stmts
+                  in
+                  Some
+                    (List.map
+                       (fun el ->
+                          try infer_ty ctx subst env' el
+                          with _ -> None)
+                       elems)
+              | _ -> None
+            in
+            let tuple_tys =
+              match (branch_elems then_b, else_b) with
+              | Some first, Some else_blk -> (
+                  match branch_elems else_blk with
+                  | Some second
+                    when List.length second = List.length first ->
+                      let merged =
+                        List.map2
+                          (fun a b ->
+                             match a with
+                             | Some _ -> a
+                             | None -> b)
+                          first second
+                      in
+                      if List.for_all Option.is_some merged then
+                        Some (List.filter_map Fun.id merged)
+                      else None
+                  | _ -> None)
+              | _ -> None
+            in
+            match tuple_tys with
+            | Some tys
+              when List.exists (fun t -> t <> List.hd tys) tys ->
+                Some (Struct_ty (register_tuple ctx tys))
+            | _ -> (
+                (* slabob r8a: Ok/Err branches merge
+                   ([if c { Err(f) } else { Ok(()) }]) *)
+                let res_ty =
+                  let branch_ctor blk =
+                    match blk.tail with
+                    | Some { edesc = Ok_ctor v; _ } -> (
+                        match
+                          try infer_ty ctx subst env v
+                          with _ -> None
+                        with
+                        | Some t -> Some (`Ok t)
+                        | None ->
+                            if v.edesc = Array_lit [] then
+                              Some (`Ok (Prim Sa_types.Void))
+                            else None)
+                    | Some { edesc = Err_ctor v; _ } -> (
+                        match
+                          try infer_ty ctx subst env v
+                          with _ -> None
+                        with
+                        | Some t -> Some (`Err t)
+                        | None -> None)
+                    | _ -> None
+                  in
+                  match (branch_ctor then_b, else_b) with
+                  | Some (`Ok ok), Some else_blk -> (
+                      match branch_ctor else_blk with
+                      | Some (`Err err) ->
+                          Some
+                            (Enum_ty (register_res ctx ok err))
+                      | _ -> None)
+                  | Some (`Err err), Some else_blk -> (
+                      match branch_ctor else_blk with
+                      | Some (`Ok ok) ->
+                          Some
+                            (Enum_ty (register_res ctx ok err))
+                      | _ -> None)
+                  | _ -> None
+                in
+                match res_ty with
+                | Some _ as t -> t
+                | None -> (
+                match expected with
+                | Some _ -> expected
+                | None -> (
+                    match
+                      (try block_tail_ty ctx subst env then_b
+                       with _ -> None)
+                    with
+                    | Some (Prim Sa_types.Void) | None -> (
+                        match else_b with
+                        | Some b -> (
+                            try block_tail_ty ctx subst env b
+                            with _ -> None)
+                        | None -> None)
+                    | Some _ as t -> t))))
+        | Some _ -> expected
+      in
       mk
         (If_expr
            ( rewrite_expr ctx subst env ~expected:None cond,
@@ -4270,8 +5074,107 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   | Match_expr (scrut, arms) ->
       let scrut' = rewrite_expr ctx subst env ~expected:None scrut in
       let sty = infer_ty ctx subst env scrut' in
+      let expected =
+        match expected with
+        | Some _ -> expected
+        | None -> (
+            (* slabob r8a: tuple arms merge element types:
+               a None element takes the sibling Some type *)
+            let tuple_tys =
+              let arm_elems =
+                List.filter_map
+                  (fun (arm : match_arm) ->
+                     match arm.body.tail with
+                     | Some { edesc = Array_lit elems; _ }
+                       when List.length elems >= 2 ->
+                         let env' =
+                           List.fold_left
+                             (fun env (st : stmt) ->
+                                match st.sdesc with
+                                | Let (name, ann, value)
+                                | Let_const (name, ann, value) -> (
+                                    let ty =
+                                      match ann with
+                                      | Some t -> (
+                                          try
+                                            Some
+                                              (resolve_ty ctx
+                                                 subst st.sspan t)
+                                          with _ -> None)
+                                      | None -> (
+                                          try
+                                            infer_ty ctx subst env
+                                              value
+                                          with _ -> None)
+                                    in
+                                    match ty with
+                                    | Some t -> (name, t) :: env
+                                    | None -> env)
+                                | _ -> env)
+                             (arm_env ctx subst env sty arm)
+                             arm.body.stmts
+                         in
+                         Some
+                           (List.map
+                              (fun el ->
+                                 try
+                                   infer_ty ctx subst env' el
+                                 with _ -> None)
+                              elems)
+                     | _ -> None)
+                  arms
+              in
+              match arm_elems with
+              | first :: _
+                when List.for_all
+                       (fun es ->
+                          List.length es = List.length first)
+                       arm_elems ->
+                  let merged =
+                    List.mapi
+                      (fun i _ ->
+                         List.fold_left
+                           (fun acc es ->
+                              match acc with
+                              | Some _ -> acc
+                              | None -> List.nth es i)
+                           None arm_elems)
+                      first
+                  in
+                  if List.for_all Option.is_some merged then
+                    Some (List.filter_map Fun.id merged)
+                  else None
+              | _ -> None
+            in
+            match tuple_tys with
+            | Some tys
+              when List.exists (fun t -> t <> List.hd tys) tys ->
+                Some (Struct_ty (register_tuple ctx tys))
+            | _ ->
+                List.fold_left
+                  (fun acc (arm : match_arm) ->
+                     match acc with
+                     | Some _ -> acc
+                     | None -> (
+                         try
+                           block_tail_ty ctx subst
+                             (arm_env ctx subst env sty arm)
+                             arm.body
+                         with _ -> None))
+                  None arms)
+      in
       let arms' =
-        List.map (rewrite_arm ctx subst env sty expected) arms
+        List.map
+          (rewrite_arm ctx subst env sty expected
+             ~scrut_shape:
+               (match scrut'.edesc with
+                | Call (n, _) -> n ^ "(...)"
+                | Assoc_call (t, m, _) -> t ^ "::" ^ m ^ "(...)"
+                | Method_call (_, m, _) -> "." ^ m ^ "(...)"
+                | Ident n -> n
+                | Field (_, f) -> "." ^ f
+                | _ -> "..."))
+          arms
       in
       mk (Match_expr (scrut', arms'))
   | Switch_expr (scrut, cases) ->
@@ -4382,7 +5285,126 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
         List.map2 (fun (p : closure_param) t -> (p.cpname, t)) params' ptys
         @ env
       in
-      mk (Closure (params', rewrite_expr ctx subst env' ~expected:None body))
+      (* slabob r8a: returns inside a closure belong to
+         the closure, not the enclosing fn ([return None]
+         in a [-> Option<usize>] closure inside a
+         [-> BoxMesh] fn, ops.rt); infer the closure
+         result from its tail/returns for [cur_ret] *)
+      let saved_ret = ctx.cur_ret in
+      let ret_ty =
+        let rec collect_expr acc (x : expr) =
+          match x.edesc with
+          | If_expr (_, t, el) ->
+              let acc = collect_block acc t in
+              (match el with
+               | Some b -> collect_block acc b
+               | None -> acc)
+          | Match_expr (_, arms) ->
+              List.fold_left
+                (fun acc (arm : match_arm) ->
+                   collect_block acc arm.body)
+                acc arms
+          | Unsafe_expr b -> collect_block acc b
+          | _ -> acc
+        and collect_block acc (blk : block) =
+          let acc =
+            List.fold_left
+              (fun acc (st : stmt) ->
+                 match st.sdesc with
+                 | Return (Some e) -> e :: acc
+                 | Block_stmt b | Arena_block b ->
+                     collect_block acc b
+                 | While (_, b) | For (_, _, _, b)
+                 | For_keys (_, _, b) ->
+                     collect_block acc b
+                 | Expr_stmt e -> collect_expr acc e
+                 | Let (_, _, v) | Let_const (_, _, v) ->
+                     collect_expr acc v
+                 | _ -> acc)
+              acc blk.stmts
+          in
+          match blk.tail with
+          | Some e -> e :: collect_expr acc e
+          | None -> acc
+        in
+        let exprs = collect_expr [] body in
+        let infer e =
+          try infer_ty ctx subst env' e with _ -> None
+        in
+        let rec first_some = function
+          | [] -> None
+          | e :: rest -> (
+              match e.edesc with
+              | Some_ctor v -> (
+                  match infer v with
+                  | Some t ->
+                      Some (`Ty (Enum_ty (register_opt ctx t)))
+                  | None -> first_some rest)
+              | Ok_ctor v -> (
+                  match infer v with
+                  | Some t -> Some (`Ok t)
+                  | None -> first_some rest)
+              | _ -> (
+                  match infer e with
+                  | Some t
+                    when opt_payload_of ctx t <> None
+                         || res_payloads_of ctx t <> None ->
+                      Some (`Ty t)
+                  | _ -> first_some rest))
+        in
+        match first_some exprs with
+        | Some (`Ty t) -> Some t
+        | Some (`Ok ok) -> (
+            let rec first_err = function
+              | [] -> None
+              | e :: rest -> (
+                  match e.edesc with
+                  | Err_ctor v -> (
+                      match infer v with
+                      | Some t -> Some t
+                      | None -> first_err rest)
+                  | _ -> first_err rest)
+            in
+            match first_err exprs with
+            | Some err -> Some (Enum_ty (register_res ctx ok err))
+            | None -> None)
+        | None -> (
+            match infer body with
+            | Some _ as t -> t
+            | None ->
+                if
+                  List.exists
+                    (fun e ->
+                       match e.edesc with
+                       | None_ctor | Some_ctor _ -> true
+                       | _ -> false)
+                    exprs
+                then
+                  Some
+                    (Enum_ty
+                       (register_opt ctx (Prim Sa_types.I64)))
+                else if
+                  List.exists
+                    (fun e ->
+                       match e.edesc with
+                       | Ok_ctor _ | Err_ctor _ -> true
+                       | _ -> false)
+                    exprs
+                then
+                  Some
+                    (Enum_ty
+                       (register_res ctx (Prim Sa_types.I64)
+                          (Prim Sa_types.I64)))
+                else None)
+      in
+      (match ret_ty with
+       | Some t -> ctx.cur_ret <- t
+       | None -> ());
+      let body' =
+        rewrite_expr ctx subst env' ~expected:ret_ty body
+      in
+      ctx.cur_ret <- saved_ret;
+      mk (Closure (params', body'))
   | Apply (callee, args) ->
       let args' =
         List.map (rewrite_expr ctx subst env ~expected:None) args
@@ -4728,6 +5750,29 @@ and bt_self_arg span (f : func_decl) recv recv_ty =
           { edesc = Deref recv; espan = span }
       | _ -> recv)
 
+and coerce_deref_arg ctx subst env expected (a : expr) =
+  match expected with
+  | Ref_ty b -> (
+      match infer_ty ctx subst env a with
+      | Some aty when aty <> expected ->
+          let rec layers = function
+            | Rc_ty (_, t) | Box_ty t -> 1 + layers t
+            | Ref_ty t | Mut_ref_ty t -> layers t
+            | t -> if t = b then 0 else -100
+          in
+          let n = layers aty in
+          if n > 0 then
+            let rec wrap i e =
+              if i = 0 then e
+              else
+                wrap (i - 1)
+                  { edesc = Deref e; espan = a.espan }
+            in
+            { edesc = Ref (wrap n a); espan = a.espan }
+          else a
+      | _ -> a)
+  | _ -> a
+
 and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
   match infer_ty ctx subst env recv with
   | Some recv_ty
@@ -4763,22 +5808,223 @@ and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
           let args' =
             List.map2
               (fun (p : param) a ->
-                 rewrite_expr ctx subst env ~expected:(Some p.pty) a)
+                 rewrite_expr ctx subst env ~expected:(Some p.pty)
+                   (coerce_deref_arg ctx subst env p.pty a))
               params all_args
           in
           Some { edesc = Call (call_name, args'); espan = e.espan }
       | None -> None)
   | _ -> None
 
-and rewrite_method_call ctx subst env (e : expr) recv mname args =
+and rewrite_method_call ?(expected : ty option) ctx subst env
+    (e : expr) recv mname args =
   let mk edesc = { edesc; espan = e.espan } in
+  (* slabob r8a: checked-index [at_mut]/[far_mut] place
+     inline (see [infer_method_ty]): the call becomes
+     [&mut recv[i]], a place borrow, never a [&mut] return
+     value.  Bounds panic through the ordinary index
+     lowering. *)
+  let at_mut_inline =
+    match (mname, args) with
+    | ("at_mut" | "far_mut"), [ idx ] -> (
+        match infer_ty ctx subst env recv with
+        | Some ty ->
+            let rec is_indexable = function
+              | Vec_ty _ | Array_ty _ | Slice_ty _ -> true
+              | Ref_ty t | Mut_ref_ty t -> is_indexable t
+              | _ -> false
+            in
+            if is_indexable ty then Some idx else None
+        | None -> None)
+    | _ -> None
+  in
+  (* slabob r8a: Option/Result and/or as a match (the
+     argument evaluated only on the matching side). *)
+  let and_or =
+    match (mname, args) with
+    | ("and" | "or"), [ d ] when Sla_error.is_rattle_compat () -> (
+        match infer_ty ctx subst env recv with
+        | Some ty
+          when opt_payload_of ctx ty <> None
+               || res_payloads_of ctx ty <> None ->
+            Some (ty, d)
+        | _ -> None)
+    | _ -> None
+  in
+  match and_or with
+  | Some (ty, d) ->
+      let ename =
+        match ty with Enum_ty n -> n | _ -> assert false
+      in
+      let (ok_variant, none_variant) =
+        if opt_payload_of ctx ty <> None then ("Some", "None")
+        else ("Ok", "Err")
+      in
+      let recv' = rewrite_expr ctx subst env ~expected:None recv in
+      let d' = rewrite_expr ctx subst env ~expected:(Some ty) d in
+      let pname = "__sla_and_or_p" in
+      let payload_ty =
+        match opt_payload_of ctx ty with
+        | Some p -> p
+        | None -> fst (Option.get (res_payloads_of ctx ty))
+      in
+      let err_ty =
+        match res_payloads_of ctx ty with
+        | Some (_, e) -> e
+        | None -> payload_ty
+      in
+      let rebuild variant binder_ty =
+        ignore binder_ty;
+        { edesc =
+            Enum_lit
+              ( ename, variant,
+                if variant = "None" then []
+                else
+                  [ ( "0",
+                      { edesc = Ident pname; espan = e.espan } )
+                  ] );
+          espan = e.espan }
+      in
+      let arm variant tail =
+        { pat =
+            { pdesc =
+                PEnum
+                  ( ename, variant,
+                    if variant = "None" then [] else [ pname ] );
+              pspan = e.espan };
+          guard = None;
+          body = { stmts = []; tail = Some tail } }
+      in
+      let (ok_tail, none_tail) =
+        if mname = "and" then (d', rebuild none_variant err_ty)
+        else (rebuild ok_variant payload_ty, d')
+      in
+      mk
+        (Match_expr
+           ( recv',
+             [ arm ok_variant ok_tail;
+               arm none_variant none_tail ] ))
+  | None -> (
+  (* slabob r8a: Option/Result map_or(default, f) as a
+     match (default evaluated only on None/Err). *)
+  let map_or =
+    match (mname, args) with
+    | "map_or", [ d; c ] when Sla_error.is_rattle_compat () -> (
+        match infer_ty ctx subst env recv with
+        | Some ty -> (
+            match opt_payload_of ctx ty with
+            | Some payload -> Some (`Opt (ty, payload, d, c))
+            | None -> (
+                match res_payloads_of ctx ty with
+                | Some (ok_ty, _) -> Some (`Res (ty, ok_ty, d, c))
+                | None -> None))
+        | None -> None)
+    | _ -> None
+  in
+  match map_or with
+  | Some kind ->
+      let (ty, payload, d, c, ok_variant, none_variant) =
+        match kind with
+        | `Opt (ty, payload, d, c) ->
+            (ty, payload, d, c, "Some", "None")
+        | `Res (ty, payload, d, c) ->
+            (ty, payload, d, c, "Ok", "Err")
+      in
+      let ename =
+        match ty with Enum_ty n -> n | _ -> assert false
+      in
+      let recv' = rewrite_expr ctx subst env ~expected:None recv in
+      let c' =
+        match kind with
+        | `Opt _ ->
+            rewrite_opt_closure ctx subst env e c payload `Map
+        | `Res _ -> (
+            match res_payloads_of ctx ty with
+            | Some (ok_ty, err_ty) ->
+                rewrite_res_closure ctx subst env e c ok_ty
+                  err_ty `Map
+            | None -> c)
+      in
+      let pname = "__sla_map_or_p" in
+      let result_ty =
+        match closure_result_with ctx subst env c payload with
+        | Some t -> Some t
+        | None -> infer_ty ctx subst env d
+      in
+      let d' =
+        rewrite_expr ctx subst env ~expected:result_ty d
+      in
+      let arm variant bindings tail =
+        { pat =
+            { pdesc = PEnum (ename, variant, bindings);
+              pspan = e.espan };
+          guard = None;
+          body = { stmts = []; tail = Some tail } }
+      in
+      mk
+        (Match_expr
+           ( recv',
+             [ arm ok_variant [ pname ]
+                 { edesc =
+                     Apply
+                       ( c',
+                         [ { edesc = Ident pname;
+                             espan = e.espan } ] );
+                   espan = e.espan };
+               arm none_variant [ "_" ] d' ] ))
+  | None -> (
+  (* slabob r8a: String push/push_str append through the
+     computed-string concatenation surface (the place is
+     reassigned the concatenated value). *)
+  let string_push =
+    match (mname, args) with
+    | ("push_str" | "push"), [ a ] -> (
+        match infer_ty ctx subst env recv with
+        | Some
+            ( Prim Sa_types.Ptr
+            | Ref_ty (Prim Sa_types.Ptr)
+            | Mut_ref_ty (Prim Sa_types.Ptr) ) ->
+            Some a
+        | _ -> None)
+    | _ -> None
+  in
+  match string_push with
+  | Some a ->
+      let place =
+        match infer_ty ctx subst env recv with
+        | Some (Ref_ty _ | Mut_ref_ty _) ->
+            { edesc = Deref recv; espan = e.espan }
+        | _ -> recv
+      in
+      let piece =
+        if mname = "push" then
+          { edesc = Call ("__sla_char_str", [ a ]);
+            espan = e.espan }
+        else a
+      in
+      let value =
+        { edesc = Binary (Add, place, piece); espan = e.espan }
+      in
+      mk
+        (Unsafe_expr
+           { stmts =
+               [ { sdesc = Place_assign (place, None, value);
+                   sspan = e.espan } ];
+             tail = None })
+  | None -> (
+  match at_mut_inline with
+  | Some idx ->
+      let recv' = rewrite_expr ctx subst env ~expected:None recv in
+      let idx' = rewrite_expr ctx subst env ~expected:None idx in
+      mk (Ref_mut { edesc = Index (recv', idx'); espan = e.espan })
+  | None -> (
   let gmethod =
     match infer_ty ctx subst env recv with
     | Some ty -> (
         match gmethod_target_of_ty ty with
         | Some target ->
-            instantiate_gmethod ctx subst env e target mname
-              args ~soft:false
+            instantiate_gmethod ?expected ctx subst env e
+              target mname args ~soft:false
         | None -> None)
     | None -> None
   in
@@ -4837,11 +6083,37 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
   match rty with
   | Some ty ->
       (match res_payloads_of ctx ty with
-       | Some (ok_ty, _) ->
+       | Some (ok_ty, err_ty) ->
            let args' =
              match (mname, args) with
              | "unwrap_or", [ d ] ->
                  [ rewrite_expr ctx subst env ~expected:(Some ok_ty) d ]
+             | "map", [ c ] when Sla_error.is_rattle_compat () ->
+                 [ rewrite_res_closure ctx subst env e c ok_ty
+                     err_ty `Map ]
+             | "and_then", [ c ]
+               when Sla_error.is_rattle_compat () ->
+                 [ rewrite_res_closure ctx subst env e c ok_ty
+                     err_ty `And_then ]
+             | "map_err", [ c ]
+               when Sla_error.is_rattle_compat () ->
+                 [ rewrite_res_closure ctx subst env e c ok_ty
+                     err_ty `Map_err ]
+             | "unwrap_or_else", [ c ]
+               when Sla_error.is_rattle_compat () ->
+                 [ rewrite_res_closure ctx subst env e c ok_ty
+                     err_ty `Unwrap_or_else ]
+             | "as_ref", [] when Sla_error.is_rattle_compat () ->
+                 ignore
+                   (register_res ctx (Ref_ty ok_ty)
+                      (Ref_ty err_ty));
+                 []
+             | "ok", [] when Sla_error.is_rattle_compat () ->
+                 ignore (register_opt ctx ok_ty);
+                 []
+             | "err", [] when Sla_error.is_rattle_compat () ->
+                 ignore (register_opt ctx err_ty);
+                 []
              | _ ->
                  List.map
                    (rewrite_expr ctx subst env ~expected:None)
@@ -4862,6 +6134,31 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
              | "unwrap_or_else", [ c ] ->
                  [ rewrite_opt_closure ctx subst env e c payload
                      `Unwrap_or_else ]
+             | "filter", [ c ]
+               when Sla_error.is_rattle_compat () ->
+                 [ rewrite_opt_closure ctx subst env e c payload
+                     `Filter ]
+             | "ok_or_else", [ c ]
+               when Sla_error.is_rattle_compat () ->
+                 [ rewrite_opt_closure ctx subst env e c payload
+                     `Ok_or_else ]
+             | "ok_or", [ d ]
+               when Sla_error.is_rattle_compat () -> (
+                 match infer_ty ctx subst env d with
+                 | Some err_ty ->
+                     ignore (register_res ctx payload err_ty);
+                     [ rewrite_expr ctx subst env
+                         ~expected:(Some err_ty) d ]
+                 | None ->
+                     err e.espan
+                       "cannot infer the Option.ok_or error \
+                        type in the slabob subset")
+             | "as_ref", [] when Sla_error.is_rattle_compat () ->
+                 ignore (register_opt ctx (Ref_ty payload));
+                 []
+             | "as_mut", [] when Sla_error.is_rattle_compat () ->
+                 ignore (register_opt ctx (Mut_ref_ty payload));
+                 []
              | _ ->
                  List.map
                    (rewrite_expr ctx subst env ~expected:None)
@@ -4917,7 +6214,11 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
                      List.map
                        (rewrite_expr ctx subst env ~expected:None)
                        args)
-             | Struct_ty tname | Enum_ty tname ->
+             | Struct_ty tname | Enum_ty tname
+             | Ref_ty (Struct_ty tname | Enum_ty tname)
+             | Mut_ref_ty (Struct_ty tname | Enum_ty tname)
+             | Rc_ty (_, (Struct_ty tname | Enum_ty tname))
+             | Box_ty (Struct_ty tname | Enum_ty tname) ->
                  (match slabob_user_method ctx tname mname with
                   | Some (f, (Self_copy | Self_ref | Self_mut))
                     when List.length f.params - 1 = List.length args ->
@@ -4968,7 +6269,7 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
       mk
         (Method_call
            ( recv', mname,
-             List.map (rewrite_expr ctx subst env ~expected:None) args ))))
+             List.map (rewrite_expr ctx subst env ~expected:None) args ))))))))
 
 and rewrite_iter_closure ctx subst env (e : expr) (c : expr) elem =
   match c.edesc with
@@ -5172,20 +6473,31 @@ and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
       in
       let env' =
         match (kind, params') with
-        | `Unwrap_or_else, [] -> env
-        | (`Map | `And_then), [ p ] -> (p.cpname, payload) :: env
-        | `Unwrap_or_else, _ ->
+        | (`Unwrap_or_else | `Ok_or_else), [] -> env
+        | (`Map | `And_then | `Filter), [ p ] ->
+            (p.cpname, payload) :: env
+        | (`Unwrap_or_else | `Ok_or_else), _ ->
             err e.espan
-              "Option.unwrap_or_else takes a zero-parameter \
-               closure in sla unit 13"
+              "Option.unwrap_or_else/ok_or_else take a \
+               zero-parameter closure in sla unit 13"
         | _ ->
             err e.espan
-              "Option.map/and_then take a one-parameter closure \
-               in sla unit 13"
+              "Option.map/and_then/filter take a \
+               one-parameter closure in sla unit 13"
       in
       let expected =
         match kind with
         | `Unwrap_or_else -> Some payload
+        | `Filter -> Some (Prim Sa_types.I1)
+        | `Ok_or_else -> (
+            match infer_ty ctx subst env' body with
+            | Some err_ty ->
+                ignore (register_res ctx payload err_ty);
+                Some err_ty
+            | None ->
+                err e.espan
+                  "cannot infer the Option.ok_or_else error \
+                   type in the slabob subset")
         | `Map ->
             (match infer_ty ctx subst env' body with
              | Some u ->
@@ -5215,6 +6527,14 @@ and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
         edesc =
           Closure
             (params', rewrite_expr ctx subst env' ~expected body) }
+  | Ident name
+    when (not (List.mem_assoc name env))
+         && Hashtbl.mem ctx.fn_sigs name ->
+      (* slabob r8a: fn item as combinator argument
+         ([and_then(parse_i64)]) *)
+      rewrite_opt_closure ctx subst env e
+        (rewrite_expr ctx subst env ~expected:None c)
+        payload kind
   | Ident name ->
       check_ident ctx env c name;
       (match (kind, List.assoc_opt name env) with
@@ -5239,7 +6559,116 @@ and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
         "Option.map/and_then/unwrap_or_else argument must be a \
          closure literal or closure binding in sla unit 13"
 
-and rewrite_arm ctx subst env sty expected (arm : match_arm) : match_arm =
+(* slabob r8a: [Result] combinator closure rewriting,
+   mirroring [rewrite_opt_closure]: [map]/[and_then] bind
+   the ok payload, [map_err]/[unwrap_or_else] the err
+   payload; the result enum is registered so the lowering
+   finds its layout.  [and_then] must keep the error type
+   (Rust's [E] is fixed), checked loudly. *)
+and rewrite_res_closure ctx subst env (e : expr) (c : expr)
+    ok_ty err_ty kind =
+  match c.edesc with
+  | Closure (params, body) ->
+      let params' =
+        List.map
+          (fun (p : closure_param) ->
+             { p with
+               cpty = Option.map (resolve_ty ctx subst e.espan) p.cpty })
+          params
+      in
+      let payload =
+        match kind with
+        | `Map | `And_then -> ok_ty
+        | `Map_err | `Unwrap_or_else -> err_ty
+      in
+      let env' =
+        match params' with
+        | [ p ] -> (p.cpname, payload) :: env
+        | _ ->
+            err e.espan
+              "Result.map/and_then/map_err/unwrap_or_else \
+               take a one-parameter closure in the slabob \
+               subset"
+      in
+      let expected =
+        match kind with
+        | `Unwrap_or_else -> Some ok_ty
+        | `Map -> (
+            match infer_ty ctx subst env' body with
+            | Some u ->
+                ignore (register_res ctx u err_ty);
+                Some u
+            | None ->
+                err e.espan
+                  "cannot infer the Result.map result type in \
+                   the slabob subset")
+        | `Map_err -> (
+            match infer_ty ctx subst env' body with
+            | Some f ->
+                ignore (register_res ctx ok_ty f);
+                Some f
+            | None ->
+                err e.espan
+                  "cannot infer the Result.map_err error type \
+                   in the slabob subset")
+        | `And_then -> (
+            match infer_ty ctx subst env' body with
+            | Some t -> (
+                match res_payloads_of ctx t with
+                | Some (_, f) when f = err_ty -> Some t
+                | Some (_, f) ->
+                    err e.espan
+                      (Printf.sprintf
+                         "Result.and_then closure returns \
+                          Result<_, %s>; the error type must \
+                          stay %s in the slabob subset"
+                         (ty_name_of f) (ty_name_of err_ty))
+                | None ->
+                    err e.espan
+                      (Printf.sprintf
+                         "Result.and_then closure returns %s; \
+                          it must return a Result in the \
+                          slabob subset"
+                         (ty_name_of t)))
+            | None ->
+                err e.espan
+                  "cannot infer the Result.and_then result \
+                   type in the slabob subset")
+      in
+      { c with
+        edesc =
+          Closure
+            (params', rewrite_expr ctx subst env' ~expected body) }
+  | Ident name
+    when (not (List.mem_assoc name env))
+         && Hashtbl.mem ctx.fn_sigs name ->
+      rewrite_res_closure ctx subst env e
+        (rewrite_expr ctx subst env ~expected:None c)
+        ok_ty err_ty kind
+  | Ident name ->
+      check_ident ctx env c name;
+      (match List.assoc_opt name env with
+       | Some (Closure_ty _) -> ()
+       | _ ->
+           err e.espan
+             "Result combinator argument must be a closure \
+              literal or closure binding in the slabob subset");
+      c
+  | _ ->
+      err e.espan
+        "Result combinator argument must be a closure \
+         literal or closure binding in the slabob subset"
+
+and rewrite_arm ctx subst env sty expected ?(scrut_shape = "...")
+    (arm : match_arm) : match_arm =
+  let sty =
+    match sty with
+    | Some (Ref_ty t | Mut_ref_ty t)
+      when opt_payload_of ctx t <> None
+           || res_payloads_of ctx t <> None ->
+        Some t
+    | other -> other
+  in
   let opt_mangled () =
     match sty with
     | Some t ->
@@ -5254,9 +6683,11 @@ and rewrite_arm ctx subst env sty expected (arm : match_arm) : match_arm =
                   (ty_name_of t)))
     | None ->
         err arm.pat.pspan
-          "cannot infer the scrutinee type of this match in \
-           sla unit 13 (bind the scrutinee with a type \
-           annotation first)"
+          (Printf.sprintf
+             "cannot infer the scrutinee type of this match \
+              on %s in sla unit 13 (bind the scrutinee with \
+              a type annotation first)"
+             scrut_shape)
   in
   let res_mangled () =
     match sty with
@@ -5272,9 +6703,11 @@ and rewrite_arm ctx subst env sty expected (arm : match_arm) : match_arm =
                   (ty_name_of t)))
     | None ->
         err arm.pat.pspan
-          "cannot infer the scrutinee type of this match in \
-           sla unit 14 (bind the scrutinee with a type \
-           annotation first)"
+          (Printf.sprintf
+             "cannot infer the scrutinee type of this match \
+              on %s in sla unit 14 (bind the scrutinee with \
+              a type annotation first)"
+             scrut_shape)
   in
   let (pat', env') =
     match arm.pat.pdesc with
@@ -5401,12 +6834,36 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
      annotate-the-binding error. *)
   let saved_none_anns = !(ctx.none_anns) in
   let has_none_let =
-    List.exists
-      (fun (s : stmt) ->
-         match s.sdesc with
-         | Let (_, None, { edesc = None_ctor; _ }) -> true
-         | _ -> false)
-      b.stmts
+    let rec in_block (blk : block) =
+      List.exists in_stmt blk.stmts
+      || (match blk.tail with
+          | Some e -> in_expr e
+          | None -> false)
+    and in_stmt (s : stmt) =
+      match s.sdesc with
+      | Let (_, None, { edesc = None_ctor; _ }) -> true
+      | Block_stmt blk | Arena_block blk -> in_block blk
+      | While (_, blk) | For (_, _, _, blk)
+      | For_keys (_, _, blk) ->
+          in_block blk
+      | Expr_stmt e -> in_expr e
+      | Let (_, _, v) | Let_const (_, _, v) -> in_expr v
+      | Place_assign (_, _, v) -> in_expr v
+      | Return (Some e) -> in_expr e
+      | _ -> false
+    and in_expr (e : expr) =
+      match e.edesc with
+      | If_expr (_, t, el) ->
+          in_block t
+          || (match el with Some blk -> in_block blk | None -> false)
+      | Match_expr (_, arms) ->
+          List.exists
+            (fun (arm : match_arm) -> in_block arm.body)
+            arms
+      | Unsafe_expr blk -> in_block blk
+      | _ -> false
+    in
+    in_block b
   in
   if has_none_let then begin
     let found = ref [] in
@@ -5415,15 +6872,16 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
         found :=
           (name, Enum_ty (register_opt ctx payload)) :: !found
     in
+    let scan_env = ref env in
     let payload_of_value (v : expr) =
       match v.edesc with
       | Some_ctor { edesc = Int_lit _; _ } ->
           (* an unsuffixed integer literal payload widens to
              the [i64] the assignment site would infer *)
           Some (Prim Sa_types.I64)
-      | Some_ctor inner -> infer_ty ctx subst env inner
+      | Some_ctor inner -> infer_ty ctx subst !scan_env inner
       | _ -> (
-          match infer_ty ctx subst env v with
+          match infer_ty ctx subst !scan_env v with
           | Some t -> opt_payload_of ctx t
           | None -> None)
     in
@@ -5441,7 +6899,20 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
       | While (_, blk) | For (_, _, _, blk)
       | For_keys (_, _, blk) ->
           scan_block blk
-      | Let (_, _, v) | Let_const (_, _, v) -> scan_expr v
+      | Let (name, ann, v) | Let_const (name, ann, v) ->
+          scan_expr v;
+          let ty =
+            match ann with
+            | Some t -> (
+                try Some (resolve_ty ctx subst s.sspan t)
+                with _ -> None)
+            | None -> (
+                try infer_ty ctx subst !scan_env v
+                with _ -> None)
+          in
+          (match ty with
+           | Some t -> scan_env := (name, t) :: !scan_env
+           | None -> ())
       | Return (Some e) -> scan_expr e
       | Place_assign (_, _, v) -> scan_expr v
       | Nullish_assign (_, v) -> scan_expr v
@@ -5469,13 +6940,347 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
           scan_expr c;
           scan_block t;
           Option.iter scan_block el
-      | Match_expr (_, arms) ->
-          List.iter (fun (arm : match_arm) -> scan_block arm.body) arms
+      | Match_expr (scrut, arms) ->
+          let sty =
+            try infer_ty ctx subst !scan_env scrut
+            with _ -> None
+          in
+          List.iter
+            (fun (arm : match_arm) ->
+               let saved = !scan_env in
+               scan_env := arm_env ctx subst saved sty arm;
+               scan_block arm.body;
+               scan_env := saved)
+            arms
       | Unsafe_expr blk -> scan_block blk
       | _ -> ()
     in
     scan_block b;
     ctx.none_anns := !found @ saved_none_anns
+  end;
+  (* slabob r8a: [let mut out = room(n)] -- a generic call
+     whose type parameter only appears in the return type
+     gets its annotation from later uses in this block:
+     [out.push(v)]/[out.put(v)] element type, or the block
+     tail / return position expected type. *)
+  let saved_gen_anns = !(ctx.gen_anns) in
+  let gen_lets =
+    let rec collect_block (blk : block) acc =
+      List.fold_left collect_stmt acc blk.stmts
+    and collect_stmt acc (s : stmt) =
+      match s.sdesc with
+      | Let (name, None, { edesc = Call (fname, _); _ })
+        when Hashtbl.mem ctx.gfns fname ->
+          name :: acc
+      | Let (name, None, { edesc = Array_lit _; _ }) ->
+          name :: acc
+      | Let
+          ( name,
+            None,
+            { edesc = Call ("__sla_uninit", _); _ } ) ->
+          name :: acc
+      | Let (name, None, { edesc = Ok_ctor _ | Err_ctor _; _ }) ->
+          name :: acc
+      | Let
+          ( name,
+            None,
+            { edesc =
+                Assoc_call ("Vec", ("new" | "with_capacity"), _);
+              _ } ) ->
+          name :: acc
+      | Block_stmt blk | Arena_block blk -> collect_block blk acc
+      | While (_, blk) | For (_, _, _, blk)
+      | For_keys (_, _, blk) ->
+          collect_block blk acc
+      | Expr_stmt e -> collect_expr acc e
+      | Let (_, _, v) | Let_const (_, _, v) -> collect_expr acc v
+      | Place_assign (_, _, v) -> collect_expr acc v
+      | Return (Some e) -> collect_expr acc e
+      | _ -> acc
+    and collect_expr acc (e : expr) =
+      match e.edesc with
+      | If_expr (_, t, el) ->
+          let acc = collect_block t acc in
+          (match el with
+           | Some blk -> collect_block blk acc
+           | None -> acc)
+      | Match_expr (_, arms) ->
+          List.fold_left
+            (fun acc (arm : match_arm) ->
+               collect_block arm.body acc)
+            acc arms
+      | Unsafe_expr blk -> collect_block blk acc
+      | _ -> acc
+    in
+    collect_block b []
+  in
+  if gen_lets <> [] then begin
+    let found = ref [] in
+    let record name ty =
+      if
+        (List.mem name gen_lets
+         || List.exists
+              (fun g ->
+                 String.length name > String.length g
+                 && String.sub name 0 (String.length g) = g)
+              gen_lets)
+        && not (List.mem_assoc name !found)
+      then begin
+        found := (name, ty) :: !found
+      end
+    in
+    let scan_env = ref env in
+    (* slabob r8a: tuple-destructured bindings whose type
+       only appears at a later assignment ([let (.., mut r)
+       = (.., Ok(())); r = prepare_frame(..);]) connect the
+       tuple element to the assigned type. *)
+    let links = ref [] in
+    let assign_tys = ref [] in
+    let safe_infer e =
+      try infer_ty ctx subst !scan_env e with _ -> None
+    in
+    let rec scan_block (blk : block) =
+      List.iter scan_stmt blk.stmts;
+      (match blk.tail with
+       | Some { edesc = Ident name; _ } -> (
+           match expected with
+           | Some ty -> record name ty
+           | None -> ())
+       | Some e -> scan_expr e
+       | None -> ())
+    and scan_stmt (s : stmt) =
+      match s.sdesc with
+      | Let
+          ( name,
+            None,
+            { edesc =
+                Index
+                  ( { edesc = Ident tmp; _ },
+                    { edesc = Int_lit (lex, _); _ } );
+              _ } )
+        when List.mem tmp gen_lets ->
+          links := (name, tmp, lex) :: !links
+      | Let (name, ann, v) | Let_const (name, ann, v) ->
+          scan_expr v;
+          let ty =
+            match ann with
+            | Some t -> (
+                try Some (resolve_ty ctx subst s.sspan t)
+                with _ -> None)
+            | None -> (
+                try safe_infer v
+                with _ -> None)
+          in
+          (match ty with
+           | Some t -> scan_env := (name, t) :: !scan_env
+           | None -> ())
+      | Expr_stmt e -> scan_expr e
+      | Block_stmt blk | Arena_block blk -> scan_block blk
+      | While (c, blk) ->
+          scan_expr c;
+          scan_block blk
+      | For (_, lo, hi, blk) ->
+          scan_expr lo;
+          scan_expr hi;
+          scan_block blk
+      | For_keys (name, recv, blk) ->
+          scan_expr recv;
+          let saved = !scan_env in
+          (match safe_infer recv with
+           | Some (Iter_ty elem) ->
+               scan_env := (name, elem) :: !scan_env
+           | Some (Vec_ty elem) ->
+               scan_env := (name, Ref_ty elem) :: !scan_env
+           | Some (Ref_ty (Vec_ty elem))
+           | Some (Mut_ref_ty (Vec_ty elem)) ->
+               scan_env := (name, Ref_ty elem) :: !scan_env
+           | Some (Slice_ty elem) ->
+               scan_env := (name, Ref_ty elem) :: !scan_env
+           | _ -> ());
+          scan_block blk;
+          scan_env := saved
+      | Return (Some ({ edesc = Ident name; _ } as e)) ->
+          if ctx.cur_ret <> Prim Sa_types.Void then
+            record name ctx.cur_ret;
+          scan_expr e
+      | Return (Some e) -> scan_expr e
+      | Place_assign
+          ( place,
+            _,
+            { edesc =
+                Index
+                  ( { edesc = Ident name; _ },
+                    { edesc = Int_lit (lex, _); _ } );
+              _ } ) ->
+          (match safe_infer place with
+           | Some ty -> record (name ^ "\x00" ^ lex) ty
+           | None -> ());
+          scan_expr place
+      | Place_assign ({ edesc = Ident name; _ }, _, v) ->
+          (match
+             match v.edesc with
+             | Err_ctor payload ->
+                 Option.map
+                   (fun pt ->
+                      Generic_ty
+                        ("Result", [ Prim Sa_types.Void; pt ]))
+                   (safe_infer payload)
+             | _ -> safe_infer v
+           with
+           | Some ty ->
+               record name ty;
+               if not (List.mem_assoc name !assign_tys) then
+                 assign_tys := (name, ty) :: !assign_tys
+           | None -> ());
+          scan_expr v
+      | Place_assign (place, _, v) ->
+          scan_expr place;
+          scan_expr v
+      | Nullish_assign (place, v) ->
+          scan_expr place;
+          scan_expr v
+      | _ -> ()
+    and scan_expr (e : expr) =
+      match e.edesc with
+      | Method_call
+          ( recv,
+            ("push" | "put" | "push_within_capacity"),
+            [ v ] ) ->
+          let rec recv_names e =
+            match e.edesc with
+            | Ident name -> [ name ]
+            | Ref inner | Ref_mut inner | Borrow inner ->
+                recv_names inner
+            | If_expr (_, t, Some el) ->
+                (match t.tail with
+                 | Some tail -> recv_names tail
+                 | None -> [])
+                @ (match el.tail with
+                   | Some tail -> recv_names tail
+                   | None -> [])
+            | _ -> []
+          in
+          (match safe_infer v with
+           | Some elem ->
+               List.iter
+                 (fun name -> record name (Vec_ty elem))
+                 (recv_names recv)
+           | None -> ());
+          scan_expr recv;
+          scan_expr v
+      | Call (fname, args) ->
+          let sig_opt =
+            match Hashtbl.find_opt ctx.fn_sigs fname with
+            | Some f -> Some f
+            | None ->
+                if Hashtbl.mem ctx.gfns fname then
+                  try
+                    let targs =
+                      infer_generic_targs ctx subst !scan_env e
+                        fname args
+                    in
+                    let mangled =
+                      instantiate_fn ctx e.espan fname targs
+                    in
+                    Hashtbl.find_opt ctx.fn_sigs mangled
+                  with _ -> None
+                else None
+          in
+          (match sig_opt with
+           | Some f
+             when List.length f.params = List.length args ->
+               List.iter2
+                 (fun (pp : param) a ->
+                    match a.edesc with
+                    | Ident name
+                    | Ref { edesc = Ident name; _ }
+                    | Ref_mut { edesc = Ident name; _ }
+                    | Borrow { edesc = Ident name; _ } ->
+                        record name pp.pty
+                    | _ -> ())
+                 f.params args
+           | _ -> ());
+          List.iter scan_expr args
+      | Method_call (recv, mname, args) ->
+          (match safe_infer recv with
+           | Some ty -> (
+               let rec strip = function
+                 | Ref_ty t | Mut_ref_ty t | Box_ty t
+                 | Rc_ty (_, t) ->
+                     strip t
+                 | t -> t
+               in
+               match strip ty with
+               | Struct_ty tname | Enum_ty tname -> (
+                   match slabob_user_method ctx tname mname with
+                   | Some (f, _)
+                     when List.length f.params
+                          = List.length args
+                          || List.length f.params
+                             = List.length args + 1 ->
+                       let params =
+                         if
+                           List.length f.params
+                           = List.length args + 1
+                         then List.tl f.params
+                         else f.params
+                       in
+                       List.iter2
+                         (fun (pp : param) a ->
+                            match a.edesc with
+                            | Ident name
+                            | Ref { edesc = Ident name; _ }
+                            | Ref_mut
+                                { edesc = Ident name; _ }
+                            | Borrow { edesc = Ident name; _ } ->
+                                record name pp.pty
+                            | _ -> ())
+                         params args
+                   | _ -> ())
+               | _ -> ())
+           | None -> ());
+          scan_expr recv;
+          List.iter scan_expr args
+      | Assoc_call (_, _, args) | Generic_call (_, _, args) ->
+          List.iter scan_expr args
+      | If_expr (c, t, el) ->
+          scan_expr c;
+          scan_block t;
+          Option.iter scan_block el
+      | Match_expr (scrut, arms) ->
+          scan_expr scrut;
+          let sty = safe_infer scrut in
+          List.iter
+            (fun (arm : match_arm) ->
+               let saved = !scan_env in
+               scan_env := arm_env ctx subst saved sty arm;
+               scan_block arm.body;
+               scan_env := saved)
+            arms
+      | Unsafe_expr blk -> scan_block blk
+      | Binary (_, a, b) ->
+          scan_expr a;
+          scan_expr b
+      | Unary (_, a) | Deref a | Ref a | Ref_mut a | Borrow a
+      | Try a | Cast (a, _) | Field (a, _) ->
+          scan_expr a
+      | Index (a, b) ->
+          scan_expr a;
+          scan_expr b
+      | _ -> ()
+    in
+    scan_block b;
+    (* second pass: inner room/Vec lets resolved in pass 1
+       seed the scan env so outer puts infer *)
+    scan_env := !found @ env;
+    scan_block b;
+    List.iter
+      (fun (name, tmp, lex) ->
+         match List.assoc_opt name !assign_tys with
+         | Some ty -> record (tmp ^ "\x00" ^ lex) ty
+         | None -> ())
+      !links;
+    ctx.gen_anns := !found @ saved_gen_anns
   end;
   let (stmts', env') =
     List.fold_left
@@ -5490,6 +7295,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
   ctx.using_scopes := saved_scopes;
   ctx.closure_env := saved_closure_env;
   ctx.none_anns := saved_none_anns;
+  ctx.gen_anns := saved_gen_anns;
   { stmts = List.rev stmts'; tail }
 
 and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
@@ -5499,6 +7305,17 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
       let ann =
         match (ann, value.edesc) with
         | None, None_ctor -> List.assoc_opt name !(ctx.none_anns)
+        | None, (Ok_ctor _ | Err_ctor _) ->
+            List.assoc_opt name !(ctx.gen_anns)
+        | None, Assoc_call ("Vec", ("new" | "with_capacity"), _) ->
+            List.assoc_opt name !(ctx.gen_anns)
+        | None, Call ("__sla_uninit", _) ->
+            List.assoc_opt name !(ctx.gen_anns)
+        | None, Call (fname, _)
+          when Hashtbl.mem ctx.gfns fname -> (
+            match List.assoc_opt name !(ctx.gen_anns) with
+            | Some _ as hit -> hit
+            | None -> ann)
         | _ -> ann
       in
       let ann' = Option.map (resolve_ty ctx subst s.sspan) ann in
@@ -5536,7 +7353,82 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
                    (strip value).edesc) } )
         | _ -> (ann', value)
       in
-      let value' = rewrite_expr ctx subst env ~expected:ann' value in
+      let value' =
+        match (ann', value.edesc) with
+        | _, Call ("__sla_uninit", _) ->
+            let zero =
+              match ann' with
+              | Some (Vec_ty _) ->
+                  { edesc = Assoc_call ("Vec", "new", []);
+                    espan = value.espan }
+              | Some (Prim Sa_types.Ptr) ->
+                  { edesc = String_lit ""; espan = value.espan }
+              | Some (Prim Sa_types.I1) ->
+                  { edesc = Bool_lit false; espan = value.espan }
+              | Some (Prim (Sa_types.F32 | Sa_types.F64)) ->
+                  { edesc = Float_lit 0.0; espan = value.espan }
+              | _ ->
+                  { edesc = Int_lit ("0", None);
+                    espan = value.espan }
+            in
+            rewrite_expr ctx subst env ~expected:ann' zero
+        | None, Array_lit elems
+          when List.length elems >= 2
+               && (let tys =
+                     List.map
+                       (fun el ->
+                          try infer_ty ctx subst env el
+                          with _ -> None)
+                       elems
+                   in
+                   List.for_all Option.is_some tys
+                   && (let ts = List.filter_map Fun.id tys in
+                       List.exists (fun t -> t <> List.hd ts) ts))
+          ->
+            (* slabob r8a: heterogeneous tuple literal let
+               ([let m = (rl(..), usize::MAX)]) is the
+               generated pair struct, not an array *)
+            let tys =
+              List.map
+                (fun el ->
+                   match infer_ty ctx subst env el with
+                   | Some t -> t
+                   | None -> Prim Sa_types.I32)
+                elems
+            in
+            let sname = register_tuple ctx tys in
+            { value with
+              edesc =
+                Struct_lit
+                  ( sname,
+                    List.mapi
+                      (fun i el ->
+                         ( string_of_int i,
+                           rewrite_expr ctx subst env
+                             ~expected:(Some (List.nth tys i))
+                             el ))
+                      elems,
+                    None ) }
+        | None, Array_lit elems
+          when List.exists
+                 (fun (k, _) ->
+                    String.length k > String.length name
+                    && String.sub k 0 (String.length name) = name)
+                 !(ctx.gen_anns) ->
+            { value with
+              edesc =
+                Array_lit
+                  (List.mapi
+                     (fun i el ->
+                        rewrite_expr ctx subst env
+                          ~expected:
+                            (List.assoc_opt
+                               (name ^ "\x00" ^ string_of_int i)
+                               !(ctx.gen_anns))
+                          el)
+                     elems) }
+        | _ -> rewrite_expr ctx subst env ~expected:ann' value
+      in
       (match closure_lit with
        | Some (params, body) ->
            ctx.closure_env :=
@@ -5558,6 +7450,24 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
           | Let_const _ -> Let_const (name, ann', value')
           | _ -> Let (name, ann', value')),
        (name, ty) :: env)
+  | Place_assign
+      ( { edesc = Array_lit places; _ },
+        None,
+        { edesc = Array_lit values; _ } )
+    when List.length places = List.length values ->
+      (* slabob r8a: tuple assignment [(a, b) = (x, room(n))]
+         rewrites elementwise so each value sees its place
+         type as the expected type *)
+      let stmts =
+        List.map2
+          (fun p v ->
+             fst
+               (rewrite_stmt ctx subst env
+                  { sdesc = Place_assign (p, None, v);
+                    sspan = s.sspan }))
+          places values
+      in
+      (mk (Block_stmt { stmts; tail = None }), env)
   | Place_assign (place, compound, value) -> (
       (* slabob P0-E: [a += b] on a struct with an
          [add_assign] (std AddAssign) method dispatches to
@@ -5879,6 +7789,9 @@ let make_ctx (prog : program) ~validate =
       plain_structs = Hashtbl.create ty_cap;
       opaque_structs = Hashtbl.create 8;
       plain_enums = Hashtbl.create ty_cap;
+      aliases = Hashtbl.create 8;
+      alias_warned = Hashtbl.create 8;
+      alias_depth = ref 0;
       plain_struct_names = Hashtbl.create ty_cap;
       plain_enum_names = Hashtbl.create ty_cap;
       fn_sigs = Hashtbl.create fn_cap; ov_sets = Hashtbl.create 8;
@@ -5892,6 +7805,7 @@ let make_ctx (prog : program) ~validate =
       gen_impl_templates = Hashtbl.create 4;
       pending_gen_impls = ref [];
       none_anns = ref [];
+      gen_anns = ref [];
       inst_info = Hashtbl.create 8; opt_enums = Hashtbl.create 8;
       res_enums = Hashtbl.create 8;
       inst_fns = Hashtbl.create 8; fn_queue = Queue.create ();
@@ -5968,6 +7882,12 @@ let make_ctx (prog : program) ~validate =
        match d with
        | Struct sd when sd.sopaque ->
            Hashtbl.replace ctx.opaque_structs sd.sname ()
+       | _ -> ())
+    prog.decls;
+  List.iter
+    (fun d ->
+       match d with
+       | Type_alias ad -> Hashtbl.replace ctx.aliases ad.aname ad
        | _ -> ())
     prog.decls;
   List.iter
@@ -6521,7 +8441,7 @@ let monomorphize (prog : program) : program =
                                  (resolve_ty ctx [] p.mpspan)
                                  p.mpty })
                         m.mparams })
-         | Import _ | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ -> Some d)
+         | Import _ | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ | Type_alias _ -> Some d)
       prog.decls
   in
   (* Drain every instantiation queue to a fixpoint:

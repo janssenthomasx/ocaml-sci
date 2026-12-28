@@ -3066,6 +3066,137 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
     | None -> i64_ty
   in
   match (tname, member) with
+  | (("std::io" | "io"), ("stdin" | "stdout" | "stderr"))
+    when Sla_error.is_rattle_compat () -> (
+      (* slabob r8a: [std::io::stdout()] is the generated
+         handle struct over fd 1 (likewise stdin/stderr). *)
+      match args with
+      | [] ->
+          let ty =
+            Struct_ty
+              ("__SlaIo"
+               ^ String.capitalize_ascii member)
+          in
+          ( [],
+            expr ~span
+              (Call ("__sla_io_" ^ member, [])),
+            VOther ty )
+      | _ ->
+          err span
+            (Printf.sprintf "std::io::%s takes no arguments"
+               member))
+  | (("std::fs::OpenOptions" | "fs::OpenOptions"), "new")
+    when Sla_error.is_rattle_compat () -> (
+      match args with
+      | [] ->
+          ( [],
+            expr ~span
+              (Assoc_call ("__SlaIoOpenOptions", "new", [])),
+            VOther (Struct_ty "__SlaIoOpenOptions") )
+      | _ -> err span "OpenOptions::new takes no arguments")
+  | (("std::io::ErrorKind" | "io::ErrorKind"), variant)
+    when Sla_error.is_rattle_compat () -> (
+      match args with
+      | [] ->
+          ( [],
+            expr ~span
+              (Enum_lit ("__SlaIoErrorKind", variant, [])),
+            VOther (Enum_ty "__SlaIoErrorKind") )
+      | _ ->
+          err span
+            "std::io::ErrorKind variants take no arguments in \
+             the slabob subset")
+  | ( ( "std::io::Write" | "io::Write" | "Write" | "std::io::Read"
+        | "io::Read" | "Read" ),
+      ("write_all" | "read_to_end" | "flush") )
+    when Sla_error.is_rattle_compat () -> (
+      (* slabob r8a: trait-qualified [Write::write_all(&mut
+         w, bytes)] / [Read::read_to_end(&mut r, buf)] is the
+         inherent method on the generated handle; the [&mut]
+         receiver temporary is stripped (the handle is a
+         by-copy fd struct). *)
+      match args with
+      | recv :: rest ->
+          let recv =
+            match recv.edesc with
+            | Ref_mut inner | Ref inner | Borrow inner -> inner
+            | _ -> recv
+          in
+          let (pre, recv', rv) = rw recv in
+          let (pre2, rest', _) =
+            List.fold_left
+              (fun (pre, args', vtys) a ->
+                 let (p, a', v) = rw a in
+                 (pre @ p, args' @ [ a' ], vtys @ [ v ]))
+              ([], [], []) rest
+          in
+          let v =
+            match member with
+            | "read_to_end" ->
+                VOther
+                  (Generic_ty
+                     ( "Result",
+                       [ Prim Sa_types.U64;
+                         Struct_ty "__SlaIoError" ] ))
+            | _ ->
+                VOther
+                  (Generic_ty
+                     ( "Result",
+                       [ Prim Sa_types.Void;
+                         Struct_ty "__SlaIoError" ] ))
+          in
+          ignore rv;
+          ( pre @ pre2,
+            expr ~span (Method_call (recv', member, rest')),
+            v )
+      | [] ->
+          err span
+            (Printf.sprintf
+               "std::io trait call %s needs a receiver" member))
+  | (("std::thread" | "thread"), "available_parallelism")
+    when Sla_error.is_rattle_compat () ->
+      ( [],
+        expr ~span (Call ("__sla_available_parallelism", [])),
+        VOther
+          (Generic_ty
+             ( "Result",
+               [ Struct_ty "__SlaNonZeroUsize";
+                 Struct_ty "__SlaIoError" ] )) )
+  | (("std::time::Instant" | "time::Instant" | "Instant"), "now")
+    when Sla_error.is_rattle_compat () ->
+      ( [],
+        expr ~span (Call ("__sla_instant_now", [])),
+        VOther (Struct_ty "__SlaInstant") )
+  | ( ("std::time::Duration" | "time::Duration" | "Duration"),
+      ("from_millis" | "from_secs" | "from_micros" | "from_nanos") )
+    when Sla_error.is_rattle_compat () -> (
+      match args with
+      | [ a ] ->
+          let (pre, a', _) = rw a in
+          ( pre,
+            expr ~span
+              (Assoc_call ("__SlaDuration", member, [ a' ])),
+            VOther (Struct_ty "__SlaDuration") )
+      | _ -> err span "Duration constructor takes one argument")
+  | (("std::thread" | "thread"), "sleep") when Sla_error.is_rattle_compat () -> (
+      match args with
+      | [ a ] ->
+          let (pre, a', _) = rw a in
+          ( pre,
+            expr ~span (Call ("__sla_thread_sleep", [ a' ])),
+            VScalar (Prim Sa_types.Void) )
+      | _ -> err span "thread::sleep takes one argument")
+  | (("std::process" | "process"), "exit") when Sla_error.is_rattle_compat () -> (
+      Sla_error.warn span
+        "std::process::exit is downgraded to a panic in the \
+         slabob subset (the exit code is not preserved)";
+      match args with
+      | [ a ] ->
+          let (pre, a', _) = rw a in
+          ( pre,
+            expr ~span (Call ("__sla_process_exit", [ a' ])),
+            VScalar (Prim Sa_types.Void) )
+      | _ -> err span "process::exit takes one argument")
   | ("future", ("ready" | "defer_ready")) -> (
       match args with
       | [ a ] ->
@@ -6256,7 +6387,179 @@ let runtime_helpers async_kinds =
 
 (* ---- program transform ---- *)
 
-let uses_async_surface (prog : program) =
+(* slabob r8a: modelled std io/fs surface.  The parser maps
+   [std::io::Result<T>]/[std::io::Error]/[std::fs::File]/
+   [std::fs::OpenOptions]/[std::io::Stdin|Stdout|Stderr]/
+   [std::io::ErrorKind] (rattle only) to generated
+   [__SlaIo*] types; [transform_program] injects their
+   declarations, method impls and the fd/open externs, and
+   [rw_assoc] rewrites [std::io::stdout()] etc. and the
+   [Write::write_all]/[Read::read_to_end] trait-qualified
+   forms to ordinary method calls.  Semantics are real:
+   open goes through [sa_std_fs_open_options] (flags
+   read=1/write=2/create=4/truncate=8/append=16, custom
+   flags passed through, handle = fd + 1000000), write/read
+   loop over [sa_fd_write]/[sa_fd_read] with EINTR retry,
+   and errors carry the raw errno from [sa_last_errno]
+   plus the [ErrorKind] discriminant (0 code = a library
+   error with no OS number, e.g. WriteZero/InvalidInput).
+   Builder methods return [Self] by value: the Rust
+   [&mut Self] return is frozen in SLA, and bob only uses
+   the chained form, which reads identically.  A discarded
+   builder statement ([opts.read(true);]) does not mutate
+   [opts] here (known downgrade; bob has no such site). *)
+let io_ty_name name =
+  (String.length name > 7 && String.sub name 0 7 = "__SlaIo")
+  || List.mem name
+       [ "__SlaInstant"; "__SlaDuration"; "__SlaNonZeroUsize";
+         "__SlaUtf8Error" ]
+
+let program_uses_io (prog : program) =
+  if not (Sla_error.is_rattle_compat ()) then false
+  else
+    let rec ty_uses = function
+      | Struct_ty name | Enum_ty name -> io_ty_name name
+      | Vec_ty t | Slice_ty t | Ref_ty t | Mut_ref_ty t
+      | Box_ty t | Refcell_ty t | Future_ty t | Task_ty t
+      | Iter_ty t ->
+          ty_uses t
+      | Rc_ty (_, t) -> ty_uses t
+      | Array_ty (t, _) -> ty_uses t
+      | Generic_ty (_, args) -> List.exists ty_uses args
+      | Closure_ty (ps, r) -> List.exists ty_uses ps || ty_uses r
+      | _ -> false
+    in
+    let rec expr_uses (e : expr) =
+      match e.edesc with
+      | Assoc_call
+          ( ( "std::io" | "io" | "std::io::Write" | "io::Write"
+            | "std::io::Read" | "io::Read" | "std::io::ErrorKind"
+            | "io::ErrorKind" | "std::fs::OpenOptions"
+            | "fs::OpenOptions" | "std::fs::File" | "fs::File"
+            | "std::thread" | "std::time::Instant"
+            | "std::time::Duration" | "std::process"
+            | "std::env" | "std::str" | "str" ),
+            _,
+            _ ) ->
+          true
+      | Call (_, args) | Apply (_, args) | Assoc_call (_, _, args)
+      | Generic_call (_, _, args) ->
+          List.exists expr_uses args
+      | Method_call (r, _, args) ->
+          expr_uses r || List.exists expr_uses args
+      | Binary (_, a, b) -> expr_uses a || expr_uses b
+      | Unary (_, a) | Cast (a, _) | Ref a | Ref_mut a | Borrow a
+      | Deref a | Try a | Await a | Some_ctor a | Ok_ctor a
+      | Err_ctor a ->
+          expr_uses a
+          || (match e.edesc with
+              | Cast (_, ty) -> ty_uses ty
+              | _ -> false)
+      | If_expr (c, t, el) ->
+          expr_uses c || block_uses t
+          || Option.fold ~none:false ~some:block_uses el
+      | Array_lit es -> List.exists expr_uses es
+      | Array_repeat (a, _) -> expr_uses a
+      | Index (a, i) -> expr_uses a || expr_uses i
+      | Struct_lit (name, fields, update) ->
+          io_ty_name name
+          || List.exists (fun (_, fe) -> expr_uses fe) fields
+          || Option.fold ~none:false ~some:expr_uses update
+      | Enum_lit (name, _, fields) ->
+          io_ty_name name
+          || List.exists (fun (_, fe) -> expr_uses fe) fields
+      | Generic_struct_lit (name, targs, fields, update) ->
+          io_ty_name name || List.exists ty_uses targs
+          || List.exists (fun (_, fe) -> expr_uses fe) fields
+          || Option.fold ~none:false ~some:expr_uses update
+      | Generic_enum_lit (name, targs, _, fields) ->
+          io_ty_name name || List.exists ty_uses targs
+          || List.exists (fun (_, fe) -> expr_uses fe) fields
+      | Field (a, _) -> expr_uses a
+      | Match_expr (s, arms) ->
+          expr_uses s
+          || List.exists
+               (fun (arm : match_arm) ->
+                  (match arm.pat.pdesc with
+                   | PEnum (name, _, _) -> io_ty_name name
+                   | _ -> false)
+                  || Option.fold ~none:false ~some:expr_uses
+                       arm.guard
+                  || block_uses arm.body)
+               arms
+      | Switch_expr (s, cases) ->
+          expr_uses s
+          || List.exists (fun c -> block_uses c.sbody) cases
+      | Closure (ps, body) ->
+          List.exists
+            (fun p ->
+               Option.fold ~none:false ~some:ty_uses p.cpty)
+            ps
+          || expr_uses body
+      | Opt_chain (recv, _, template) ->
+          expr_uses recv || expr_uses template
+      | Nullish (a, b) -> expr_uses a || expr_uses b
+      | Unsafe_expr b -> block_uses b
+      | Go_spawn (_, call) -> expr_uses call
+      | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _
+      | Ident _ | None_ctor ->
+          false
+    and block_uses (b : block) =
+      List.exists stmt_uses b.stmts
+      || Option.fold ~none:false ~some:expr_uses b.tail
+    and stmt_uses (s : stmt) =
+      match s.sdesc with
+      | Let (_, ann, e) | Let_const (_, ann, e) ->
+          Option.fold ~none:false ~some:ty_uses ann
+          || expr_uses e
+      | Place_assign (p, _, v) -> expr_uses p || expr_uses v
+      | Nullish_assign (p, v) -> expr_uses p || expr_uses v
+      | Return (Some e) -> expr_uses e
+      | Expr_stmt e -> expr_uses e
+      | Defer e -> expr_uses e
+      | Block_stmt b | Arena_block b -> block_uses b
+      | While (c, b) -> expr_uses c || block_uses b
+      | For (_, lo, hi, b) ->
+          expr_uses lo || expr_uses hi || block_uses b
+      | For_keys (_, recv, b) -> expr_uses recv || block_uses b
+      | Return None | Break | Continue | Handle_fails _
+      | Using_stmt _ | Select_stmt _ ->
+          false
+    in
+    List.exists
+      (function
+        | Func f ->
+            ty_uses f.ret_ty
+            || List.exists (fun p -> ty_uses p.pty) f.params
+            || block_uses f.body
+        | Impl im ->
+            io_ty_name im.itype
+            || List.exists ty_uses im.itype_args
+            || List.exists
+                 (fun (m, _) ->
+                    ty_uses m.ret_ty
+                    || List.exists (fun p -> ty_uses p.pty) m.params
+                    || block_uses m.body)
+                 im.imethods
+        | Test t -> block_uses t.tbody
+        | Struct s ->
+            io_ty_name s.sname
+            || List.exists (fun (_, ty) -> ty_uses ty) s.sfields
+        | Enum e ->
+            io_ty_name e.ename
+            || List.exists
+                 (fun v ->
+                    List.exists (fun (_, ty) -> ty_uses ty) v.vfields)
+                 e.evariants
+        | Const c -> ty_uses c.cty || expr_uses c.cvalue
+        | Macro m -> block_uses m.mbody
+        | Type_alias ad -> ty_uses ad.arhs
+        | Import _ | Using _ | Sublanguage_reg _ | Shader _
+        | Check_hook _ ->
+            false)
+      prog.decls
+
+let uses_async_surface_inner (prog : program) =
   let rec ty_uses = function
     | Future_ty _ | Task_ty _ -> true
     | Struct_ty name when is_dyn_struct (Struct_ty name) -> true
@@ -6387,8 +6690,12 @@ let uses_async_surface (prog : program) =
             e.evariants
       | Const c -> ty_uses c.cty || expr_uses c.cvalue
       | Macro m -> block_uses m.mbody
+      | Type_alias ad -> ty_uses ad.arhs
       | Import _ | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ -> false)
     prog.decls
+
+let uses_async_surface (prog : program) =
+  program_uses_io prog || uses_async_surface_inner prog
 
 (* BT generic async: monomorphize [async fn f<T>(...)] per
    call site before the state-machine transform.  Type
@@ -6987,6 +7294,425 @@ fn __sla_monitor_worker(h: u64, ch: u64) {
 }
 |}
 
+(* slabob r8a generated std io/fs runtime (native SLA,
+   parsed and spliced like [go_chan_runtime_src]; the fd/open
+   externs are declared in [transform_program]).  ErrorKind
+   discriminants follow the Rust std variant order; [kind]
+   in [__SlaIoError] is that discriminant, [code] the raw
+   errno (0 for library errors: WriteZero, InvalidInput
+   from an embedded NUL, InvalidData). *)
+let io_runtime_src =
+  {|
+struct __SlaIoError { code: i32, kind: i32 }
+enum __SlaIoErrorKind {
+    NotFound, PermissionDenied, ConnectionRefused,
+    ConnectionReset, HostUnreachable, NetworkUnreachable,
+    ConnectionAborted, NotConnected, AddrInUse,
+    AddrNotAvailable, NetworkDown, BrokenPipe, AlreadyExists,
+    WouldBlock, NotADirectory, IsADirectory, DirectoryNotEmpty,
+    ReadOnlyFilesystem, FilesystemLoop, StaleNetworkFileHandle,
+    InvalidInput, InvalidData, TimedOut, WriteZero, StorageFull,
+    NotSeekable, QuotaExceeded, FileTooLarge, ResourceBusy,
+    ExecutableFileBusy, Deadlock, CrossesDevices, TooManyLinks,
+    InvalidFilename, ArgumentListTooLong, Interrupted,
+    Unsupported, UnexpectedEof, OutOfMemory, Other
+}
+struct __SlaIoFile { fd: i64 }
+struct __SlaIoStdin { fd: i64 }
+struct __SlaIoStdout { fd: i64 }
+struct __SlaIoStderr { fd: i64 }
+struct __SlaIoOpenOptions { flags: u32, custom: u32, mode: u32 }
+
+fn __sla_io_kind_of(code: i32) -> i32 {
+    match code {
+        2 => 0, 13 => 1, 1 => 1, 111 => 2, 104 => 3,
+        113 => 4, 101 => 5, 103 => 6, 107 => 7, 98 => 8,
+        99 => 9, 100 => 10, 32 => 11, 17 => 12, 11 => 13,
+        20 => 14, 21 => 15, 39 => 16, 30 => 17, 40 => 18,
+        116 => 19, 22 => 20, 110 => 22, 28 => 24, 29 => 25,
+        122 => 26, 27 => 27, 16 => 28, 26 => 29, 35 => 30,
+        18 => 31, 31 => 32, 36 => 33, 7 => 34, 4 => 35,
+        95 => 36, 12 => 38, _ => 39,
+    }
+}
+
+fn __sla_io_last_error() -> __SlaIoError {
+    let c = sa_last_errno();
+    return __SlaIoError { code: c, kind: __sla_io_kind_of(c) };
+}
+
+fn __sla_io_write_all(fd: i64, buf: &[u8]) -> Result<(), __SlaIoError> {
+    let off: u64 = 0;
+    let total = buf.len() as u64;
+    while off < total {
+        let rest = buf[off as usize..];
+        let n = unsafe {
+            sa_fd_write(fd as i32, rest.as_ptr(), total - off)
+        };
+        if n > 0 {
+            off = off + n as u64;
+        } else if n == 0 {
+            return Err(__SlaIoError { code: 0, kind: 23 });
+        } else {
+            let e = sa_last_errno();
+            if e != 4 {
+                return Err(__SlaIoError {
+                    code: e, kind: __sla_io_kind_of(e)
+                });
+            };
+        };
+    }
+    return Ok(());
+}
+
+fn __sla_io_read_to_end(fd: i64, buf: &mut Vec<u8>) -> Result<u64, __SlaIoError> {
+    let start = buf.len() as u64;
+    let chunk: [u8; 8192] = [0; 8192];
+    let done: bool = false;
+    while !done {
+        let n = unsafe {
+            sa_fd_read(fd as i32, chunk.as_ptr(), 8192)
+        };
+        if n > 0 {
+            buf.extend_from_slice(&chunk[..n as usize]);
+        } else if n == 0 {
+            done = true;
+        } else {
+            let e = sa_last_errno();
+            if e != 4 {
+                return Err(__SlaIoError {
+                    code: e, kind: __sla_io_kind_of(e)
+                });
+            };
+        };
+    }
+    return Ok(buf.len() as u64 - start);
+}
+
+fn __sla_io_stdin() -> __SlaIoStdin {
+    return __SlaIoStdin { fd: 0 };
+}
+
+fn __sla_io_stdout() -> __SlaIoStdout {
+    return __SlaIoStdout { fd: 1 };
+}
+
+fn __sla_io_stderr() -> __SlaIoStderr {
+    return __SlaIoStderr { fd: 2 };
+}
+
+impl __SlaIoError {
+    fn raw_os_error(self) -> Option<i32> {
+        if self.code == 0 { return None; };
+        return Some(self.code);
+    }
+    fn kind(self) -> __SlaIoErrorKind {
+        match self.kind {
+            0 => __SlaIoErrorKind::NotFound,
+            1 => __SlaIoErrorKind::PermissionDenied,
+            2 => __SlaIoErrorKind::ConnectionRefused,
+            3 => __SlaIoErrorKind::ConnectionReset,
+            4 => __SlaIoErrorKind::HostUnreachable,
+            5 => __SlaIoErrorKind::NetworkUnreachable,
+            6 => __SlaIoErrorKind::ConnectionAborted,
+            7 => __SlaIoErrorKind::NotConnected,
+            8 => __SlaIoErrorKind::AddrInUse,
+            9 => __SlaIoErrorKind::AddrNotAvailable,
+            10 => __SlaIoErrorKind::NetworkDown,
+            11 => __SlaIoErrorKind::BrokenPipe,
+            12 => __SlaIoErrorKind::AlreadyExists,
+            13 => __SlaIoErrorKind::WouldBlock,
+            14 => __SlaIoErrorKind::NotADirectory,
+            15 => __SlaIoErrorKind::IsADirectory,
+            16 => __SlaIoErrorKind::DirectoryNotEmpty,
+            17 => __SlaIoErrorKind::ReadOnlyFilesystem,
+            18 => __SlaIoErrorKind::FilesystemLoop,
+            19 => __SlaIoErrorKind::StaleNetworkFileHandle,
+            20 => __SlaIoErrorKind::InvalidInput,
+            21 => __SlaIoErrorKind::InvalidData,
+            22 => __SlaIoErrorKind::TimedOut,
+            23 => __SlaIoErrorKind::WriteZero,
+            24 => __SlaIoErrorKind::StorageFull,
+            25 => __SlaIoErrorKind::NotSeekable,
+            26 => __SlaIoErrorKind::QuotaExceeded,
+            27 => __SlaIoErrorKind::FileTooLarge,
+            28 => __SlaIoErrorKind::ResourceBusy,
+            29 => __SlaIoErrorKind::ExecutableFileBusy,
+            30 => __SlaIoErrorKind::Deadlock,
+            31 => __SlaIoErrorKind::CrossesDevices,
+            32 => __SlaIoErrorKind::TooManyLinks,
+            33 => __SlaIoErrorKind::InvalidFilename,
+            34 => __SlaIoErrorKind::ArgumentListTooLong,
+            35 => __SlaIoErrorKind::Interrupted,
+            36 => __SlaIoErrorKind::Unsupported,
+            37 => __SlaIoErrorKind::UnexpectedEof,
+            38 => __SlaIoErrorKind::OutOfMemory,
+            _ => __SlaIoErrorKind::Other,
+        }
+    }
+}
+
+impl __SlaIoFile {
+    fn write_all(self, buf: &[u8]) -> Result<(), __SlaIoError> {
+        return __sla_io_write_all(self.fd, buf);
+    }
+    fn read_to_end(self, buf: &mut Vec<u8>) -> Result<u64, __SlaIoError> {
+        return __sla_io_read_to_end(self.fd, buf);
+    }
+    fn flush(self) -> Result<(), __SlaIoError> {
+        return Ok(());
+    }
+    fn as_raw_fd(self) -> i32 {
+        return self.fd as i32;
+    }
+}
+
+impl __SlaIoStdin {
+    fn read_to_end(self, buf: &mut Vec<u8>) -> Result<u64, __SlaIoError> {
+        return __sla_io_read_to_end(self.fd, buf);
+    }
+    fn as_raw_fd(self) -> i32 {
+        return self.fd as i32;
+    }
+}
+
+impl __SlaIoStdout {
+    fn write_all(self, buf: &[u8]) -> Result<(), __SlaIoError> {
+        return __sla_io_write_all(self.fd, buf);
+    }
+    fn flush(self) -> Result<(), __SlaIoError> {
+        return Ok(());
+    }
+    fn as_raw_fd(self) -> i32 {
+        return self.fd as i32;
+    }
+}
+
+impl __SlaIoStderr {
+    fn write_all(self, buf: &[u8]) -> Result<(), __SlaIoError> {
+        return __sla_io_write_all(self.fd, buf);
+    }
+    fn flush(self) -> Result<(), __SlaIoError> {
+        return Ok(());
+    }
+    fn as_raw_fd(self) -> i32 {
+        return self.fd as i32;
+    }
+}
+
+impl __SlaIoOpenOptions {
+    fn new() -> __SlaIoOpenOptions {
+        return __SlaIoOpenOptions { flags: 0, custom: 0, mode: 438 };
+    }
+    fn read(self, on: bool) -> __SlaIoOpenOptions {
+        let o = self;
+        if on { o.flags = o.flags | 1; } else { o.flags = o.flags & 4294967294; };
+        return o;
+    }
+    fn write(self, on: bool) -> __SlaIoOpenOptions {
+        let o = self;
+        if on { o.flags = o.flags | 2; } else { o.flags = o.flags & 4294967293; };
+        return o;
+    }
+    fn create(self, on: bool) -> __SlaIoOpenOptions {
+        let o = self;
+        if on { o.flags = o.flags | 4; } else { o.flags = o.flags & 4294967291; };
+        return o;
+    }
+    fn truncate(self, on: bool) -> __SlaIoOpenOptions {
+        let o = self;
+        if on { o.flags = o.flags | 8; } else { o.flags = o.flags & 4294967287; };
+        return o;
+    }
+    fn append(self, on: bool) -> __SlaIoOpenOptions {
+        let o = self;
+        if on { o.flags = o.flags | 16; } else { o.flags = o.flags & 4294967279; };
+        return o;
+    }
+    fn create_new(self, on: bool) -> __SlaIoOpenOptions {
+        let o = self;
+        if on {
+            o.flags = o.flags | 4;
+            o.custom = o.custom | 128;
+        } else {
+            o.custom = o.custom & 4294967167;
+        };
+        return o;
+    }
+    fn custom_flags(self, flags: i32) -> __SlaIoOpenOptions {
+        let o = self;
+        o.custom = flags as u32;
+        return o;
+    }
+    fn mode(self, mode: u32) -> __SlaIoOpenOptions {
+        let o = self;
+        o.mode = mode;
+        return o;
+    }
+    fn open(self, path: &str) -> Result<__SlaIoFile, __SlaIoError> {
+        let bytes = path.as_bytes();
+        let i: u64 = 0;
+        while i < bytes.len() as u64 {
+            if bytes[i as usize] == 0 {
+                return Err(__SlaIoError { code: 0, kind: 20 });
+            };
+            i = i + 1;
+        }
+        if bytes.len() > 4095 {
+            return Err(__SlaIoError { code: 36, kind: 33 });
+        };
+        let h: u64 = 0;
+        let rc = sa_std_fs_open_options(
+            STR_PTR(path), bytes.len() as u64,
+            self.flags, self.mode, self.custom, &h);
+        if rc != 0 {
+            return Err(__sla_io_last_error());
+        };
+        return Ok(__SlaIoFile { fd: h as i64 - 1000000 });
+    }
+}
+
+struct __SlaNonZeroUsize { v: u64 }
+impl __SlaNonZeroUsize {
+    fn get(self) -> u64 { return self.v; }
+}
+fn __sla_available_parallelism()
+    -> Result<__SlaNonZeroUsize, __SlaIoError> {
+    let opts = __SlaIoOpenOptions {
+        flags: 1, custom: 0, mode: 438
+    };
+    let f = match opts.open("/proc/cpuinfo") {
+        Ok(f) => f,
+        Err(e) => return Err(e),
+    };
+    let buf: Vec<u8> = Vec::new();
+    match f.read_to_end(&mut buf) {
+        Ok(_) => {},
+        Err(e) => return Err(e),
+    };
+    let count: u64 = 0;
+    let i: u64 = 0;
+    while i + 9 < buf.len() as u64 {
+        if buf[i as usize] == 112 && buf[(i + 1) as usize] == 114
+            && buf[(i + 2) as usize] == 111
+            && buf[(i + 3) as usize] == 99
+            && buf[(i + 4) as usize] == 101
+            && buf[(i + 5) as usize] == 115
+            && buf[(i + 6) as usize] == 115
+            && buf[(i + 7) as usize] == 111
+            && buf[(i + 8) as usize] == 114
+            && buf[(i + 9) as usize] == 9 {
+            count = count + 1;
+        };
+        i = i + 1;
+    }
+    if count < 1 {
+        return Err(__SlaIoError { code: 0, kind: 36 });
+    };
+    return Ok(__SlaNonZeroUsize { v: count });
+}
+struct __SlaDuration { ns: u64 }
+impl __SlaDuration {
+    fn from_millis(ms: u64) -> __SlaDuration {
+        return __SlaDuration { ns: ms * 1000000 };
+    }
+    fn from_secs(secs: u64) -> __SlaDuration {
+        return __SlaDuration { ns: secs * 1000000000 };
+    }
+    fn from_micros(us: u64) -> __SlaDuration {
+        return __SlaDuration { ns: us * 1000 };
+    }
+    fn from_nanos(ns: u64) -> __SlaDuration {
+        return __SlaDuration { ns: ns };
+    }
+    fn as_secs_f64(self) -> f64 {
+        return self.ns as f64 / 1000000000.0;
+    }
+    fn as_millis(self) -> u64 { return self.ns / 1000000; }
+    fn as_secs(self) -> u64 { return self.ns / 1000000000; }
+}
+struct __SlaInstant { ns: i64 }
+fn __sla_instant_now() -> __SlaInstant {
+    return __SlaInstant { ns: sa_time_instant_ns() as i64 };
+}
+impl __SlaInstant {
+    fn elapsed(self) -> __SlaDuration {
+        let now = sa_time_instant_ns() as i64;
+        let d = now - self.ns;
+        if d < 0 { return __SlaDuration { ns: 0 }; };
+        return __SlaDuration { ns: d as u64 };
+    }
+    fn duration_since(self, earlier: __SlaInstant)
+        -> __SlaDuration {
+        let d = self.ns - earlier.ns;
+        if d < 0 { return __SlaDuration { ns: 0 }; };
+        return __SlaDuration { ns: d as u64 };
+    }
+}
+fn __sla_thread_sleep(d: __SlaDuration) {
+    sa_time_sleep_ms(d.ns / 1000000);
+}
+fn __sla_process_exit(code: i32) {
+    panic!("process::exit");
+}
+struct __SlaUtf8Error { valid_up_to: u64 }
+impl __SlaUtf8Error {
+    fn valid_up_to(self) -> u64 { return self.valid_up_to; }
+}
+fn __sla_from_utf8(buf: &[u8])
+    -> Result<String, __SlaUtf8Error> {
+    let out = "";
+    let i: u64 = 0;
+    let n = buf.len() as u64;
+    while i < n {
+        let b = buf[i as usize] as u32;
+        let cp: u32 = 0;
+        let adv: u64 = 0;
+        if b < 128 {
+            cp = b; adv = 1;
+        } else if b >= 194 && b < 224 && i + 1 < n
+            && buf[(i + 1) as usize] >= 128
+            && buf[(i + 1) as usize] < 192 {
+            cp = ((b & 31) << 6)
+                | (buf[(i + 1) as usize] as u32 & 63);
+            adv = 2;
+        } else if b >= 224 && b < 240 && i + 2 < n
+            && buf[(i + 1) as usize] >= 128
+            && buf[(i + 1) as usize] < 192
+            && buf[(i + 2) as usize] >= 128
+            && buf[(i + 2) as usize] < 192 {
+            cp = ((b & 15) << 12)
+                | ((buf[(i + 1) as usize] as u32 & 63) << 6)
+                | (buf[(i + 2) as usize] as u32 & 63);
+            adv = 3;
+            if cp < 2048 || (cp >= 55296 && cp < 57344) {
+                return Err(__SlaUtf8Error { valid_up_to: i });
+            };
+        } else if b >= 240 && b < 245 && i + 3 < n
+            && buf[(i + 1) as usize] >= 128
+            && buf[(i + 1) as usize] < 192
+            && buf[(i + 2) as usize] >= 128
+            && buf[(i + 2) as usize] < 192
+            && buf[(i + 3) as usize] >= 128
+            && buf[(i + 3) as usize] < 192 {
+            cp = ((b & 7) << 18)
+                | ((buf[(i + 1) as usize] as u32 & 63) << 12)
+                | ((buf[(i + 2) as usize] as u32 & 63) << 6)
+                | (buf[(i + 3) as usize] as u32 & 63);
+            adv = 4;
+            if cp < 65536 || cp > 1114111 {
+                return Err(__SlaUtf8Error { valid_up_to: i });
+            };
+        } else {
+            return Err(__SlaUtf8Error { valid_up_to: i });
+        };
+        out = out + __sla_char_str(cp);
+        i = i + adv;
+    }
+    return Ok(out);
+}
+|}
+
 let transform_program (prog : program) : program =
   pair_structs := [];
   mutex_elem_registry := [];
@@ -7296,6 +8022,8 @@ let transform_program (prog : program) : program =
           | Using _ as d -> Some d
           | Sublanguage_reg _ as d -> Some d
           | Shader _ as d -> Some d
+          | Type_alias ad ->
+              Some (Type_alias { ad with arhs = rewrite_ty ad.arhs })
           | Check_hook _ as d -> Some d)
         prog.decls
     in
@@ -7641,9 +8369,51 @@ let transform_program (prog : program) : program =
         in
         pair_decls @ payload_decls @ runtime
     in
+    (* slabob r8a: generated std io/fs runtime + fd/open
+       externs, only when the program uses that surface.
+       Extern shapes mirror sla_import's modelled surfaces:
+       [sa_fd_read]/[sa_fd_write] return the byte count or
+       -1 with the raw errno in [sa_last_errno];
+       [sa_std_fs_open_options] returns a status and stores
+       handle = fd + 1000000 through the out parameter. *)
+    let io_decls =
+      if not (program_uses_io prog) then []
+      else
+        let externs =
+          List.filter
+            (fun d ->
+               match d with
+               | Func f -> not (List.mem f.fname existing)
+               | _ -> true)
+            [ mk_extern "sa_fd_read"
+                [ mk_param "fd" (Prim Sa_types.I32);
+                  mk_param "buf" Raw_ptr;
+                  mk_param "cap" (Prim Sa_types.U64) ]
+                i64_ty;
+              mk_extern "sa_fd_write"
+                [ mk_param "fd" (Prim Sa_types.I32);
+                  mk_param "buf" Raw_ptr;
+                  mk_param "len" (Prim Sa_types.U64) ]
+                i64_ty;
+              mk_extern "sa_last_errno" [] (Prim Sa_types.I32);
+              mk_extern "sa_std_fs_open_options"
+                [ mk_param "path" Raw_ptr;
+                  mk_param "path_len" (Prim Sa_types.U64);
+                  mk_param "flags" (Prim Sa_types.U32);
+                  mk_param "create_mode" (Prim Sa_types.U32);
+                  mk_param "custom_flags" (Prim Sa_types.U32);
+                  { pname = "out_handle";
+                    pty = Prim Sa_types.U64; pborrow = false;
+                    pref = true; pmut = false } ]
+                (Prim Sa_types.I32);
+              ]
+        in
+        externs
+        @ (Sla_parser.parse_source io_runtime_src).decls
+    in
     { decls =
         runtime_structs @ time_externs @ bt_externs
-        @ go_chan_externs @ go_chan_decls
+        @ go_chan_externs @ go_chan_decls @ io_decls
         @ runtime_helpers (List.rev !async_kinds)
         @ List.map (fun f -> Func f) (List.rev !seg_decls)
         @ bt_dyn_decls @ bt_mutex_decls @ ctx.bt_decls @ decls }
