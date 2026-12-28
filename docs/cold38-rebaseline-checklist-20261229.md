@@ -138,3 +138,55 @@ bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
   唯一拦路仍是内存门；内存达 4GB 照清单 0→5 开建。
   bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
   本节 docs-only，epoch 不升。
+
+## 03:00 epoch70 合并后审计基线重采清单（2026-12-29 03:0x CST，muse104670，未构建）
+
+- 远端现核（ls-remote）：xiaomao-sla=cbe2e74d（epoch70，
+  上一节 docs-only checkpoint，父 b5f5e712）、
+  bear-ocaml-asm=893034d 已合并无待合并前置。
+  MemAvailable 本轮约 470MB << 4GB 门：不本地构建、
+  不跑编译器，只重采静态审计面；.o md5/计时基线
+  仍须内存达 4GB 后照清单第 2–3 步实采，不得以本节
+  静态数代替。
+- 审计面文件钉盘（cbe2e74d 树，blob/字节/行/md5 前8）：
+  `lib/emit_asm.ml` f4839b7a/3390162/145565/92022326；
+  `lib/inline_asm.ml` 761c080e/50390/1095/4fdb7b03；
+  `lib/compiler_version.ml` 3f55e867/21517/99/b9d42dd7
+  （cache_epoch=70）；`bin/main.ml`
+  070ee8af/147694/3731/22283436；
+  `tools/cold38/cold38-exec.sh` 75b2f409/3265/65/2a53caf9；
+  `tools/cold38/rollback-md5-table.json`
+  44dded52/4265（旧表数值继续作废，只作格式参照）。
+  与旧审计基线（epoch31：emit_asm md5 7bdde4aa、
+  inline_asm md5 99358d5b）全不相同，旧行号一律作废。
+- 38a 面重采：`recursive_funcs` 仍在
+  `lib/inline_asm.ml:103`，唯一调用 `prepare` 内 :192；
+  Call 边在 :117-119（defined 命中后 add edges/redges），
+  defined 建表 :106-108、Kosaraju :123-166、
+  prepare :168 起——与旧审计同形，stamp 只加 Call 分支
+  的刀法不变。`Inline_asm.` 外部引用现共 3 处（旧审计
+  2 处）：emit_asm :2812 expand_function、:144336
+  prepare（SA_NO_INLINE 未设时）、新增 :145561
+  profile_line（只读 plan 打印，不改 plan/recursive，
+  38a 零影响，编辑后 diff 仍只许 recursive_funcs 内）。
+- 38b 面重采：`pure_callees` 现建表 emit_asm :144959、
+  填表 :145010、传参 :145077（emit_function 定义
+  :2806），唯一消费者 :3084（cs_preserve_all 或
+  has_body 且 pure 豁免）；旧行号 143398/2499 作废，
+  stamp 只加 callers 收集处、impure 守卫不动的刀法不变。
+- 38c 面重采：emit_asm/bin/inline_asm 三文件 getenv
+  名共 58 个（含 bear 合并带入 SA_MEM2REG :2368
+  默认开、SA_INDEX_FUSION :4050 默认开，与旧 15var
+  清单不同，开建时 38c 上提清单须按此 58 名重核，
+  不照旧表）；三档门变量在位：SA_SLOT_SHARE :3576、
+  SA_NO_REGALLOC :3324、SA_COMDAT_HELPERS :145036。
+- 38e 面重采：`loop_bonus` 字段 :243、loop_bonus_at
+  建表 :2935、累加 :3005/:3011、消费 :2884/:2987/
+  :3116/:3334/:3342/:3416/:3619/:3772/:4238 共 19 处
+  引用；单遍化编辑面以此为准，重复 label 策略仍须
+  38e 编辑前写死二选一。
+- 结论：epoch70 合并后静态审计基线已重采钉盘，
+  38a/38b 刀法同形、38c 变量面已变（58 名）、38e 面
+  已列；唯一拦路仍是内存门，达 4GB 照清单 0→5
+  开建并实采 .o md5/计时基线。bob 零改动、SA 未动、
+  &mut 返回冻结、SAB 未动；本节 docs-only，epoch 不升。
