@@ -5374,6 +5374,84 @@ and parse_for st =
          collection expression is bound once first. *)
       let body = parse_block st in
       ignore (accept_sym st Sla_lexer.Semicolon);
+      (* slabob r9c2: [for ch in coll.chunks(n)] (bob
+         export.rt:1840, mesh.rt:1330, ops.rt:713/1806)
+         desugars to the index loop over ceil(len/n) chunk
+         slices; the last chunk is short.  [n = 0] divides
+         by zero in the bound, trapping like Rust's panic. *)
+      let chunks =
+        match lo.edesc with
+        | Method_call (coll, "chunks", [ n ]) -> Some (coll, n)
+        | _ -> None
+      in
+      match chunks with
+      | Some (coll, n) ->
+          let idx = Printf.sprintf "__for_idx_%d" sp.start in
+          let nname = Printf.sprintf "__for_chunk_n_%d" sp.start in
+          let ident nm = { edesc = Ident nm; espan = sp } in
+          let int v =
+            { edesc = Int_lit (string_of_int v, None); espan = sp }
+          in
+          let bin op a b = { edesc = Binary (op, a, b); espan = sp } in
+          let (pre, coll_expr) =
+            match coll.edesc with
+            | Ident _ | Field _ | Index _ -> ([], coll)
+            | _ ->
+                let cname =
+                  Printf.sprintf "__for_coll_%d" sp.start
+                in
+                ( [ { sdesc = Let (cname, None, coll); sspan = sp } ],
+                  ident cname )
+          in
+          let len_e =
+            { edesc = Method_call (coll_expr, "len", []);
+              espan = sp }
+          in
+          let lo_e = bin Mul (ident idx) (ident nname) in
+          let hi_raw =
+            bin Mul (bin Add (ident idx) (int 1)) (ident nname)
+          in
+          let hi_e =
+            { edesc =
+                If_expr
+                  ( bin Lt hi_raw len_e,
+                    { stmts = []; tail = Some hi_raw },
+                    Some { stmts = []; tail = Some len_e } );
+              espan = sp }
+          in
+          let chunk_e =
+            { edesc =
+                Call ("__str_slice", [ coll_expr; lo_e; hi_e ]);
+              espan = sp }
+          in
+          let bound =
+            bin Div
+              (bin Sub (bin Add len_e (ident nname)) (int 1))
+              (ident nname)
+          in
+          let loop_stmt =
+            { sdesc =
+                For
+                  ( idx,
+                    int 0,
+                    bound,
+                    { stmts =
+                        destructure_stmts sp ~immutable:false
+                          binder chunk_e
+                        @ body.stmts;
+                      tail = body.tail } );
+              sspan = sp }
+          in
+          { sdesc =
+              Block_stmt
+                { stmts =
+                    pre
+                    @ [ { sdesc = Let (nname, None, n);
+                          sspan = sp };
+                        loop_stmt ];
+                  tail = None };
+            sspan = sp }
+      | None ->
       let (enumerate, lo) =
         match lo.edesc with
         | Method_call (inner, "enumerate", []) -> (true, inner)

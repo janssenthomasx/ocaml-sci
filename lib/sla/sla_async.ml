@@ -6775,7 +6775,8 @@ let program_uses_io (prog : program) =
             | "io::ErrorKind" | "std::fs::OpenOptions"
             | "fs::OpenOptions" | "std::fs::File" | "fs::File"
             | "std::thread" | "thread" | "std::time::Instant"
-            | "std::time::Duration" | "std::process"
+            | "time::Instant" | "Instant" | "std::time::Duration"
+            | "time::Duration" | "Duration" | "std::process"
             | "std::env" | "env" | "std::str" | "str"
             | "std::os::linux" | "os::linux" | "linux"
             | "std::os" | "os" ),
