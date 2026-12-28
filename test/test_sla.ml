@@ -2773,13 +2773,13 @@ let test_unit9 () =
   expect_sla_error "reject float match"
     "fn main() -> i32 { let x = 1.5; return match x { _ => { 1 }, }; }"
     "match scrutinee";
-  expect_sla_error "reject f32 param"
+  expect_run "f32 param exit42"
     "fn f(x: f32) -> i32 { return x as i32; } \
-     fn main() -> i32 { return f(1.5); }"
-    "f32 is not in the sla unit 9 subset";
-  expect_sla_error "reject f32 annotation"
-    "fn main() -> i32 { let x: f32 = 1.5; return 0; }"
-    "f32 is not in the sla unit 9 subset";
+     fn main() -> i32 { return f(42.5); }"
+    42;
+  expect_run "f32 annotation exit42"
+    "fn main() -> i32 { let x: f32 = 42.5; return x as i32; }"
+    42;
   expect_sla_error "reject int literal to f64"
     "fn main() -> i32 { let x: f64 = 1; return 0; }"
     "integer literal";
@@ -5047,7 +5047,7 @@ let test_s4d () =
     "duplicate @derive(Clone)";
   expect_sla_error "s4d derive on fn rejected"
     "@derive(Clone) fn main() -> i32 { return 0; }"
-    "expected 'struct' or 'enum' after @derive(...)";
+    "expected 'struct', 'union' or 'enum' after @derive(...)";
   (* unit 21 S4d batch: generic enum derive + map/set/slice
      field derive. *)
   expect_run_stdout "s4d generic enum derive full"
@@ -6166,7 +6166,7 @@ let test_cap_contract () =
      fn main() -> i32 { return 0; }"
     "does not hold it";
   expect_sla_error "reject unknown capability kind"
-    "@capability(gpu) fn a() -> i32 { return 1; }\n\
+    "@capability(disk) fn a() -> i32 { return 1; }\n\
      fn main() -> i32 { return 0; }"
     "unknown @capability kind";
   expect_sla_error "reject unknown fails kind"

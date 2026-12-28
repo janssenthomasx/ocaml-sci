@@ -4614,7 +4614,7 @@ let () =
     [ Sla_ast.Import ("p.sla", sp66);
       Sla_ast.Struct
         { Sla_ast.sname = "S"; stparams = []; sfields = [];
-          sopaque = false; sspan = sp66 };
+          sopaque = false; sunion = false; sspan = sp66 };
       Sla_ast.Enum
         { Sla_ast.ename = "E"; etparams = []; evariants = []; espan = sp66 };
       Sla_ast.Impl
@@ -4647,7 +4647,7 @@ let () =
       decls66 @ [ Sla_ast.Import ("q.sla", sp66) ];
       [ Sla_ast.Struct
           { Sla_ast.sname = "X"; stparams = []; sfields = [];
-            sopaque = false; sspan = sp66 } ] ]
+            sopaque = false; sunion = false; sspan = sp66 } ] ]
   in
   check "e2e66: signatures_match matches old three-list"
     (List.for_all
