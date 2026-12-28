@@ -1779,6 +1779,12 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
        | _, ("splat" | "from_array")
          when simd_lane_ty tname <> None ->
            Some (Struct_ty tname)
+       | _, "new" when atomic_prim_of_name tname <> None ->
+           Some (Struct_ty tname)
+       | "Ordering", _ -> Some (Prim Sa_types.U64)
+       | ("u128" | "i128"),
+         ("MAX" | "MIN" | "from_le_bytes" | "from_be_bytes") ->
+           Some (Struct_ty tname)
        | "f64", "from_bits" -> Some (Prim Sa_types.F64)
        | "f32", "from_bits" -> Some (Prim Sa_types.F32)
        | "f64", "to_bits" -> Some (Prim Sa_types.U64)
@@ -2507,8 +2513,15 @@ and infer_method_ty ctx subst env e recv mname args =
                      Some (Prim Sa_types.U32)
                  | None
                    when (tname = "u128" || tname = "i128")
-                        && mname = "to_le_bytes" ->
+                        && (mname = "to_le_bytes"
+                            || mname = "to_be_bytes") ->
                      Some (Array_ty (Prim Sa_types.U8, 16))
+                 | None when atomic_prim_of_name tname <> None -> (
+                     match mname with
+                     | "load" | "fetch_add" | "fetch_sub" | "swap" ->
+                         Some (Prim Sa_types.U64)
+                     | "store" -> Some (Prim Sa_types.Void)
+                     | _ -> None)
                  | None when simd_lane_ty tname <> None -> (
                      match simd_lane_ty tname with
                      | Some (elem, lanes) -> (
@@ -2519,7 +2532,8 @@ and infer_method_ty ctx subst env e recv mname args =
                          | "simd_le" | "simd_gt" | "simd_ge" ->
                              Some (Struct_ty (simd_mask_name tname))
                          | "abs" | "floor" | "ceil" | "sqrt"
-                         | "round" | "trunc" | "fract" ->
+                         | "round" | "trunc" | "fract"
+                         | "simd_max" | "simd_min" | "clamp" ->
                              Some ty
                          | "reduce_sum" | "reduce_min"
                          | "reduce_max" | "extract" ->

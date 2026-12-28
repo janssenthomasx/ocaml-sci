@@ -3852,7 +3852,15 @@ and static_ty ctx env (e : expr) : ty option =
            (match static_ty ctx env a with
             | Some _ as t -> t
             | None -> static_ty ctx env b))
-  | Unary (Not, _) -> Some (Prim Sa_types.I1)
+  | Unary (Not, e') -> (
+      (* slabob R8-C/D: [!mask]/[!lane]/[!u128] is bitwise
+         not and keeps the operand type. *)
+      match static_ty ctx env e' with
+      | Some (Struct_ty n) as t
+        when simd_lane_ty n <> None
+             || simd_of_mask_name n <> None
+             || n = "u128" || n = "i128" -> t
+      | _ -> Some (Prim Sa_types.I1))
   | Unary (_, e') -> static_ty ctx env e'
   | Borrow e' -> static_ty ctx env e'
   | Deref e' ->
@@ -4069,6 +4077,15 @@ and static_ty ctx env (e : expr) : ty option =
            Some (Prim Sa_types.Ptr)
        | _ ->
       (match static_ty ctx env recv with
+       | Some
+           (Struct_ty sname | Ref_ty (Struct_ty sname)
+           | Mut_ref_ty (Struct_ty sname))
+         when atomic_prim_of_name sname <> None -> (
+           match mname with
+           | "load" | "fetch_add" | "fetch_sub" | "swap" ->
+               Some (Prim Sa_types.U64)
+           | "store" -> Some (Prim Sa_types.Void)
+           | _ -> None)
        | Some (Struct_ty sname) when simd_lane_ty sname <> None -> (
            match simd_lane_ty sname with
            | Some (elem, lanes) -> (
@@ -4078,7 +4095,8 @@ and static_ty ctx env (e : expr) : ty option =
                | "simd_gt" | "simd_ge" ->
                    Some (Struct_ty (simd_mask_name sname))
                | "abs" | "floor" | "ceil" | "sqrt" | "round"
-               | "trunc" | "fract" | "replace" ->
+               | "trunc" | "fract" | "replace" | "simd_max"
+               | "simd_min" | "clamp" ->
                    Some (Struct_ty sname)
                | "reduce_sum" | "reduce_min" | "reduce_max"
                | "extract" ->
@@ -4108,8 +4126,15 @@ and static_ty ctx env (e : expr) : ty option =
                Some (Enum_ty (opt_enum_name (Struct_ty uname)))
            | "leading_zeros" | "trailing_zeros" | "count_ones" ->
                Some (Prim Sa_types.U32)
-           | "to_le_bytes" -> Some (Array_ty (Prim Sa_types.U8, 16))
-           | _ -> None)
+           | "to_le_bytes" | "to_be_bytes" ->
+               Some (Array_ty (Prim Sa_types.U8, 16))
+           | _ -> (
+               (* slabob R8-C/D: user trait methods on u128
+                  (bob Strict over/modulo) keep their return
+                  type instead of falling to None. *)
+               match slabob_user_methods ctx uname mname with
+               | [ (_, (f, _)) ] -> Some f.ret_ty
+               | _ -> None))
        | Some (Prim _)
          when List.mem mname
                 [ "f64"; "f32"; "i64"; "i32"; "u64"; "u32";
@@ -4444,6 +4469,11 @@ and static_ty ctx env (e : expr) : ty option =
       (match (tname, mname) with
        | _, ("splat" | "from_array")
          when simd_lane_ty tname <> None ->
+           Some (Struct_ty tname)
+       | _, "new" when atomic_prim_of_name tname <> None ->
+           Some (Struct_ty tname)
+       | "Ordering", _ -> Some (Prim Sa_types.U64)
+       | ("u128" | "i128"), ("MAX" | "MIN" | "from_le_bytes" | "from_be_bytes") ->
            Some (Struct_ty tname)
        | "MaybeNan", "new" -> (
            match args with
@@ -11642,6 +11672,18 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
               List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields
             with
             | Some (_, Vec_ty elem, off) -> (addr_of ctx home off, elem)
+            | Some
+                ( _,
+                  (Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem)),
+                  off ) ->
+                (* slabob R8-C/D: a field holding [&mut Vec]
+                   (bob Mutex<Film> guard [.1]) -- the Vec home
+                   is the stored pointer. *)
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+%d as ptr" r home
+                     off);
+                (r, elem)
             | Some (_, fty, _) ->
                 err e.espan
                   (Printf.sprintf
@@ -19104,7 +19146,103 @@ and lower_get_value ctx env (e : expr) recv mname args
   | _ -> None
 
 
+(* Slabob R8-C/D: AtomicUsize slot operations.  The slot is
+   a plain u64 home; load/store/fetch_* lower to plain
+   load/store (single-thread exact).  Under true parallelism
+   (bob crew) fetch_add is a load+add+store race and can
+   lose counts -- every operation site warns with file:line
+   instead of silently downgrading.  Ordering is a dummy
+   tag (Relaxed modelled; others warn at the assoc site). *)
+and lower_atomic_method ctx env (e : expr) recv mname args
+    : (operand * ty) option =
+  let atomic_name =
+    match static_ty ctx env recv with
+    | Some
+        (Struct_ty n | Ref_ty (Struct_ty n)
+        | Mut_ref_ty (Struct_ty n))
+      when atomic_prim_of_name n <> None -> Some n
+    | _ -> None
+  in
+  match atomic_name with
+  | None -> None
+  | Some name -> (
+      if Hashtbl.mem ctx.methods (name, mname) then None
+      else
+        let home () =
+          let (opnd, _ty) = lower_expr ctx env ~expected:None recv in
+          operand_text opnd
+        in
+        let warn () =
+          Sla_error.warn e.espan
+            (Printf.sprintf
+               "%s::%s lowers to plain load/store (scalar \
+                fallback: no atomic instruction; under true \
+                parallelism this races and fetch_add can lose \
+                counts)"
+               name mname)
+        in
+        let drop_ordering = function
+          | [] -> ()
+          | ord :: _ ->
+              let (_opnd, _ty) =
+                lower_expr ctx env ~expected:None ord
+              in
+              ()
+        in
+        let load_old h =
+          let r = fresh_reg ctx in
+          emit ctx (r ^ " = load " ^ h ^ "+0 as u64");
+          r
+        in
+        match (mname, args) with
+        | "load", [ ord ] ->
+            warn ();
+            let h = home () in
+            drop_ordering [ ord ];
+            (Reg (load_old h), Prim Sa_types.U64) |> Option.some
+        | "store", [ v; ord ] ->
+            warn ();
+            let h = home () in
+            let (opnd, _ty) =
+              lower_expr ctx env
+                ~expected:(Some (Prim Sa_types.U64)) v
+            in
+            drop_ordering [ ord ];
+            emit ctx
+              ("store " ^ h ^ "+0, " ^ operand_text opnd
+               ^ " as u64");
+            (Imm "0", Prim Sa_types.Void) |> Option.some
+        | ("fetch_add" | "fetch_sub" | "swap"), [ v; ord ] ->
+            warn ();
+            let h = home () in
+            let old = load_old h in
+            let (opnd, _ty) =
+              lower_expr ctx env
+                ~expected:(Some (Prim Sa_types.U64)) v
+            in
+            drop_ordering [ ord ];
+            let nv =
+              match mname with
+              | "swap" -> operand_text opnd
+              | _ ->
+                  u128_emit_op ctx
+                    (if mname = "fetch_add" then "add" else "sub")
+                    old (operand_text opnd)
+            in
+            emit ctx ("store " ^ h ^ "+0, " ^ nv ^ " as u64");
+            (Reg old, Prim Sa_types.U64) |> Option.some
+        | _ ->
+            err e.espan
+              (Printf.sprintf
+                 "%s::%s is not in the slabob atomic subset \
+                  (new/load/store/fetch_add/fetch_sub/swap are \
+                  modelled)"
+                 name mname))
+
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
+  match lower_atomic_method ctx env e recv mname args with
+  | Some r -> r
+  | None -> (
   (* Slabob R7-C: SIMD lane methods, unless a user impl
      provides the method on the lane type. *)
   match
@@ -20551,7 +20689,7 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
         (Printf.sprintf
            "method call on a value of type %s; methods exist only \
             on struct/enum/Vec/map/set types in sla unit 10"
-           (ty_name rty))))))
+           (ty_name rty)))))))
 
 and lower_assoc_call ctx env ~expected (e : expr) tname mname args
     : operand * ty =
@@ -20577,6 +20715,71 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
   | Some r -> r
   | None -> (
   match (tname, mname, args) with
+  | _, "new", [ a ] when atomic_prim_of_name tname <> None ->
+      (* Slabob R8-C/D: AtomicUsize::new(n) is a u64 slot
+         home (stride 8); see lower_atomic_method. *)
+      let (opnd, _ty) =
+        lower_expr ctx env ~expected:(Some (Prim Sa_types.U64)) a
+      in
+      let home = fresh_reg ctx in
+      emit ctx (home ^ " = stack_alloc 8");
+      emit ctx
+        ("store " ^ home ^ "+0, " ^ operand_text opnd ^ " as u64");
+      (Reg home, Struct_ty tname)
+  | "Ordering", variant, [] ->
+      if variant <> "Relaxed" then
+        Sla_error.warn e.espan
+          (Printf.sprintf
+             "Ordering::%s is modelled as Relaxed (atomic               ordering is not modelled; plain load/store               lowering, races possible under true parallelism)"
+             variant);
+      (Imm "0", Prim Sa_types.U64)
+  | ("u128" | "i128" as uname), ("MAX" | "MIN"), [] ->
+      let (lo, hi) =
+        match (uname, mname) with
+        | "u128", "MAX" -> ("-1", "-1")
+        | "i128", "MAX" -> ("-1", "9223372036854775807")
+        | "i128", "MIN" -> ("0", "-9223372036854775808")
+        | _ -> ("0", "0")
+      in
+      make_u128 ctx uname lo hi
+  | ("u128" | "i128" as uname),
+    ("from_le_bytes" | "from_be_bytes"), [ a ] ->
+      let (home, _ae, n) = lower_array_value ctx env a in
+      if n <> 16 then
+        err e.espan
+          (Printf.sprintf
+             "%s::%s needs 16 bytes in the slabob subset" uname
+             mname);
+      let byte i =
+        let r = fresh_reg ctx in
+        emit ctx
+          (r ^ " = load " ^ home ^ "+" ^ string_of_int i
+           ^ " as u8");
+        let r2 = fresh_reg ctx in
+        emit ctx (r2 ^ " = zext " ^ r ^ " as u64");
+        r2
+      in
+      let word base =
+        let acc = ref "0" in
+        for k = 0 to 7 do
+          let idx =
+            if mname = "from_le_bytes" then base + k
+            else base + (7 - k)
+          in
+          let b = byte idx in
+          let shifted =
+            if k = 0 then b
+            else u128_emit_op ctx "shl" b (string_of_int (k * 8))
+          in
+          acc := u128_emit_op ctx "or" !acc shifted
+        done;
+        !acc
+      in
+      let (lo, hi) =
+        if mname = "from_le_bytes" then (word 0, word 8)
+        else (word 8, word 0)
+      in
+      make_u128 ctx uname lo hi
   | "MaybeNan", "new", [ a ] ->
       lower_expr ctx env ~expected a
   | "f64", "from_bits", [ a ] ->
@@ -23733,15 +23936,16 @@ and lower_u128_method ctx env (e : expr) recv mname args
           ( Reg (emit_op "add" (count_ones64 lo) (count_ones64 hi)),
             Prim Sa_types.U32 )
           |> Option.some
-      | "to_le_bytes", [] ->
+      | ("to_le_bytes" | "to_be_bytes"), [] ->
           let (lo, hi) = lower_u128_parts ctx env recv in
           let home = fresh_reg ctx in
           emit ctx (home ^ " = stack_alloc 16");
           for i = 0 to 15 do
-            let w = if i < 8 then lo else hi in
+            let src = if mname = "to_le_bytes" then i else 15 - i in
+            let w = if src < 8 then lo else hi in
             let shifted =
-              if i land 7 = 0 then w
-              else emit_op "lshr" w (string_of_int ((i land 7) * 8))
+              if src land 7 = 0 then w
+              else emit_op "lshr" w (string_of_int ((src land 7) * 8))
             in
             let byte = emit_op "and" shifted "255" in
             let trunc = fresh_reg ctx in
@@ -24328,15 +24532,25 @@ and lower_simd_method ctx env (e : expr) recv mname args
           | ( "abs" | "floor" | "ceil" | "sqrt" | "round"
             | "trunc" | "fract" ),
             [] ->
-              if not is_float then
+              if not is_float && mname <> "abs" then
                 err e.espan
                   (Printf.sprintf
                      "%s::%s is a float lane method in the \
                       slabob SIMD subset"
                      name mname);
+              if (not is_float) && not (is_signed_ty elem) then
+                err e.espan
+                  (Printf.sprintf
+                     "%s::abs needs signed lanes in the slabob \
+                      SIMD subset"
+                     name);
               let ls = simd_load_lanes ctx env recv name elem lanes in
               let lane_fn x =
                 match mname with
+                | "abs" when not is_float ->
+                    let neg = emit_op "sub" "0" x in
+                    let lt = emit_op "slt" x "0" in
+                    u128_select ctx lt neg x
                 | "abs" ->
                     let b = emit_op "bitcast" x "as u64" in
                     let m = emit_op "and" b "9223372036854775807" in
@@ -24392,6 +24606,61 @@ and lower_simd_method ctx env (e : expr) recv mname args
               in
               simd_make ctx e.espan name elem lanes
                 (List.map lane_fn ls)
+              |> Option.some
+          | ("simd_max" | "simd_min"), [ arg ] ->
+              (* Slabob R8-C/D: lane max/min via cmp+select
+                 (NaN propagates as the second operand, like
+                 the select idiom bob writes by hand). *)
+              let ls = simd_load_lanes ctx env recv name elem lanes in
+              let rs = simd_load_lanes ctx env arg name elem lanes in
+              let pick x y =
+                let cmp =
+                  if is_float then
+                    emit_op
+                      (if mname = "simd_max" then "fcmp_gt"
+                       else "fcmp_lt")
+                      x y
+                  else
+                    emit_op
+                      (match (mname, is_signed_ty elem) with
+                       | "simd_max", true -> "sgt"
+                       | "simd_min", true -> "slt"
+                       | "simd_max", false -> "ugt"
+                       | _ -> "ult")
+                      x y
+                in
+                if is_float then begin
+                  let result = fresh_reg ctx in
+                  emit ctx (result ^ " = 0.0 as f64");
+                  let l_t = fresh_label ctx "SIMD_MM_T" in
+                  let l_e = fresh_label ctx "SIMD_MM_E" in
+                  let l_end = fresh_label ctx "SIMD_MM_END" in
+                  emit_terminator ctx
+                    ("br " ^ cmp ^ " -> " ^ l_t ^ ", " ^ l_e);
+                  emit_label ctx l_t;
+                  emit ctx (result ^ " = " ^ x);
+                  emit_terminator ctx ("jmp " ^ l_end);
+                  emit_label ctx l_e;
+                  emit ctx (result ^ " = " ^ y);
+                  emit_terminator ctx ("jmp " ^ l_end);
+                  emit_label ctx l_end;
+                  result
+                end else u128_select ctx cmp x y
+              in
+              simd_make ctx e.espan name elem lanes
+                (List.map2 pick ls rs)
+              |> Option.some
+          | "clamp", [ lo_e; hi_e ] ->
+              let synth m arg =
+                { edesc = Method_call (recv, m, [ arg ]);
+                  espan = e.espan }
+              in
+              let capped =
+                { edesc = Method_call (synth "simd_min" hi_e, "simd_max", [ lo_e ]);
+                  espan = e.espan }
+              in
+              lower_expr ctx env ~expected:(Some (Struct_ty name))
+                capped
               |> Option.some
           | ("reduce_sum" | "reduce_min" | "reduce_max"), [] ->
               let ls = simd_load_lanes ctx env recv name elem lanes in

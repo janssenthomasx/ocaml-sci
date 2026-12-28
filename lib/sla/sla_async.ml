@@ -1060,6 +1060,10 @@ let rec infer_ty ctx env (e : expr) : ty option =
       Option.map
         (fun t -> Rc_ty ((if k = "Arc" then Arc else Rc), t))
         (infer_ty ctx env a)
+  | Assoc_call (tname, "new", [ _ ])
+    when atomic_prim_of_name tname <> None ->
+      Some (Struct_ty tname)
+  | Assoc_call ("Ordering", _, []) -> Some (Prim Sa_types.U64)
   | Assoc_call ("Mutex", "new", [ a ]) ->
       Option.map
         (fun t -> Generic_ty ("Mutex", [ t ]))

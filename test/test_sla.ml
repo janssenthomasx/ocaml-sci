@@ -10680,6 +10680,77 @@ let test_slabob_rattle () =
      impl Piece for Sep { fn val(&self) -> i64 { 42 } } \
      fn main() -> i32 { return Sep.val() as i32; }"
     42;
+  (* slabob r8c-d: AtomicUsize/Ordering slot, Mutex tuple
+     guard fields, SIMD max/min/clamp/mask-not, u128
+     Strict/bytes/MAX surface. *)
+  expect_run "slabob r8cd atomic vec exit42"
+    "@rattle_compat; use std::sync::atomic::{AtomicUsize, Ordering}; \
+     fn main() -> i32 { \
+       let next = AtomicUsize::new(0); \
+       let a = next.fetch_add(1, Ordering::Relaxed); \
+       let b = next.fetch_add(5, Ordering::Relaxed); \
+       let mut v: Vec<AtomicUsize> = Vec::new(); \
+       v.push(AtomicUsize::new(10)); \
+       v.push(AtomicUsize::new(20)); \
+       let s = v[0].load(Ordering::Relaxed) \
+         + v[1].fetch_add(2, Ordering::Relaxed); \
+       return if a == 0 && b == 1 \
+         && next.load(Ordering::Relaxed) == 6 && s == 30 \
+         { 42 } else { 1 }; }"
+    42;
+  expect_run "slabob r8cd mutex tuple guard exit42"
+    "@rattle_compat; use std::sync::Mutex; \
+     type Film<'a> = (usize, &'a mut Vec<String>, Result<String, i32>); \
+     fn bump(film: &Mutex<Film>) -> i32 { \
+       if let Ok(mut g) = film.try_lock() { \
+         if g.0 == 3 { g.0 = 42; g.1.push(String::from(\"x\")); \
+           return g.0 as i32; } } \
+       return 0; } \
+     fn main() -> i32 { \
+       let mut written: Vec<String> = Vec::new(); \
+       let film = Mutex::new((3, &mut written, Ok(String::new()))); \
+       let r = bump(&film); \
+       let inner = film.into_inner(); \
+       return if r == 42 && inner.0 == 42 && inner.1.len() == 1 \
+         { 42 } else { 1 }; }"
+    42;
+  expect_run "slabob r8cd simd max min clamp mask-not exit42"
+    "@rattle_compat; use std::simd::{f32x8, i32x8, Select}; \
+     fn main() -> i32 { \
+       let a = f32x8::splat(50.0); \
+       let b = a.simd_min(f32x8::splat(42.0)) \
+         .simd_max(f32x8::splat(1.0)) \
+         .clamp(f32x8::splat(0.0), f32x8::splat(42.0)); \
+       let m = !(a.simd_lt(f32x8::splat(2.0))) \
+         | a.simd_gt(f32x8::splat(9.0)); \
+       let c = m.select(b, f32x8::splat(0.0)).to_array(); \
+       let d = i32x8::splat(-42).abs().to_array(); \
+       return if c[0] == 42.0 && d[0] == 42 { 42 } else { 1 }; }"
+    42;
+  expect_run "slabob r8cd u128 strict bytes max exit42"
+    "@rattle_compat; \
+     trait Strict { fn over(self, other: Self) -> Self; \
+       fn modulo(self, other: Self) -> Self; } \
+     impl Strict for u128 { \
+       fn over(self, other: u128) -> u128 { \
+         match self.checked_div(other) { \
+           Some(v) => v, None => panic!(\"x\") } } \
+       fn modulo(self, other: u128) -> u128 { \
+         match self.checked_rem(other) { \
+           Some(v) => v, None => panic!(\"x\") } } } \
+     fn main() -> i32 { \
+       let q: u128 = 84u128; let p: u128 = 2u128; \
+       let be = q.to_be_bytes(); \
+       let back = u128::from_be_bytes(be); \
+       let le = u128::from_le_bytes(q.to_le_bytes()); \
+       return if q.over(p) == 42u128 && q.modulo(p) == 0u128 \
+         && back == q && le == q && u128::MAX > q \
+         && u128::MIN == 0u128 { 42 } else { 1 }; }"
+    42;
+  expect_panic "slabob r8cd u128 div zero panics"
+    "@rattle_compat; fn main() -> i32 { \
+       let a: u128 = 1u128; let b: u128 = 0u128; \
+       return (a / b) as i32; }";
   let warns_of src =
     ignore (Sla_frontend.compile_to_sa src);
     List.map snd (Sla_error.warnings ())
@@ -10710,6 +10781,12 @@ let test_slabob_rattle () =
           "@rattle_compat; ghost { fn lemma() {} } \
            fn main() -> i32 { return 42; }"
           "ghost block is skipped");
+  check "slabob r8cd atomic race warn"
+    (has_warn
+       "@rattle_compat; use std::sync::atomic::{AtomicUsize, Ordering}; \
+        fn main() -> i32 { let n = AtomicUsize::new(0); \
+          return n.fetch_add(1, Ordering::Relaxed) as i32; }"
+       "races and fetch_add can lose");
   check "slabob r7merge eprintln simd warn"
     (has_warn
        "@rattle_compat; fn main() -> i32 { \
