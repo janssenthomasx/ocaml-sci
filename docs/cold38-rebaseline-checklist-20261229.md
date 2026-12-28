@@ -228,3 +228,49 @@ bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
   唯一拦路仍是内存门；内存达 4GB 照清单 0→5 开建。
   bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
   本节 docs-only，epoch 不升。
+
+## 04:25 第三批 gate 工具语义面只读预检（2026-12-29 04:25 CST，muse104791，未构建）
+
+- 远端现核（ls-remote，SSH deploy key + known_hosts 现核）：
+  xiaomao-sla=4310c048（epoch70，上一节 docs-only checkpoint，
+  本地同树 ec71b43a）、bear-ocaml-asm=893034d 未动且仍为
+  祖先（merge-base --is-ancestor 现核 YES），无待合并前置；
+  bebc7404..ec71b43a 仅本清单 +38 行。MemAvailable 本轮
+  约 424MB << 4GB 门：不本地构建、不跑编译器，只读预检。
+- subset8 语义面（cold38a/bc 同 blob）：8 件 .sla 绝对路径
+  指向 framed-clean-20261226 树，本轮逐件实存现核全 OK，
+  字节依次 push_crypto 25427、ai_tool_stream 36514、
+  server_sse 45968、session_asset 64569、system_prompt
+  78828、turn 102806、tool_patch 125044、worktree_wire
+  172343（合计 650499B，升序梯度）；开建时任一缺失/字节
+  不符先停，不换语料凑数。run_subset38a --self-check 本轮
+  实跑 PASS（units=8、4 探针边集 OK、md5gate 自测 PASS、
+  gate4GB=WAIT 如实打印）。
+- run_subset38a --run 判读形态（只读核脚本，未实跑）：
+  内存 <4194304kB 直接 REFUSE 返回 1；双臂交错轮序
+  （奇轮 baseline 先、偶轮 candidate 先）默认 12 轮；
+  每臂每轮 8 件逐个 `build-sla --cold --object --emit-obj
+  --jobs 1 --timing`、SA_TIMING=1、剔除 OCAMLRUNPARAM/
+  SLA_GC_MINOR_WORDS、单件 timeout 300s、rc 非 0 即 assert
+  停；md5gate 只比 r1/r6/r12 三轮 .o 目录（rounds<12 时
+  只比存在的轮，38c 三档 1 轮即只比 r1），任一不等
+  assert 停并回退该刀。计时中位判读（±1%）在脚本外
+  人工读 SA_TIMING 日志，脚本本身不判计时——开建时
+  不得把 GATE PASS 当计时达标。
+- md5gate 语义面（a/bc 同 blob e804b4a3）：按相对路径比
+  *.o 集合与 md5，缺失/多余/不等/空集全 exit 1，
+  --self-test 本轮实跑 PASS（等/差/多/缺/空五形态）。
+  cold38-exec run_tier 在 run_subset 内置 r1/r6/r12 之外
+  再以 bc 副本复比 r1 一次，tier 产物 runs/ 改名
+  runs-<tag> 保留不互相覆盖；38a/38b/38e 只跑 default
+  12 轮 tier，38c 跑 default 12 轮 + slotshare/
+  noregalloc/comdat(38d) 三档各 1 轮 md5-only，
+  38e 开跑前打印重复 label 策略须先二选一。bash -n
+  本轮 OK，selfcheck38be 本轮实跑 PASS（8 探针 calls/
+  back_edges/dup_labels 全符期望：loop_back 回边 1、
+  loop_nested 2、fwd_only 0，其余 dup 探针回边 0）。
+- 结论：gate 工具语义面已钉（语料 8 件在盘、双臂交错、
+  r1/r6/r12 md5、计时判读在脚本外、三档 env 形态），
+  唯一拦路仍是内存门；达 4GB 照清单 0→5 开建。
+  bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
+  本节 docs-only，epoch 不升。
