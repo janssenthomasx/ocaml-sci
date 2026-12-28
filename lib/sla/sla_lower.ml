@@ -9378,7 +9378,7 @@ and lower_index_read_rest ctx env (e : expr) target idx : operand * ty =
   | Some (Slice_ty elem) ->
       lower_slice_index_read ctx env e target idx elem
   | Some (Struct_ty _) | Some (Ref_ty (Struct_ty _))
-  | Some (Mut_ref_ty (Struct_ty _)) | Some (Rc_ty (_, Struct_ty _)) ->
+  | Some (Mut_ref_ty (Struct_ty _)) ->
       (* slabob P0-B: tuple-struct [.0] read is the positional
          field read; a non-literal or out-of-range index is
          loud here (the field lookup rejects unknown names). *)
