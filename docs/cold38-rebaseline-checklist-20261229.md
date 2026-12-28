@@ -462,3 +462,60 @@ bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
   38e 编辑前先写死重复 label 策略二选一。
   bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
   本节 docs-only，epoch 不升。
+
+## 05:15 第七批 回滚表与清单交叉核对只读预检（2026-12-29 05:15 CST，muse104881，未构建）
+
+- 远端现核（ls-remote，SSH id_ed25519 + known_hosts 现核）：
+  xiaomao-sla=5d0f1c9e（epoch70，第六批 docs-only checkpoint，
+  本地同树 091a32e0）、bear-ocaml-asm=893034d 未动，无待合并
+  前置。MemAvailable 本轮约 461MB << 4GB 门：不本地构建、
+  不跑编译器，只读预检。本批把 2026-12-27 回滚 md5 表
+  （docs/cold38-rollback-md5-table-20261227.md +
+  tools/cold38/rollback-md5-table.json）与本清单 0→5 执行序
+  及第四至六批钉盘逐项交叉，消一处口径差。
+- 机读表自检本轮实跑：`python3
+  tools/cold38/check_rollback_md5_table.py --repo-root .`
+  输出 PASS（5 cuts、subset8=8、probes 12、repo-root
+  checked），exit 0。探针盘上现核 12/12 存在：38a 4
+  （dup_self/mutual_dup/dag_dup/cycle3_dup，cold38a-work）、
+  38b 5（同四 + dup_wide，cold38be-work）、38e 3
+  （loop_back/loop_nested/fwd_only，cold38be-work）；
+  38c/38d 无探针、以 env 档 subset 为门，与表一致。
+  subset8 八单元名与第三批钉盘一致（push_crypto、
+  ai_tool_stream、server_sse、session_asset、system_prompt、
+  turn、tool_patch、worktree_wire），md5 预期为同轮
+  baseline 臂实测值、r1/r6/r12 共 24 次比较全等，
+  不是预先算死的常数——基线重采（清单步 2-3）前无
+  任何可比对的预期 md5，不许拿 cold37 旧值判读。
+- env 档覆盖交叉：回滚表 38c 三档（default /
+  SA_SLOT_SHARE=1 / SA_NO_REGALLOC=1）+ 38d 一档
+  （SA_COMDAT_HELPERS=1），与清单步 5「38c 另加三档
+  md5-only」合看为 default 计时档 + 三个 md5-only 档，
+  覆盖等价、无漏档；第四批 58 getenv 名单中三档所涉
+  SA_SLOT_SHARE/SA_NO_REGALLOC/SA_COMDAT_HELPERS 均在
+  opt-in =Some 1 档，形态与回滚表档名一致。
+- 口径差一处，本批裁定：第六批写「38d 不单独 gate，
+  md5 不等与 38c 一并回退」，回滚表写 38d「须可独立于
+  38c 剥离、不可独立剥离即回退触发」。裁定取严者：
+  38d diff 必须可独立剥离（单独 revert 不碰 38c 上提
+  面）；SA_COMDAT_HELPERS=1 档 md5 不等时先剥 38d
+  复跑该档，复跑全等则只回退 38d、38c 保留，仍不等
+  才整刀 38c+38d 回退。理由：38d 默认档收益≈0，
+  连坐回退 38c 会丢已过三档的 getenv 上提；剥离复跑
+  成本一档 subset，远低于重做 38c。编辑 38c 时
+  comdat 前缀比较保持独立小 diff、单独 commit，
+  不与上提面交织，否则按不可剥离处理、38d 不许随刀。
+- 中性计时口径交叉一致：38a/38b/38c 中位 ±1% 内保留
+  记中性、>baseline+1% 整刀回退不重试同形态；38e
+  中性即回退（语义论证最重、无收益不担风险），与
+  第六批重复 label 二选一前置叠加——38e 开编辑须
+  同时满足策略写死 + 预期收益论证，缺一不编辑。
+  计时口径仍为 htch-runtime 本地 jobs1 SA_TIMING
+  emit_asm 中位，与 GHA 61.586s（jobs4）永不混比；
+  subset 数字不外推冷编 ≤99s。
+- 结论：回滚表、机读 json、清单执行序、第四至六批
+  钉盘四面已交叉对齐，唯一口径差（38d 连坐 vs 可
+  剥离）已裁定取严并写死归因序；达 4GB 照清单 0→5
+  开建，38c 编辑时 38d 独立小 diff 单独 commit。
+  bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
+  本节 docs-only，epoch 不升。
