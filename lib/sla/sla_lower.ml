@@ -363,6 +363,12 @@ type ctx = {
   (* slabob: immutable local bindings (const / rattle let);
      block-scoped save/restore in lower_stmts_gen *)
   mutable immutable_locals : string list;
+  (* slabob r9f: let-bound mutable slice views (the inlined
+     [span_mut] range borrow, or an alias of one); element
+     writes through the binding are writes to the receiver,
+     not to the immutable binding itself.  Block-scoped
+     save/restore like [immutable_locals]. *)
+  mutable mutable_slice_locals : string list;
   mutable borrow_group_counter : int;
   (* unit 21 S4b-2 (borrow-origin diagnostics, referee
      E_res): view bindings currently in scope as (binding,
@@ -1205,7 +1211,9 @@ let norm_param (p : param) : param =
 
 (* Slice element types in this subset (unit 21 slice S2):
    primitives (the view indexes raw memory at the element
-   width), raw pointers, and declared struct/enum/Vec
+   width; f32 included -- bob render.rt [apart] takes
+   [&mut [f32]] range borrows), raw pointers, and declared
+   struct/enum/Vec
    elements (the view aliases their slots).  Nested slices,
    references, maps/sets, closures and iterators stay loud
    rejections.  The [declared] check is supplied by the
@@ -1216,8 +1224,8 @@ let check_slice_elem_with span ~declared elem =
   | Prim t ->
       if
         not
-          (is_integer_ty t || is_float_ty t || t = Sa_types.I1
-           || t = Sa_types.Ptr)
+          (is_integer_ty t || is_float_ty t || t = Sa_types.F32
+           || t = Sa_types.I1 || t = Sa_types.Ptr)
       then
         err span
           (Printf.sprintf
@@ -17548,7 +17556,39 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
      rule above. *)
   let str_coerced = ref false in
   let texts =
-  if p.pref then begin
+  if p.pref && (match p.pty with Slice_ty _ -> true | _ -> false)
+  then begin
+    (* slabob r9f: a [&mut [T]] parameter takes the slice
+       view itself -- the inlined [span_mut] range borrow, a
+       let-bound mutable slice, [&mut owner[lo..hi]], [&mut
+       owner] or [&mut []] -- through a caller (ptr, len)
+       pair slot, the one-address [&] parameter shape the
+       callee's [ref_slots] slice binding already reads, so
+       callee element writes land in the caller's receiver.
+       The empty literal's neutral u8 element adopts the
+       parameter element. *)
+    let elem =
+      match p.pty with Slice_ty elem -> elem | _ -> assert false
+    in
+    let (ptr, len, eelem) = slice_pair ctx env arg in
+    let empty_lit =
+      match arg.edesc with
+      | Array_lit [] | Ref_mut { edesc = Array_lit []; _ }
+      | Ref { edesc = Array_lit []; _ } -> true
+      | _ -> false
+    in
+    if eelem <> elem && not empty_lit then
+      err arg.espan
+        ("argument for '" ^ (p.pname) ^ "' has type "
+         ^ ((ty_name (Slice_ty eelem))) ^ ", expected &mut "
+         ^ ((ty_name p.pty)));
+    let slot = fresh_reg ctx in
+    emit ctx (slot ^ " = stack_alloc 16");
+    emit ctx
+      ("store " ^ slot ^ "+0, " ^ borrow_text ptr ^ " as ptr");
+    emit ctx ("store " ^ slot ^ "+8, " ^ len ^ " as u64");
+    [ slot ]
+  end else if p.pref then begin
     match arg.edesc with
     | Ref inner | Ref_mut inner ->
         [ ref_place_addr ctx env p inner ]
@@ -30058,12 +30098,14 @@ and lower_stmts_gen ctx env stmts keep_views =
   let saved_borrows = ctx.active_borrows in
   let saved_views = ctx.view_origins in
   let saved_immutable = ctx.immutable_locals in
+  let saved_mut_slice = ctx.mutable_slice_locals in
   ctx.borrow_write_stack <-
     compute_borrow_writes ctx stmts None :: ctx.borrow_write_stack;
   let finish result =
     ctx.borrow_write_stack <- List.tl ctx.borrow_write_stack;
     ctx.active_borrows <- saved_borrows;
     ctx.immutable_locals <- saved_immutable;
+    ctx.mutable_slice_locals <- saved_mut_slice;
     if not keep_views then ctx.view_origins <- saved_views;
     result
   in
@@ -30272,7 +30314,18 @@ and lower_stmt ctx env (s : stmt) : env * bool =
   in
   let check_immutable_place place =
     match root_name place with
-    | Some n when List.mem n ctx.immutable_locals ->
+    | Some n
+      when List.mem n ctx.immutable_locals
+           && not
+                (* slabob r9f: [g[i] = v] through a let-bound
+                   mutable slice view writes the receiver's
+                   element, not the binding ([let g =
+                   far.span_mut(0, n)]); rebinding [g] itself
+                   and readonly slice views stay loud. *)
+                (match place.edesc with
+                 | Index _ ->
+                     List.mem n ctx.mutable_slice_locals
+                 | _ -> false) ->
         err s.sspan
           (Printf.sprintf
              "cannot assign to immutable binding '%s' \
@@ -30283,10 +30336,33 @@ and lower_stmt ctx env (s : stmt) : env * bool =
   (match s.sdesc with
    | Place_assign (place, _, _) | Nullish_assign (place, _) ->
        check_immutable_place place
-   | Let (name, _, _) | Let_const (name, _, _) ->
+   | Let (name, _, value) | Let_const (name, _, value) ->
        (* shadowing with a mutable let clears immutability *)
        ctx.immutable_locals <-
-         List.filter (fun n -> n <> name) ctx.immutable_locals
+         List.filter (fun n -> n <> name) ctx.immutable_locals;
+       (* slabob r9f: track let-bound mutable slice views:
+          the inlined [span_mut] block (its synthetic bound
+          lets carry the marker) or an alias of a tracked
+          binding / [&mut [T]] parameter. *)
+       let is_span_mut_inline =
+         match value.edesc with
+         | Unsafe_expr b ->
+             List.exists
+               (fun (st : stmt) ->
+                  match st.sdesc with
+                  | Let (n, _, _) ->
+                      String.length n > 15
+                      && String.sub n 0 15 = "__sla_span_mut_"
+                  | _ -> false)
+               b.stmts
+         | Ident src -> List.mem src ctx.mutable_slice_locals
+         | _ -> false
+       in
+       ctx.mutable_slice_locals <-
+         (if is_span_mut_inline then name :: ctx.mutable_slice_locals
+          else
+            List.filter (fun n -> n <> name)
+              ctx.mutable_slice_locals)
    | _ -> ());
   let rec check_ref_mut e =
     match e.edesc with
@@ -33230,6 +33306,15 @@ let lower_func_body ctx (f : func_decl) =
             && (match p.pty with Ref_ty _ -> true | _ -> false) ->
          [ "self" ]
      | _ -> []);
+  (* slabob r9f: [&mut [T]] parameters are mutable slice
+     views (element writes land in the caller's receiver). *)
+  ctx.mutable_slice_locals <-
+    List.filter_map
+      (fun (p : param) ->
+         match p.pty with
+         | Mut_ref_ty (Slice_ty _) -> Some p.pname
+         | _ -> None)
+      f.params;
   Hashtbl.clear ctx.fn_params;
   Hashtbl.clear owned_homes; Hashtbl.clear str_owned_homes;
   List.iter
@@ -33847,6 +33932,7 @@ let lower_test ctx (t : test_decl) =
   Hashtbl.clear ctx.borrow_params;
   Hashtbl.clear ctx.ref_params;
   ctx.immutable_locals <- [];
+  ctx.mutable_slice_locals <- [];
   Hashtbl.clear ctx.fn_params;
   Hashtbl.clear owned_homes; Hashtbl.clear str_owned_homes;
   Hashtbl.clear ctx.ref_slots;
@@ -35712,6 +35798,7 @@ let lower_program (prog : program) : string =
       ret_view = Hashtbl.create (max 64 ndecls); ret_view_ready = false;
       active_borrows = []; borrow_group_counter = 0;
       immutable_locals = [];
+      mutable_slice_locals = [];
       view_origins = []; view_invalidated = Hashtbl.create 8;
       cur_ret_origin = None;
       borrow_write_stack = [];

@@ -9378,7 +9378,14 @@ let test_slabob_rattle () =
            None => out_of_range(&local) } } } \
      fn main() -> i32 { return 0; }"
     "does not provably borrow";
-  expect_sla_error "slabob span_mut bob shape frozen"
+  (* slabob r9f: [span_mut] on a Vec inlines to the
+     element-range place borrow (the [at_mut] precedent),
+     so the bob shape runs and writes land in the receiver;
+     the trait/impl declaration itself is never
+     instantiated.  Argument form is bob render.rt:5175
+     [apart(a.span_mut(o, o.plus(n)), b.span_mut(..), ..)]
+     plus [let g = far.span_mut(0, n); apart(g, &mut [])]. *)
+  expect_run "slabob span_mut bob shape place inline exit42"
     "@rattle_compat; \
      pub trait SpanMut<T> { \
        fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T]; } \
@@ -9387,9 +9394,63 @@ let test_slabob_rattle () =
        fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T] { \
          match self.get_mut(lo..hi) { Some(x) => x, \
            None => at__out_of_range() } } } \
+     fn apart(to: &mut [i64], other: &mut [i64]) { \
+       to[0] = to[0] + 40; \
+       if other.len() > 0 { other[0] = other[0] + 2; } } \
      fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
-     v.push(1); let s = v.span_mut(0, 1); s[0] = 42; \
+     v.push(1); let s = v.span_mut(0, 1); s[0] = 0; \
+     let mut a: Vec<i64> = Vec::new(); a.push(0); a.push(0); \
+     let mut b: Vec<i64> = Vec::new(); b.push(0); \
+     apart(a.span_mut(1, 2), b.span_mut(0, 1)); \
+     let g = a.span_mut(0, 2); apart(g, &mut []); \
+     g[1] = g[1] + 1; \
+     return (v[0] + a[0] + a[1] + b[0] - 41) as i32; }"
+    42;
+  expect_panic "slabob span_mut out of range panics"
+    "@rattle_compat; \
+     pub trait SpanMut<T> { \
+       fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T]; } \
+     impl<T> SpanMut<T> for Vec<T> { \
+       fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T] { \
+         match self.get_mut(lo..hi) { Some(x) => x, \
+           None => panic!(\"oob\") } } } \
+     fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
+     v.push(1); let s = v.span_mut(0, 5); s[0] = 42; \
      return v[0] as i32; }"
+    101;
+  expect_sla_error "slabob readonly span as mut slice rejected"
+    "@rattle_compat; \
+     pub trait Span<T> { \
+       fn span(&self, lo: usize, hi: usize) -> &[T]; } \
+     impl<T> Span<T> for Vec<T> { \
+       fn span(&self, lo: usize, hi: usize) -> &[T] { \
+         match self.get(lo..hi) { Some(x) => x, \
+           None => panic!(\"oob\") } } } \
+     fn apart(to: &mut [i64]) { to[0] = 40; } \
+     fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
+     v.push(2); apart(v.span(0, 1)); return v[0] as i32; }"
+    "readonly slice view cannot be used as &mut";
+  expect_sla_error "slabob span_mut user struct frozen"
+    "@rattle_compat; \
+     pub trait SpanMut<T> { \
+       fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T]; } \
+     struct Bag { xs: Vec<i64> } \
+     impl SpanMut<i64> for Bag { \
+       fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [i64] { \
+         return self.xs.span_mut(lo, hi); } } \
+     fn main() -> i32 { return 0; }"
+    "&mut return values are frozen";
+  expect_sla_error "slabob span_mut return escape frozen"
+    "@rattle_compat; \
+     pub trait SpanMut<T> { \
+       fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T]; } \
+     impl<T> SpanMut<T> for Vec<T> { \
+       fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T] { \
+         match self.get_mut(lo..hi) { Some(x) => x, \
+           None => panic!(\"oob\") } } } \
+     fn f(v: &mut Vec<i64>) -> &mut [i64] { \
+       return v.span_mut(0, 1); } \
+     fn main() -> i32 { return 0; }"
     "&mut return values are frozen";
   expect_sla_error "slabob generic trait impl undeclared rejected"
     "struct Bag { xs: [i32; 3] } \

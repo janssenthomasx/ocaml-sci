@@ -2489,6 +2489,26 @@ and infer_method_ty ctx subst env e recv mname args =
                  Mut_ref_ty elem
                else Ref_ty elem)
         | None -> None)
+    | "span_mut", Some ty
+      when Sla_error.is_rattle_compat ()
+           && List.length args = 2 -> (
+        (* slabob r9f: [span_mut(lo, hi)] on a Vec/array/slice
+           inlines to the element-range place borrow below
+           (bob render.rt [apart(a.span_mut(o, o.plus(n)), ..)],
+           [let g = far.span_mut(0, n)]), so no [&mut] return
+           value ever exists; infer the range borrow type
+           directly instead of instantiating the SpanMut
+           template (which the &mut freeze rejects).  A user
+           struct receiver keeps the frozen template path. *)
+        let rec elem_of = function
+          | Vec_ty elem | Array_ty (elem, _) | Slice_ty elem ->
+              Some elem
+          | Ref_ty t | Mut_ref_ty t -> elem_of t
+          | _ -> None
+        in
+        match elem_of ty with
+        | Some elem -> Some (Mut_ref_ty (Slice_ty elem))
+        | None -> None)
     | _ -> None
   in
   match at_mut_ty with
@@ -3616,6 +3636,17 @@ and check_compat ctx span fname bound aty (_a : expr) =
            the argument rewrite materialises the derefs. *)
         ()
     | Mut_ref_ty b, Mut_ref_ty a when b = a -> ()
+    | Mut_ref_ty (Slice_ty b),
+      Mut_ref_ty (Vec_ty a | Array_ty (a, _) | Slice_ty a) ->
+        (* slabob r9f: [&mut Vec<T>] / [&mut [T; N]] coerces
+           to the [&mut [T]] range borrow (the argument
+           rewrite/lowering views the owner place); a
+           readonly [&[T]] against [&mut [T]] stays loud. *)
+        check_compat ctx span fname b a _a
+    | Slice_ty b, Mut_ref_ty (Slice_ty a) ->
+        (* slabob r9f: a mutable range borrow reads as the
+           readonly slice where [&[T]] is expected. *)
+        check_compat ctx span fname b a _a
     | Vec_ty b, Vec_ty a -> check_compat ctx span fname b a _a
     | Box_ty b, Box_ty a -> check_compat ctx span fname b a _a
     | Refcell_ty b, Refcell_ty a ->
@@ -4676,8 +4707,47 @@ let infer_generic_struct_args ctx subst env _span name fields
          else None
        with Exit -> None)
 
+(* slabob r9f: the expected type of a call argument against
+   a parameter -- a [&mut [T]] parameter records its
+   mutability in [pmut] with [pty] the plain slice, so
+   restore the [&mut] wrapper for the readonly-upgrade
+   check in [rewrite_expr]. *)
+let param_expected_ty (p : param) : ty =
+  match p.pty with
+  | Slice_ty _ when p.pref && p.pmut -> Mut_ref_ty p.pty
+  | _ -> p.pty
+
 let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   let mk edesc = { edesc; espan = e.espan } in
+  (* slabob r9f: a readonly slice view ([v.span(lo, hi)], a
+     let-bound [&[T]]) never satisfies a [&mut [T]]
+     expectation -- the inlined [span_mut] range borrow and
+     other mutable views infer [&mut [T]] and pass, so this
+     only rejects the readonly-to-mutable upgrade the plain
+     slice-pair lowering would otherwise perform silently. *)
+  (match expected with
+   | Some (Mut_ref_ty (Slice_ty elem))
+     when not (ty_mentions_ty_var elem) -> (
+       match
+         try infer_ty ctx subst env e with _ -> None
+       with
+       | Some (Slice_ty _)
+         when not
+                (* a [&mut [T]] parameter of the enclosing
+                   function binds as the plain slice in [env]
+                   with its mutability in [borrow_params]
+                   (bob apart forwarding [to] to [store]) *)
+                (match e.edesc with
+                 | Ident name ->
+                     List.assoc_opt name !(ctx.borrow_params)
+                     = Some true
+                 | _ -> false) ->
+           err e.espan
+             "readonly slice view cannot be used as &mut [T] \
+              in the slabob subset (span_mut is the mutable \
+              range borrow; proof omitted)"
+       | _ -> ())
+   | _ -> ());
   (* Slabob R8-C: [dyn Fn] coercion sites.  An expected
      closure signature (call argument, struct/enum field,
      let annotation handled in [rewrite_stmt]) coerces the
@@ -4930,7 +5000,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
              let args' =
                List.map2
                  (fun (p : param) a ->
-                    rewrite_expr ctx subst env ~expected:(Some p.pty)
+                    rewrite_expr ctx subst env ~expected:(Some (param_expected_ty p))
                       (coerce_deref_param ctx subst env p a))
                  f.params args
              in
@@ -4943,7 +5013,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                  (fun i a ->
                     let expected =
                       if i < nfixed then
-                        Some (List.nth f.params i).pty
+                        Some (param_expected_ty (List.nth f.params i))
                       else None
                     in
                     rewrite_expr ctx subst env ~expected
@@ -4966,7 +5036,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                       (fun i a ->
                          let expected =
                            if i < nfixed then
-                             Some (List.nth f.params i).pty
+                             Some (param_expected_ty (List.nth f.params i))
                            else None
                          in
                          rewrite_expr ctx subst env ~expected
@@ -5007,7 +5077,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       let args' =
         List.map2
           (fun (p : param) a ->
-             rewrite_expr ctx subst env ~expected:(Some p.pty)
+             rewrite_expr ctx subst env ~expected:(Some (param_expected_ty p))
                       (coerce_deref_param ctx subst env p a))
           f.params args
       in
@@ -5324,6 +5394,12 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                ( "__sla_fstat",
                  [ rewrite_expr ctx subst env ~expected:None fd;
                    rewrite_expr ctx subst env ~expected:None buf' ] ))
+      | _, "span_mut", [ recv; lo; hi ]
+        when span_mut_recv_ok ctx subst env recv ->
+          (* slabob r9f: qualified [SpanMut::span_mut(recv, lo,
+             hi)] inlines to the element-range place borrow,
+             like the method form. *)
+          span_mut_place_expr ctx subst env e recv lo hi
       | _, ("at_mut" | "far_mut" | "at" | "far"), [ recv; idx ]
         when (let rec indexable = function
                 | Vec_ty _ | Array_ty _ | Slice_ty _ -> true
@@ -5451,7 +5527,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
               List.map2
                 (fun (pp : param) a ->
                    rewrite_expr ctx subst env
-                     ~expected:(Some pp.pty) a)
+                     ~expected:(Some (param_expected_ty pp)) a)
                 full_params args
             else
               List.map
@@ -5465,7 +5541,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
         | Some (f, No_self) when List.length f.params = List.length args ->
             List.map2
               (fun (p : param) a ->
-                 rewrite_expr ctx subst env ~expected:(Some p.pty)
+                 rewrite_expr ctx subst env ~expected:(Some (param_expected_ty p))
                       (coerce_deref_param ctx subst env p a))
               f.params args
         | Some (f, (Self_copy | Self_ref | Self_mut))
@@ -5473,7 +5549,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
             (* [Type::method(recv, ...)] inherent qualified *)
             List.map2
               (fun (p : param) a ->
-                 rewrite_expr ctx subst env ~expected:(Some p.pty)
+                 rewrite_expr ctx subst env ~expected:(Some (param_expected_ty p))
                       (coerce_deref_param ctx subst env p a))
               f.params args
         | _ ->
@@ -5587,7 +5663,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                             List.map2
                               (fun (p : param) x ->
                                  rewrite_expr ctx subst env
-                                   ~expected:(Some p.pty) x)
+                                   ~expected:(Some (param_expected_ty p)) x)
                               f.params [ a; b ]
                           in
                           Some (mk (Call (fname, args')))
@@ -6631,13 +6707,117 @@ and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
           let args' =
             List.map2
               (fun (p : param) a ->
-                 rewrite_expr ctx subst env ~expected:(Some p.pty)
+                 rewrite_expr ctx subst env ~expected:(Some (param_expected_ty p))
                    (coerce_deref_arg ctx subst env p.pty a))
               params all_args
           in
           Some { edesc = Call (call_name, args'); espan = e.espan }
       | None -> None)
   | _ -> None
+
+(* slabob r9f: [span_mut(lo, hi)] element-range place borrow
+   (the [at_mut] precedent, one range wide): the call becomes
+   a bounds-checked zero-copy slice view of the receiver
+   place, so element writes through it land in the receiver
+   and no [&mut] return value ever exists.  The view itself
+   is the plain (ptr, len) slice pair -- view mutability and
+   the borrow lifetime are not modelled, hence the explicit
+   downgrade warning at the call site; the trait/impl
+   declaration and any user-struct [span_mut] stay frozen,
+   and a [&mut [T]] return/field declaration still rejects
+   under the unified &mut rule.  [lo]/[hi] evaluate once
+   into synthetic lets; the receiver must be a place (the
+   callers check) because it is named for both the length
+   check and the view. *)
+and span_mut_place_expr ctx subst env (e : expr) recv lo hi =
+  Sla_error.warn e.espan
+    "span_mut is inlined to a mutable element-range place \
+     borrow in the slabob subset (writes land in the \
+     receiver; view mutability and borrow lifetime are not \
+     modelled, proof omitted)";
+  let recv' = rewrite_expr ctx subst env ~expected:None recv in
+  let lo' =
+    rewrite_expr ctx subst env
+      ~expected:(Some (Prim Sa_types.U64)) lo
+  in
+  let hi' =
+    rewrite_expr ctx subst env
+      ~expected:(Some (Prim Sa_types.U64)) hi
+  in
+  let loname =
+    Printf.sprintf "__sla_span_mut_lo%d" e.espan.Sla_error.start
+  in
+  let hiname =
+    Printf.sprintf "__sla_span_mut_hi%d" e.espan.Sla_error.start
+  in
+  let ident name = { edesc = Ident name; espan = e.espan } in
+  let len_expr =
+    { edesc = Method_call (recv', "len", []); espan = e.espan }
+  in
+  let cond =
+    { edesc =
+        Binary
+          ( And,
+            { edesc = Binary (Le, ident loname, ident hiname);
+              espan = e.espan },
+            { edesc = Binary (Le, ident hiname, len_expr);
+              espan = e.espan } );
+      espan = e.espan }
+  in
+  let guard =
+    { sdesc =
+        Expr_stmt
+          { edesc =
+              If_expr
+                ( { edesc = Unary (Not, cond); espan = e.espan },
+                  { stmts = [];
+                    tail =
+                      Some
+                        { edesc =
+                            Call
+                              ( "panic",
+                                [ { edesc =
+                                      String_lit
+                                        "index out of range";
+                                    espan = e.espan } ] );
+                          espan = e.espan } },
+                  None );
+            espan = e.espan };
+      sspan = e.espan }
+  in
+  { edesc =
+      Unsafe_expr
+        { stmts =
+            [ { sdesc =
+                  Let (loname, Some (Prim Sa_types.U64), lo');
+                sspan = e.espan };
+              { sdesc =
+                  Let (hiname, Some (Prim Sa_types.U64), hi');
+                sspan = e.espan };
+              guard ];
+          tail =
+            Some
+              { edesc =
+                  Call
+                    ( "__str_slice",
+                      [ recv'; ident loname; ident hiname ] );
+                espan = e.espan } };
+    espan = e.espan }
+
+and span_mut_recv_ok ctx subst env recv =
+  Sla_error.is_rattle_compat ()
+  && (match recv.edesc with
+      | Ident _ | Field _ | Index _ | Deref _ -> true
+      | _ -> false)
+  && (match infer_ty ctx subst env recv with
+      | Some ty ->
+          let rec indexable = function
+            | Vec_ty _ | Array_ty _ | Slice_ty _ -> true
+            | Ref_ty t | Mut_ref_ty t -> indexable t
+            | _ -> false
+          in
+          indexable ty
+      | None -> false)
 
 and rewrite_method_call ?(expected : ty option) ctx subst env
     (e : expr) recv mname args =
@@ -6735,8 +6915,11 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
               | Ref_ty t | Mut_ref_ty t -> is_indexable t
               | _ -> false
             in
-            if is_indexable ty then Some (true, idx) else None)
+            if is_indexable ty then Some (`At (true, idx)) else None)
         | None -> None)
+    | "span_mut", [ lo; hi ]
+      when span_mut_recv_ok ctx subst env recv ->
+        Some (`Span (lo, hi))
     | ("at" | "far"), [ idx ]
       when Sla_error.is_rattle_compat () -> (
         match infer_ty ctx subst env recv with
@@ -6746,7 +6929,7 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
               | Ref_ty t | Mut_ref_ty t -> is_indexable t
               | _ -> false
             in
-            if is_indexable ty then Some (false, idx) else None
+            if is_indexable ty then Some (`At (false, idx)) else None
         | None -> None)
     | _ -> None
   in
@@ -6925,7 +7108,9 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
              tail = None })
   | None -> (
   match at_mut_inline with
-  | Some (is_mut, idx) ->
+  | Some (`Span (lo, hi)) ->
+      span_mut_place_expr ctx subst env e recv lo hi
+  | Some (`At (is_mut, idx)) ->
       let recv' = rewrite_expr ctx subst env ~expected:None recv in
       let idx' = rewrite_expr ctx subst env ~expected:None idx in
       let place = { edesc = Index (recv', idx'); espan = e.espan } in
@@ -6947,7 +7132,7 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
       let args' =
         List.map2
           (fun (pp : param) a ->
-             rewrite_expr ctx subst env ~expected:(Some pp.pty) a)
+             rewrite_expr ctx subst env ~expected:(Some (param_expected_ty pp)) a)
           params args
       in
       mk (Method_call (recv', mangled, args'))
@@ -6983,7 +7168,7 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
         List.mapi
           (fun i a ->
              let expected =
-               if i < nfixed then Some (List.nth f.params i).pty
+               if i < nfixed then Some (param_expected_ty (List.nth f.params i))
                else None
              in
              rewrite_expr ctx subst env ~expected a)
@@ -7153,7 +7338,7 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
                       List.map2
                         (fun (p : param) a ->
                            rewrite_expr ctx subst env
-                             ~expected:(Some p.pty)
+                             ~expected:(Some (param_expected_ty p))
                              (coerce_deref_param ctx subst env p a))
                         (List.tl f.params) args
                   | _ ->
@@ -7174,7 +7359,7 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
                       List.map2
                         (fun (p : param) a ->
                            rewrite_expr ctx subst env
-                             ~expected:(Some p.pty)
+                             ~expected:(Some (param_expected_ty p))
                              (coerce_deref_param ctx subst env p a))
                         (List.tl f.params) args
                   | _ -> (
@@ -8454,7 +8639,16 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
             match ann' with
             | Some t -> t
             | None ->
-                (match infer_ty ctx subst env value' with
+                (* slabob r9f: a let-bound [span_mut] range
+                   borrow keeps its [&mut [T]] type in [env]
+                   (the rewritten value is the plain slice
+                   view), so forwarding it to a [&mut [T]]
+                   parameter is not a readonly upgrade. *)
+                (match
+                   (match infer_ty ctx subst env value with
+                    | Some (Mut_ref_ty (Slice_ty _)) as t -> t
+                    | _ -> infer_ty ctx subst env value')
+                 with
                  | Some t -> t
                  | None -> Prim Sa_types.I32))
       in
