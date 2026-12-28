@@ -4697,6 +4697,21 @@ and resolve_using_ext ctx subst env span recv mname args :
                       (List.map fst candidates)))
         end
 
+(* slabob r9k: a [ptr] closure annotation parses to [Raw_ptr]
+   (sla_parser), while a string-literal element type is
+   [Prim Sa_types.Ptr]; both print as "ptr" but are structurally
+   unequal, so the iterator closure guards below rejected
+   [|item: ptr|] over string elements with "has type ptr,
+   expected ptr".  Treat the two representations as the same
+   surface type at those guards only; the parser mapping stays
+   (the unsafe raw-pointer boundary relies on [Raw_ptr]). *)
+let ty_equiv a b =
+  a = b
+  ||
+  match (a, b) with
+  | Raw_ptr, Prim Sa_types.Ptr | Prim Sa_types.Ptr, Raw_ptr -> true
+  | _ -> false
+
 let check_ident ctx env (e : expr) name =
   match List.assoc_opt name env with
   | Some _ -> ()
@@ -7496,7 +7511,7 @@ and rewrite_iter_closure ctx subst env (e : expr) (c : expr) elem =
       (match params' with
        | [ p ] ->
            (match p.cpty with
-            | Some t when t <> elem ->
+            | Some t when not (ty_equiv t elem) ->
                 err e.espan
                   (Printf.sprintf
                      "iterator find closure parameter has type \
@@ -7541,7 +7556,7 @@ and rewrite_iter_map_closure ctx subst env (e : expr) (c : expr) elem =
       (match params' with
        | [ p ] ->
            (match p.cpty with
-            | Some t when t <> elem ->
+            | Some t when not (ty_equiv t elem) ->
                 err e.espan
                   (Printf.sprintf
                      "iterator map closure parameter has type \
@@ -7570,7 +7585,7 @@ and rewrite_iter_map_closure ctx subst env (e : expr) (c : expr) elem =
       check_ident ctx env c name;
       (match List.assoc_opt name env with
        | Some (Closure_ty ([ pt ], _)) ->
-           if pt <> elem then
+           if not (ty_equiv pt elem) then
              err e.espan
                (Printf.sprintf
                   "iterator map closure parameter has type %s, \
@@ -7605,7 +7620,7 @@ and rewrite_iter_fold_closure ctx subst env (e : expr) (c : expr) elem
       (match params' with
        | [ pa; px ] ->
            (match pa.cpty with
-            | Some t when t <> acc_ty ->
+            | Some t when not (ty_equiv t acc_ty) ->
                 err e.espan
                   (Printf.sprintf
                      "iterator fold accumulator parameter has \
@@ -7613,7 +7628,7 @@ and rewrite_iter_fold_closure ctx subst env (e : expr) (c : expr) elem
                      (ty_name_of t) (ty_name_of acc_ty))
             | _ -> ());
            (match px.cpty with
-            | Some t when t <> elem ->
+            | Some t when not (ty_equiv t elem) ->
                 err e.espan
                   (Printf.sprintf
                      "iterator fold closure parameter has type \
@@ -7624,7 +7639,7 @@ and rewrite_iter_fold_closure ctx subst env (e : expr) (c : expr) elem
              (pa.cpname, acc_ty) :: (px.cpname, elem) :: env
            in
            (match infer_ty ctx subst env' body with
-            | Some t when t <> acc_ty ->
+            | Some t when not (ty_equiv t acc_ty) ->
                 err body.espan
                   (Printf.sprintf
                      "iterator fold closure returns %s; it must \
@@ -7646,13 +7661,13 @@ and rewrite_iter_fold_closure ctx subst env (e : expr) (c : expr) elem
       check_ident ctx env c name;
       (match List.assoc_opt name env with
        | Some (Closure_ty ([ at; pt ], _)) ->
-           if at <> acc_ty then
+           if not (ty_equiv at acc_ty) then
              err e.espan
                (Printf.sprintf
                   "iterator fold accumulator parameter has \
                    type %s, expected %s"
                   (ty_name_of at) (ty_name_of acc_ty));
-           if pt <> elem then
+           if not (ty_equiv pt elem) then
              err e.espan
                (Printf.sprintf
                   "iterator fold closure parameter has type %s, \

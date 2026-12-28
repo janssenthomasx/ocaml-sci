@@ -6818,6 +6818,22 @@ let test_bq_demos () =
          .fold(0, |acc: usize, item: ptr| acc + (item.len() as usize)); \
        return total as i32; }"
     7;
+  (* slabob r9k: [ptr] annotation (Raw_ptr) vs string element
+     (Prim Ptr) are the same surface type at iterator closure
+     guards -- map form too; a truly
+     wrong annotation stays loud. *)
+  expect_run "bq array into_iter map string ptr len"
+    "fn main() -> i32 { \
+       let total: i32 = [\"sa\", \"asm\"].into_iter() \
+         .map(|item: ptr| item.len() as i32).sum(); \
+       return total; }"
+    5;
+  expect_sla_error "bq array into_iter fold wrong annotation loud"
+    "fn main() -> i32 { \
+       let total: usize = [\"sa\", \"asm\"].into_iter() \
+         .fold(0, |acc: usize, item: i32| acc); \
+       return total as i32; }"
+    "expected ptr";
   expect_run "bq slice window iter sum"
     "fn main() -> i32 { let values: [i32; 4] = [1, 2, 3, 4]; \
        let window_sum: i32 = values[1..3].iter().sum(); \
@@ -11671,6 +11687,12 @@ let () =
   | _ :: "--run-file" :: path :: _ -> run_file path
   | _ :: "--lex-file" :: path :: _ -> lex_file path
   | _ :: "--dump-sa" :: path :: _ -> dump_sa path
+  | _ :: "--only-bq" :: _ ->
+      (* subset run for the bq iterator group; full suite is GHA *)
+      test_bq_demos ();
+      Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
+        !passed !failed 0;
+      if !failed > 0 then exit 1
   | _ :: "--only-slabob" :: _ ->
       (* subset run for slabob rounds; the full suite is GHA *)
       test_slabob_rattle ();
