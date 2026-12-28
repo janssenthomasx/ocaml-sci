@@ -196,6 +196,91 @@ let arr_struct_ty elem n =
     (Printf.sprintf "__SlaArr%d_%s" n (ty_mangle elem))
     (List.init n (fun i -> (string_of_int i, elem)))
 
+(* slabob r8c GHA fix round 3: type aliases whose RHS fully
+   resolves to declared types expand in [rewrite_ty], like
+   monomorphization already expands them.  Without this a
+   [&Mutex<Film>] parameter (bob's film tuple alias) named
+   [__BtMutex_Film] while the [Mutex::new((..))] construction
+   inferred the tuple element and named the tuple mutex, so
+   passing the construction to the parameter mismatched.
+   An alias over undeclared (cross-module opaque) names
+   keeps its written form (the r8a rule).  Registries are
+   reset per program transform with [pair_structs]. *)
+let type_aliases : (string * string list * ty) list ref = ref []
+let declared_ty_names : string list ref = ref []
+let struct_enum_names : string list ref = ref []
+let alias_expand_depth = ref 0
+
+let rec alias_rhs_declared = function
+  | Prim _ | Raw_ptr | Map_ty _ | Set_ty _ | Ty_var _ -> true
+  | Struct_ty n | Enum_ty n -> List.mem n !declared_ty_names
+  | Generic_ty (n, args) ->
+      (List.mem n
+         [ "Option"; "Result"; "__SlaTuple"; "Mutex"; "Chan" ]
+       || List.mem n !declared_ty_names)
+      && List.for_all alias_rhs_declared args
+  | Vec_ty t | Iter_ty t | Slice_ty t | Ref_ty t
+  | Mut_ref_ty t | Box_ty t | Refcell_ty t | Future_ty t
+  | Task_ty t | Rc_ty (_, t) | Array_ty (t, _) ->
+      alias_rhs_declared t
+  | Closure_ty (ps, r) ->
+      List.for_all alias_rhs_declared ps && alias_rhs_declared r
+
+let rec subst_ty_vars subst = function
+  | Ty_var n -> (
+      match List.assoc_opt n subst with
+      | Some t -> t
+      | None -> Ty_var n)
+  | Array_ty (t, n) -> Array_ty (subst_ty_vars subst t, n)
+  | Vec_ty t -> Vec_ty (subst_ty_vars subst t)
+  | Iter_ty t -> Iter_ty (subst_ty_vars subst t)
+  | Slice_ty t -> Slice_ty (subst_ty_vars subst t)
+  | Ref_ty t -> Ref_ty (subst_ty_vars subst t)
+  | Mut_ref_ty t -> Mut_ref_ty (subst_ty_vars subst t)
+  | Box_ty t -> Box_ty (subst_ty_vars subst t)
+  | Refcell_ty t -> Refcell_ty (subst_ty_vars subst t)
+  | Future_ty t -> Future_ty (subst_ty_vars subst t)
+  | Task_ty t -> Task_ty (subst_ty_vars subst t)
+  | Rc_ty (k, t) -> Rc_ty (k, subst_ty_vars subst t)
+  | Generic_ty (n, args) ->
+      Generic_ty (n, List.map (subst_ty_vars subst) args)
+  | Closure_ty (ps, r) ->
+      Closure_ty
+        (List.map (subst_ty_vars subst) ps, subst_ty_vars subst r)
+  | ty -> ty
+
+(* The unrewritten expansion of an alias application, or
+   [None] when the name is not an expandable alias (unknown,
+   opaque RHS, or a recursive expansion past the cap).
+   Lifetime parameters carry no type argument (the parser
+   drops them), so a shorter argument list still expands
+   when the remaining parameters are lifetimes. *)
+let expand_alias_ty name args : ty option =
+  if List.mem name !struct_enum_names then None
+  else
+  match
+    List.find_opt (fun (n, _, _) -> n = name) !type_aliases
+  with
+  | Some (_, tparams, rhs)
+    when alias_rhs_declared rhs && !alias_expand_depth < 32 ->
+      let rec pair ps args =
+        match (ps, args) with
+        | [], [] -> Some []
+        | p :: ps, a :: args -> (
+            match pair ps args with
+            | Some rest -> Some ((p, a) :: rest)
+            | None -> None)
+        | p :: ps, [] ->
+            if String.length p > 0 && p.[0] = '\'' then
+              pair ps []
+            else None
+        | [], _ :: _ -> None
+      in
+      (match pair tparams args with
+       | Some subst -> Some (subst_ty_vars subst rhs)
+       | None -> None)
+  | _ -> None
+
 let rec mutex_struct_name elem =
   let elem = rewrite_ty elem in
   let name =
@@ -256,6 +341,33 @@ and rewrite_ty = function
   | Iter_ty elem -> Iter_ty (rewrite_ty elem)
   | Generic_ty ("Mutex", [ elem ]) ->
       Struct_ty (mutex_struct_name (rewrite_ty elem))
+  | Struct_ty name -> (
+      match expand_alias_ty name [] with
+      | Some rhs ->
+          incr alias_expand_depth;
+          let r =
+            try rewrite_ty rhs
+            with e ->
+              decr alias_expand_depth;
+              raise e
+          in
+          decr alias_expand_depth;
+          r
+      | None -> Struct_ty name)
+  | Generic_ty (name, args)
+    when expand_alias_ty name args <> None -> (
+      match expand_alias_ty name args with
+      | Some rhs ->
+          incr alias_expand_depth;
+          let r =
+            try rewrite_ty rhs
+            with e ->
+              decr alias_expand_depth;
+              raise e
+          in
+          decr alias_expand_depth;
+          r
+      | None -> assert false)
   | Generic_ty (name, args) ->
       Generic_ty
         ( name,
@@ -1376,6 +1488,81 @@ let mutex_field_hints ctx env name rest =
   in
   List.iter (walk_stmt scan_expr scan_stmt) rest;
   !hints
+
+(* slabob r8c GHA fix round 3: cross-use element hint for a
+   let-bound [Mutex::new((..))] passed to a function whose
+   parameter is [&Mutex<Film>] (bob's film shape): the
+   parameter's element type (alias expanded) fixes the
+   construction element, so the inferred tuple fields
+   ([3] as i64, [Ok(..)] err as i64) do not name a different
+   mutex struct than the parameter.  Conflicting hints
+   reject loudly like the field hints. *)
+let mutex_elem_hint ctx name rest : ty option =
+  let hint = ref None in
+  let rec find_mutex = function
+    | Generic_ty ("Mutex", [ elem ]) -> Some elem
+    | Rc_ty (_, t) | Box_ty t | Vec_ty t | Ref_ty t
+    | Mut_ref_ty t | Slice_ty t | Array_ty (t, _) ->
+        find_mutex t
+    | Generic_ty (_, args) -> List.find_map find_mutex args
+    | Struct_ty n | Enum_ty n -> (
+        match expand_alias_ty n [] with
+        | Some rhs -> find_mutex rhs
+        | None -> None)
+    | _ -> None
+  in
+  let expand_elem elem =
+    match elem with
+    | Struct_ty n -> (
+        match expand_alias_ty n [] with
+        | Some rhs -> rhs
+        | None -> elem)
+    | Generic_ty (n, args) -> (
+        match expand_alias_ty n args with
+        | Some rhs -> rhs
+        | None -> elem)
+    | _ -> elem
+  in
+  let is_name_arg (e : expr) =
+    match e.edesc with
+    | Ident n -> n = name
+    | Ref { edesc = Ident n; _ }
+    | Ref_mut { edesc = Ident n; _ }
+    | Borrow { edesc = Ident n; _ } ->
+        n = name
+    | _ -> false
+  in
+  let scan_expr (e : expr) =
+    match e.edesc with
+    | Call (fname, args) -> (
+        match Hashtbl.find_opt ctx.fn_sigs fname with
+        | Some (params, _, _, _) ->
+            List.iteri
+              (fun i arg ->
+                 if is_name_arg arg then
+                   match List.nth_opt params i with
+                   | Some p -> (
+                       match find_mutex p.pty with
+                       | Some elem ->
+                           let elem = expand_elem elem in
+                           (match !hint with
+                            | Some old when old <> elem ->
+                                err e.espan
+                                  "conflicting cross-use \
+                                   Mutex element types in \
+                                   the async subset \
+                                   (annotate the Mutex \
+                                   element type)"
+                            | Some _ -> ()
+                            | None -> hint := Some elem)
+                       | None -> ())
+                   | None -> ())
+              args
+        | None -> ())
+    | _ -> ()
+  in
+  List.iter (walk_stmt scan_expr (fun _ -> ())) rest;
+  !hint
 
 (* Is this initializer a Mutex construction whose tuple
    fields may need cross-use hints? *)
@@ -3658,8 +3845,20 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
                    let m: Mutex<Vec<i64>> = Mutex::new(v); \
                    future/task/guard elements are not modelled)"
           in
+          let mutex_hint =
+            match ctx.bt_mutex_hint with
+            | Some (Struct_ty n) -> (
+                match expand_alias_ty n [] with
+                | Some rhs -> Some rhs
+                | None -> ctx.bt_mutex_hint)
+            | Some (Generic_ty (n, args)) -> (
+                match expand_alias_ty n args with
+                | Some rhs -> Some rhs
+                | None -> ctx.bt_mutex_hint)
+            | hint -> hint
+          in
           let (pre, a', elem) =
-            match (ctx.bt_mutex_hint, a.edesc) with
+            match (mutex_hint, a.edesc) with
             | Some (Generic_ty ("__SlaTuple", tys)), Array_lit elems
               when List.length elems = List.length tys ->
                 let (pre, elems', _) =
@@ -3687,8 +3886,9 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
                 err span
                   "Mutex::new tuple literal element type is \
                    not a tuple type in the async subset \
-                   (a type-alias element is not expanded; \
-                   annotate Mutex<(...)> with the tuple type)"
+                   (an opaque type-alias element does not \
+                   expand; annotate Mutex<(...)> with the \
+                   tuple type)"
             | None, Array_lit elems ->
                 (* slabob r7f: each tuple field infers from
                    its own classification, a nested tuple
@@ -4035,7 +4235,7 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
               { fname = entry; ftparams = [];
                 params =
                   [ { pname = "__bt_arg"; pty = i64_ty;
-                      pborrow = false; pref = false; pmut = false } ];
+                      pborrow = false; pref = false; pmut = false; pstr = false } ];
                 ret_ty = i64_ty; ret_borrow_origin = None;
                 body =
                   { stmts = entry_stmts;
@@ -4108,9 +4308,9 @@ and rw_go_spawn ctx mode env span supervised call =
   let (params, _ret, is_async, is_extern) =
     if name = "__sla_monitor_worker" then
       ( [ { pname = "h"; pty = Prim Sa_types.U64;
-            pborrow = false; pref = false; pmut = false };
+            pborrow = false; pref = false; pmut = false; pstr = false };
           { pname = "ch"; pty = Prim Sa_types.U64;
-            pborrow = false; pref = false; pmut = false } ],
+            pborrow = false; pref = false; pmut = false; pstr = false } ],
         Prim Sa_types.Void, false, false )
     else
       match Hashtbl.find_opt ctx.fn_sigs name with
@@ -4213,7 +4413,7 @@ and rw_go_spawn ctx mode env span supervised call =
       { fname = entry; ftparams = [];
         params =
           [ { pname = "__go_arg"; pty = i64_ty; pborrow = false;
-              pref = false; pmut = false } ];
+              pref = false; pmut = false; pstr = false } ];
         ret_ty = i64_ty; ret_borrow_origin = None;
         body = { stmts = entry_stmts; tail = Some (int_lit ~span 0) };
         is_extern = false; is_proto = false; is_variadic = false;
@@ -4778,9 +4978,22 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
                       let-bound Mutex tuple construction
                       ([let jobs = [(..), (..)].map(Mutex::new)]
                       with [job.3 = split(..)] later). *)
-                   if mutex_hint_shape init then
+                   if mutex_hint_shape init then begin
                      ctx.bt_mutex_field_hints <-
                        mutex_field_hints ctx env name rest;
+                     (* slabob r8c GHA fix round 3: a later
+                        call passing this binding to a
+                        [&Mutex<T>] parameter fixes the
+                        element type when the binding itself
+                        is unannotated. *)
+                     if ann = None then
+                       match mutex_elem_hint ctx name rest with
+                       | Some elem ->
+                           Sla_error.warn span
+                             "Mutex element type inferred                              from a later call argument                              (cross-use inference)";
+                           ctx.bt_mutex_hint <- Some elem
+                       | None -> ()
+                   end;
                    let r = rw_expr ctx mode env ~allow_await init in
                    ctx.bt_mutex_hint <- saved_hint;
                    ctx.chan_hint <- saved_chan_hint;
@@ -6005,7 +6218,7 @@ let segment_decl ast seg =
     ftparams = [];
     params =
       [ { pname = "st"; pty = fut_struct_ty; pborrow = true;
-          pref = false; pmut = false } ];
+          pref = false; pmut = false; pstr = false } ];
     ret_ty = bool_ty;
     ret_borrow_origin = None;
     body = { stmts; tail };
@@ -6170,9 +6383,9 @@ let transform_async_body ctx ~kind_id ~seg_prefix ~params ~ret_ty
 
 (* ---- runtime declarations ---- *)
 
-let mk_param pname pty = { pname; pty; pborrow = false; pref = false; pmut = false }
+let mk_param pname pty = { pname; pty; pborrow = false; pref = false; pmut = false; pstr = false }
 let mk_borrow_param pname pty =
-  { pname; pty; pborrow = true; pref = false; pmut = false }
+  { pname; pty; pborrow = true; pref = false; pmut = false; pstr = false }
 
 let mk_fn fname params ret_ty stmts tail =
   { fname; ftparams = []; params; ret_ty; ret_borrow_origin = None;
@@ -7872,7 +8085,32 @@ fn __sla_from_utf8(buf: &[u8])
 let transform_program (prog : program) : program =
   pair_structs := [];
   mutex_elem_registry := [];
+  type_aliases := [];
+  declared_ty_names := [];
+  struct_enum_names := [];
+  alias_expand_depth := 0;
   let prog = bt_generic_async prog in
+  type_aliases :=
+    List.filter_map
+      (function
+        | Type_alias ad -> Some (ad.aname, ad.atparams, ad.arhs)
+        | _ -> None)
+      prog.decls;
+  declared_ty_names :=
+    List.filter_map
+      (function
+        | Struct s -> Some s.sname
+        | Enum e -> Some e.ename
+        | Type_alias ad -> Some ad.aname
+        | _ -> None)
+      prog.decls;
+  struct_enum_names :=
+    List.filter_map
+      (function
+        | Struct s -> Some s.sname
+        | Enum e -> Some e.ename
+        | _ -> None)
+      prog.decls;
   if not (uses_async_surface prog) then prog
   else begin
     let ctx =
@@ -8260,7 +8498,7 @@ let transform_program (prog : program) : program =
          else
            [ mk_extern "sa_sync_mutex_new"
                [ { pname = "out"; pty = i64_ty; pborrow = false;
-                   pref = true; pmut = false } ]
+                   pref = true; pmut = false; pstr = false } ]
                (Prim Sa_types.I32);
              mk_extern "sa_sync_mutex_lock"
                [ mk_param "handle" i64_ty ] (Prim Sa_types.I32);
@@ -8269,7 +8507,7 @@ let transform_program (prog : program) : program =
              mk_extern "sa_sync_mutex_try_lock"
                [ mk_param "handle" i64_ty;
                  { pname = "out"; pty = i64_ty; pborrow = false;
-                   pref = true; pmut = false } ]
+                   pref = true; pmut = false; pstr = false } ]
                (Prim Sa_types.I32) ])
     in
     (* BT generated dyn fat-pointer structs + dispatch fns. *)
@@ -8486,7 +8724,7 @@ let transform_program (prog : program) : program =
          else
            [ mk_extern "sa_sync_mutex_new"
                [ { pname = "out"; pty = i64_ty; pborrow = false;
-                   pref = true; pmut = false } ]
+                   pref = true; pmut = false; pstr = false } ]
                (Prim Sa_types.I32);
              mk_extern "sa_sync_mutex_lock"
                [ mk_param "handle" i64_ty ] (Prim Sa_types.I32);
@@ -8608,7 +8846,7 @@ let transform_program (prog : program) : program =
                   mk_param "custom_flags" (Prim Sa_types.U32);
                   { pname = "out_handle";
                     pty = Prim Sa_types.U64; pborrow = false;
-                    pref = true; pmut = false } ]
+                    pref = true; pmut = false; pstr = false } ]
                 (Prim Sa_types.I32);
               ]
         in

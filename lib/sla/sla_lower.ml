@@ -16531,9 +16531,10 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
   | Prim Sa_types.Ptr ->
       let (t, l) = string_operand ctx env arg in
       (* Unit 18: a by-value String argument transfers
-         ownership to the callee. *)
+         ownership to the callee.  A [&str] parameter only
+         borrows the pair, so the argument stays live. *)
       (match arg.edesc with
-       | Ident name ->
+       | Ident name when not p.pstr ->
            mark_string_moved ctx name t
              ("by the by-value argument for parameter '" ^ (p.pname) ^ "'")
        | _ -> ());
@@ -31629,7 +31630,13 @@ let lower_func_body ctx (f : func_decl) =
   Hashtbl.clear ctx.borrow_params;
   List.iter
     (fun (p : param) ->
-       if p.pborrow then Hashtbl.replace ctx.borrow_params p.pname ())
+       (* slabob r8c GHA fix round 3: a [&str] parameter
+          borrows the string pair; it does not own the
+          bytes, so by-value uses copy and never mark it
+          moved (bob cli path_key passes [path] onward and
+          still reads it). *)
+       if p.pborrow || p.pstr then
+         Hashtbl.replace ctx.borrow_params p.pname ())
     f.params;
   Hashtbl.clear ctx.ref_params;
   (* slabob P0-C: an [&self] receiver (Ref_ty self parameter)
@@ -33574,33 +33581,33 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                           | No_self -> []
                           | Self_copy ->
                               [ { pname = "self"; pty = self_ty;
-                                  pref = false; pmut = false; pborrow = false } ]
+                                  pref = false; pmut = false; pstr = false; pborrow = false } ]
                           | Self_ref -> (
                               match self_ty with
                               | Vec_ty _ ->
                                   [ { pname = "self";
                                       pty = Ref_ty self_ty;
-                                      pref = true; pmut = false; pborrow = false } ]
+                                      pref = true; pmut = false; pstr = false; pborrow = false } ]
                               | Slice_ty _ | Prim Sa_types.Ptr ->
                                   [ { pname = "self"; pty = self_ty;
-                                      pref = false; pmut = false; pborrow = false } ]
+                                      pref = false; pmut = false; pstr = false; pborrow = false } ]
                               | Ref_ty _ | Mut_ref_ty _ ->
                                   [ { pname = "self"; pty = self_ty;
-                                      pref = true; pmut = false;
+                                      pref = true; pmut = false; pstr = false;
                                       pborrow = false } ]
                               | t ->
                                   [ { pname = "self";
-                                      pty = Ref_ty t; pref = true; pmut = false;
+                                      pty = Ref_ty t; pref = true; pmut = false; pstr = false;
                                       pborrow = false } ])
                           | Self_mut -> (
                               match self_ty with
                               | Vec_ty _ ->
                                   [ { pname = "self";
                                       pty = Mut_ref_ty self_ty;
-                                      pref = true; pmut = true; pborrow = false } ]
+                                      pref = true; pmut = true; pstr = false; pborrow = false } ]
                               | Slice_ty _ ->
                                   [ { pname = "self"; pty = self_ty;
-                                      pref = false; pmut = false; pborrow = false } ]
+                                      pref = false; pmut = false; pstr = false; pborrow = false } ]
                               | Prim Sa_types.Ptr ->
                                   err m.fspan
                                     "&mut self on a &str impl target \
@@ -33608,7 +33615,7 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                                      (slabob P0-E recorded blocker)"
                               | t ->
                                   [ { pname = "self";
-                                      pty = Mut_ref_ty t; pref = true; pmut = true;
+                                      pty = Mut_ref_ty t; pref = true; pmut = true; pstr = false;
                                       pborrow = false } ])
                         in
                         let ftparams =
@@ -33684,7 +33691,7 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                           | No_self -> []
                           | _ ->
                               [ { pname = "self";
-                                  pty = Prim prim; pref = false; pmut = false;
+                                  pty = Prim prim; pref = false; pmut = false; pstr = false;
                                   pborrow = false } ]
                         in
                         extra_decls :=

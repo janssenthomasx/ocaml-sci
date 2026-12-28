@@ -5604,6 +5604,31 @@ let parse_param_list st =
                          "the variadic marker '...' must be the \
                           last parameter")
               | _ ->
+                  (* slabob r8c GHA fix round 3: [&str] /
+                     [&'a str] parses to the [Prim Ptr] pair
+                     value, indistinguishable from an owned
+                     [String] parameter downstream; record
+                     the written borrow in [pstr] so passing
+                     it onward is not a move. *)
+                  let pstr =
+                    let peek off =
+                      st.toks.(
+                        min (st.pos + off)
+                          (Array.length st.toks - 1))
+                        .Sla_lexer.kind
+                    in
+                    match (peek 0, peek 1, peek 2) with
+                    | ( Sla_lexer.Symbol Sla_lexer.Ampersand,
+                        Sla_lexer.Ident ("str" | "string"),
+                        _ ) ->
+                        true
+                    | ( Sla_lexer.Symbol Sla_lexer.Ampersand,
+                        Sla_lexer.Ident lt,
+                        Sla_lexer.Ident ("str" | "string") )
+                      when is_lifetime_name lt ->
+                        true
+                    | _ -> false
+                  in
                   let pty = parse_ty ~sugar_ok:false st in
                   let (pty, pref, pmut) =
                     match pty with
@@ -5612,7 +5637,8 @@ let parse_param_list st =
                     | t -> (t, pref0, false)
                   in
                   params :=
-                    { pname; pty; pborrow; pref; pmut } :: !params;
+                    { pname; pty; pborrow; pref; pmut; pstr }
+                    :: !params;
                   (match binder with
                    | Some binder ->
                        prologue :=
@@ -7037,7 +7063,7 @@ let derive_marker_impl sp tparams type_name default_tail names =
     methods :=
       marker "__derive_eq"
         [ { pname = "other"; pty = self_ty;
-            pborrow = false; pref = false; pmut = false } ]
+            pborrow = false; pref = false; pmut = false; pstr = false } ]
         (Prim Sa_types.I1) (expr (Bool_lit true)) Self_copy
       :: !methods;
   if List.mem "Debug" names then
@@ -7058,7 +7084,7 @@ let derive_marker_impl sp tparams type_name default_tail names =
     methods :=
       marker "__derive_partialord"
         [ { pname = "other"; pty = self_ty;
-            pborrow = false; pref = false; pmut = false } ]
+            pborrow = false; pref = false; pmut = false; pstr = false } ]
         (Prim Sa_types.I1) (expr (Bool_lit true)) Self_copy
       :: !methods;
   if List.mem "Copy" names then

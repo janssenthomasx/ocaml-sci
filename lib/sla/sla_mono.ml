@@ -2106,10 +2106,55 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
   | Array_lit elems ->
       (match elems with
        | [] -> None
-       | first :: _ ->
-           (match infer_ty ctx subst env first with
-            | Some elem -> Some (Array_ty (elem, List.length elems))
-            | None -> None))
+       | first :: _ -> (
+           (* slabob r8c GHA fix round 3: a heterogeneous
+              tuple literal is the generated tuple struct,
+              not an array of its first element type.  This
+              must live in mono, not only in the async
+              transform: a program with no async/Mutex/io
+              surface (Box::new((String::from(..), 40)))
+              skips that transform entirely, so the payload
+              reached lowering as an array expecting the
+              [40] to be a string.  Same predicate as the
+              heterogeneous tuple-let: rattle-only, and a
+              literal one element type fits (numeric
+              literals adopting it) stays an array. *)
+           let tys =
+             List.map
+               (fun el ->
+                  try infer_ty ctx subst env el with _ -> None)
+               elems
+           in
+           if
+             Sla_error.is_rattle_compat ()
+             && List.length elems >= 2
+             && List.for_all Option.is_some tys
+             && (let ts = List.filter_map Fun.id tys in
+                 List.exists (fun t -> t <> List.hd ts) ts
+                 && not
+                      (List.exists
+                         (fun t ->
+                            List.for_all2
+                              (fun el et ->
+                                 et = t
+                                 || (match el.edesc with
+                                     | Int_lit _ ->
+                                         is_integer_class_ty t
+                                     | Float_lit _ ->
+                                         is_float_class_ty t
+                                     | _ -> false))
+                              elems ts)
+                         ts))
+           then
+             Some
+               (Struct_ty
+                  (register_tuple ctx
+                     (List.filter_map Fun.id tys)))
+           else
+             match infer_ty ctx subst env first with
+             | Some elem ->
+                 Some (Array_ty (elem, List.length elems))
+             | None -> None))
   | Array_repeat (v, n) ->
       (match infer_ty ctx subst env v with
        | Some elem -> Some (Array_ty (elem, n))
@@ -3644,7 +3689,8 @@ and dyn_param_of name ty =
   { pname = name; pty = ty; pborrow = false;
     pref =
       (match ty with Ref_ty _ | Mut_ref_ty _ -> true | _ -> false);
-    pmut = (match ty with Mut_ref_ty _ -> true | _ -> false) }
+    pmut = (match ty with Mut_ref_ty _ -> true | _ -> false);
+    pstr = false }
 
 (* Synthesize the helper function for one closure literal
    (or fn item) against a [dyn Fn] signature.  Returns the
@@ -3757,7 +3803,7 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
        home, and a fn item's null environment would be
        copied from). *)
     { pname = "__dyn_env"; pty = Struct_ty env_name;
-      pborrow = false; pref = true; pmut = false }
+      pborrow = false; pref = true; pmut = false; pstr = false }
   in
   let sig_params =
     List.map2
@@ -3843,7 +3889,7 @@ and dyn_invoke_name ctx span (sig_ps, sig_ret) =
       register_dyn_pair ctx span;
       let pair_param =
         { pname = "__dyn_pair"; pty = dyn_pair_ty;
-          pborrow = false; pref = false; pmut = false }
+          pborrow = false; pref = false; pmut = false; pstr = false }
       in
       let sig_params =
         List.mapi
@@ -4899,7 +4945,23 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
             | Some (Refcell_ty t | Box_ty t | Rc_ty (_, t)) ->
                 Some t
             | Some (Generic_ty (_, [ t ])) -> Some t
-            | _ -> None
+            | _ -> (
+                (* slabob r8c GHA fix round 3: an unannotated
+                   heterogeneous tuple payload converts to
+                   its generated tuple struct (the Array_lit
+                   rewrite keys off the expected numeric
+                   struct), matching the async transform's
+                   Box/Rc tuple handling for programs that
+                   skip it. *)
+                match v.edesc with
+                | Array_lit _ -> (
+                    match
+                      try infer_ty ctx subst env v
+                      with _ -> None
+                    with
+                    | Some (Struct_ty _) as t -> t
+                    | _ -> None)
+                | _ -> None)
           in
           mk
             (Assoc_call

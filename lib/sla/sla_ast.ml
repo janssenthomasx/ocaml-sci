@@ -460,6 +460,14 @@ type param = {
          a mutable borrow; kept distinct from [&T] so the
          frozen &mut rule can reject downgrade returns
          ([fn f(r: &mut i32) -> &i32 { &*r }]) *)
+  pstr : bool;
+      (* [name: &str] parameter (slabob r8c GHA fix round 3):
+         the written borrow of the string pair value.  [pty]
+         is [Prim Ptr] like an owned [String] parameter and
+         [pref] stays false (the pair travels by value), so
+         without this marker the two are indistinguishable
+         and passing a [&str] parameter onward marked it
+         moved (unit 18) although a borrow never consumes. *)
 }
 (* [pborrow] marks a [^name] borrow parameter (unit 11): the
    callee receives the caller's home pointer without the
@@ -483,12 +491,12 @@ let self_param kind ty =
   match kind with
   | No_self -> None
   | Self_copy ->
-      Some { pname = "self"; pty = ty; pborrow = false; pref = false; pmut = false }
+      Some { pname = "self"; pty = ty; pborrow = false; pref = false; pmut = false; pstr = false }
   | Self_ref ->
-      Some { pname = "self"; pty = Ref_ty ty; pborrow = false; pref = true; pmut = false }
+      Some { pname = "self"; pty = Ref_ty ty; pborrow = false; pref = true; pmut = false; pstr = false }
   | Self_mut ->
       Some
-        { pname = "self"; pty = Mut_ref_ty ty; pborrow = false; pref = true; pmut = true }
+        { pname = "self"; pty = Mut_ref_ty ty; pborrow = false; pref = true; pmut = true; pstr = false }
 
 let with_self_param kind ty params =
   match self_param kind ty with
