@@ -9611,6 +9611,73 @@ let test_slabob_rattle () =
      let c = v.at_mut(1); *c = 2; \
      return (v[0] + v[1]) as i32; }"
     42;
+  (* slabob r8c-a: bob csg.rt crossings shape -- the read
+     form at/far on Vec/array/slice inlines to the element
+     place borrow like at_mut and the qualified At::at
+     form, so the trait parameter is never bound through
+     the generic builtin-target template (keys: Vec<u64>
+     beside ord: Vec<usize> from sort_order(&keys), nested
+     keys.at of deref ord.at(j), tuple-element boxes/ts receivers,
+     and a for-tuple destructure over &Vec whose binders
+     are written *b in bob). *)
+  expect_run "slabob at crossings shape place inline exit42"
+    "@rattle_compat; \
+     pub trait At<T> { fn at(&self, i: usize) -> &T; } \
+     pub trait Put<T> { fn put(&mut self, x: T); } \
+     pub trait Far<T> { fn far(&self, i: usize) -> &T; } \
+     impl<T> Far<T> for Vec<T> {        fn far(&self, i: usize) -> &T { return At::at(self, i); } } \
+     impl<T> At<T> for Vec<T> { \
+       fn at(&self, i: usize) -> &T { \
+         match self.get(i) { Some(x) => x, \
+           None => panic!(\"oob\") } } } \
+     impl<T> Put<T> for Vec<T> { \
+       fn put(&mut self, x: T) { self.push(x); } } \
+     fn room<T>(n: usize) -> Vec<T> { \
+       return Vec::with_capacity(n); } \
+     fn sort_order(keys: &Vec<u64>) -> Vec<usize> { \
+       let mut idx: Vec<usize> = Vec::new(); \
+       let mut i = 0; \
+       while i < keys.len() { idx.put(i); i = i + 1; } \
+       return idx; } \
+     #[derive(Clone, Copy)] struct V3 { x: u64 } \
+     impl V3 { \
+       fn min(self, o: V3) -> V3 { \
+         if self.x < o.x { self } else { o } } \
+       fn max(self, o: V3) -> V3 { \
+         if self.x > o.x { self } else { o } } } \
+     fn enters(a: &(V3, V3, V3), b: &(V3, V3, V3)) -> bool { \
+       return a.0.x + b.0.x > 0; } \
+     fn crossings(ts: &Vec<(V3, V3, V3)>) -> Vec<usize> { \
+       let mut keys: Vec<u64> = room(ts.len()); \
+       let mut boxes: Vec<(V3, V3)> = room(ts.len()); \
+       for (a, b, c) in ts { \
+         let lo = a.min(*b).min(*c); \
+         keys.put(lo.x); \
+         boxes.put((lo, a.max(*b).max(*c))); } \
+       let mut ord = sort_order(&keys); \
+       let mut out: Vec<usize> = Vec::new(); \
+       let mut a = 0; \
+       while a < ord.len() { \
+         let i = (*ord.at(a)); \
+         let (l, h) = (*boxes.at(i)); \
+         a = a + 1; \
+         let mut b = a; \
+         while b < ord.len() { \
+           let j = (*ord.at(b)); \
+           let (k, g) = (*boxes.at(j)); \
+           if k.x > h.x { break; } \
+           if *keys.at(*ord.at(j)) > 0 \
+              && enters(ts.at(i), ts.at(j)) { \
+             out.put(i); out.put(j); } \
+           b = b + 1; } } \
+       return out; } \
+     fn main() -> i32 { \
+       let mut ts: Vec<(V3, V3, V3)> = Vec::new(); \
+       ts.push((V3 { x: 1 }, V3 { x: 40 }, V3 { x: 1 })); \
+       ts.push((V3 { x: 2 }, V3 { x: 1 }, V3 { x: 1 })); \
+       let o = crossings(&ts); \
+       return (o.len() + 40 + *o.far(0)) as i32; }"
+    42;
   expect_run "slabob get range and get value option exit42"
     "@rattle_compat; \
      fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \

@@ -4934,8 +4934,35 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       mk (Borrow (rewrite_expr ctx subst env ~expected:None e'))
   | Await e' ->
       mk (Await (rewrite_expr ctx subst env ~expected:None e'))
-  | Deref e' ->
-      mk (Deref (rewrite_expr ctx subst env ~expected:None e'))
+  | Deref e' -> (
+      (* slabob r8c-a: [*value] where the frontend's
+         value-copy iteration model already bound the
+         element by value (bob csg.rt [crossings]
+         [for (a, b, c) in ts] with [ts: &Vec<...>], then
+         [a.min] of deref [b]: Rattle binds [b: &V3], the for
+         desugar binds the tuple fields by value, so the
+         written dereference is the identity on the copy
+         -- [infer_ty] already reads it that way.  Strip
+         it in rattle-compat programs with an explicit
+         downgrade warning; a genuine borrow/box/rc
+         dereference keeps the place form, and native
+         SLA keeps the loud lowering rejection. *)
+      match infer_ty ctx subst env e' with
+      | Some ty
+        when Sla_error.is_rattle_compat ()
+             && (match ty with
+                 | Ref_ty _ | Mut_ref_ty _ | Box_ty _
+                 | Rc_ty _ | Refcell_ty _ | Raw_ptr
+                 | Prim Sa_types.Ptr -> false
+                 | _ -> true) ->
+          Sla_error.warn e.espan
+            "dereference of a by-value binding is downgraded \
+             to the value itself in the slabob subset (the \
+             iteration binder copies the element; proof \
+             omitted)";
+          rewrite_expr ctx subst env ~expected e'
+      | _ ->
+          mk (Deref (rewrite_expr ctx subst env ~expected:None e')))
   | Try e' ->
       mk (Try (rewrite_expr ctx subst env ~expected:None e'))
   | Opt_chain (recv, ph, template) ->
@@ -5857,10 +5884,40 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
      inline (see [infer_method_ty]): the call becomes
      [&mut recv[i]], a place borrow, never a [&mut] return
      value.  Bounds panic through the ordinary index
-     lowering. *)
+     lowering.
+     slabob r8c-a: the read form [at]/[far] inlines the
+     same way ([&recv[i]]) in rattle-compat programs,
+     matching the qualified [At::at(recv, i)] inline
+     below and the [infer_method_ty] shortcut.  Routing
+     the read form through the generic builtin-target
+     template instead bound the trait parameter from the
+     receiver through [infer_generic_targs], where a
+     receiver whose element type was itself inferred
+     through an [Option]-returning surface (bob csg.rt
+     [crossings]: [keys: Vec<u64>] beside
+     [ord: Vec<usize>] from [sort_order(&keys)], nested
+     [keys.at] of deref [ord.at(j)] could bind [T] to the
+     [Option] wrapper rather than the element type and
+     reject the index argument ([Option<u64>] vs [u64]).
+     The place borrow takes the element type from the
+     receiver place itself, so no trait-parameter
+     binding is involved; bounds still panic through
+     the ordinary index lowering, exactly as the
+     template body's [get] match did. *)
   let at_mut_inline =
     match (mname, args) with
     | ("at_mut" | "far_mut"), [ idx ] -> (
+        match infer_ty ctx subst env recv with
+        | Some ty -> (
+            let rec is_indexable = function
+              | Vec_ty _ | Array_ty _ | Slice_ty _ -> true
+              | Ref_ty t | Mut_ref_ty t -> is_indexable t
+              | _ -> false
+            in
+            if is_indexable ty then Some (true, idx) else None)
+        | None -> None)
+    | ("at" | "far"), [ idx ]
+      when Sla_error.is_rattle_compat () -> (
         match infer_ty ctx subst env recv with
         | Some ty ->
             let rec is_indexable = function
@@ -5868,7 +5925,7 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
               | Ref_ty t | Mut_ref_ty t -> is_indexable t
               | _ -> false
             in
-            if is_indexable ty then Some idx else None
+            if is_indexable ty then Some (false, idx) else None
         | None -> None)
     | _ -> None
   in
@@ -6047,10 +6104,11 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
              tail = None })
   | None -> (
   match at_mut_inline with
-  | Some idx ->
+  | Some (is_mut, idx) ->
       let recv' = rewrite_expr ctx subst env ~expected:None recv in
       let idx' = rewrite_expr ctx subst env ~expected:None idx in
-      mk (Ref_mut { edesc = Index (recv', idx'); espan = e.espan })
+      let place = { edesc = Index (recv', idx'); espan = e.espan } in
+      mk (if is_mut then Ref_mut place else Ref place)
   | None -> (
   let gmethod =
     match infer_ty ctx subst env recv with
