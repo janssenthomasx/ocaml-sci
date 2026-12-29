@@ -5978,14 +5978,40 @@ and parse_for st =
          export.rt:1840, mesh.rt:1330, ops.rt:713/1806)
          desugars to the index loop over ceil(len/n) chunk
          slices; the last chunk is short.  [n = 0] divides
-         by zero in the bound, trapping like Rust's panic. *)
-      let chunks =
+         by zero in the bound, trapping like Rust's panic.
+         RattleDemos 77: the whole family rides the same
+         loop -- [chunks_exact] drops the short tail
+         (bound len/n), the [_mut] forms bind each chunk
+         through the [span_mut] element-range place borrow
+         (bob draw.rt:893 [chunks_exact_mut(64)
+         .enumerate()]), and a trailing [.enumerate()]
+         binds [(index, chunk)].  No [&mut] value is
+         stored or returned: the chunk binder is the
+         let-bound mutable slice view, exactly the
+         [span_mut] downgrade surface. *)
+      let (chunk_enumerate, chunk_head) =
         match lo.edesc with
-        | Method_call (coll, "chunks", [ n ]) -> Some (coll, n)
+        | Method_call (inner, "enumerate", []) -> (true, inner)
+        | _ -> (false, lo)
+      in
+      let chunks =
+        match chunk_head.edesc with
+        | Method_call
+            ( coll,
+              (("chunks" | "chunks_exact" | "chunks_mut"
+               | "chunks_exact_mut") as mname),
+              [ n ] ) ->
+            Some (coll, n, mname)
         | _ -> None
       in
       match chunks with
-      | Some (coll, n) ->
+      | Some (coll, n, mname) ->
+          let exact =
+            mname = "chunks_exact" || mname = "chunks_exact_mut"
+          in
+          let mut_chunk =
+            mname = "chunks_mut" || mname = "chunks_exact_mut"
+          in
           let idx = Printf.sprintf "__for_idx_%d" sp.start in
           let nname = Printf.sprintf "__for_chunk_n_%d" sp.start in
           let ident nm = { edesc = Ident nm; espan = sp } in
@@ -5995,7 +6021,7 @@ and parse_for st =
           let bin op a b = { edesc = Binary (op, a, b); espan = sp } in
           let (pre, coll_expr) =
             match coll.edesc with
-            | Ident _ | Field _ | Index _ -> ([], coll)
+            | Ident _ | Field _ | Index _ | Deref _ -> ([], coll)
             | _ ->
                 let cname =
                   Printf.sprintf "__for_coll_%d" sp.start
@@ -6012,22 +6038,38 @@ and parse_for st =
             bin Mul (bin Add (ident idx) (int 1)) (ident nname)
           in
           let hi_e =
-            { edesc =
-                If_expr
-                  ( bin Lt hi_raw len_e,
-                    { stmts = []; tail = Some hi_raw },
-                    Some { stmts = []; tail = Some len_e } );
-              espan = sp }
+            if exact then hi_raw
+            else
+              { edesc =
+                  If_expr
+                    ( bin Lt hi_raw len_e,
+                      { stmts = []; tail = Some hi_raw },
+                      Some { stmts = []; tail = Some len_e } );
+                espan = sp }
           in
           let chunk_e =
-            { edesc =
-                Call ("__str_slice", [ coll_expr; lo_e; hi_e ]);
-              espan = sp }
+            if mut_chunk then
+              { edesc =
+                  Method_call
+                    (coll_expr, "span_mut", [ lo_e; hi_e ]);
+                espan = sp }
+            else
+              { edesc =
+                  Call ("__str_slice", [ coll_expr; lo_e; hi_e ]);
+                espan = sp }
           in
           let bound =
-            bin Div
-              (bin Sub (bin Add len_e (ident nname)) (int 1))
-              (ident nname)
+            if exact then bin Div len_e (ident nname)
+            else
+              bin Div
+                (bin Sub (bin Add len_e (ident nname)) (int 1))
+                (ident nname)
+          in
+          let bind_value =
+            if chunk_enumerate then
+              { edesc = Array_lit [ ident idx; chunk_e ];
+                espan = sp }
+            else chunk_e
           in
           let loop_stmt =
             { sdesc =
@@ -6037,7 +6079,7 @@ and parse_for st =
                     bound,
                     { stmts =
                         destructure_stmts sp ~immutable:false
-                          binder chunk_e
+                          binder bind_value
                         @ body.stmts;
                       tail = body.tail } );
               sspan = sp }

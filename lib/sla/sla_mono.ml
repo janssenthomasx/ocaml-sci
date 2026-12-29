@@ -3238,8 +3238,9 @@ and infer_method_ty ctx subst env e recv mname args =
   (* Chunk iterators type as iterators of slice views
      ([row.chunks_exact_mut(64)] yields [&mut [f32]]), so
      a for binder over them carries the view type into
-     the body (bob draw.rt [to.try_into()]); the lowering
-     of the chunk iterator itself is a separate wall. *)
+     the body (bob draw.rt [to.try_into()]); the for-head
+     forms desugar in the parser to the index loop over
+     [span_mut] range borrows (RattleDemos 77). *)
   let chunks_ret =
     match (mname, args, rty) with
     | ( ("chunks" | "chunks_exact" | "rchunks" | "windows"
@@ -8543,10 +8544,11 @@ and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
    check and the view. *)
 and span_mut_place_expr ctx subst env (e : expr) recv lo hi =
   Sla_error.warn e.espan
-    "span_mut is inlined to a mutable element-range place \
-     borrow in the slabob subset (writes land in the \
-     receiver; view mutability and borrow lifetime are not \
-     modelled, proof omitted)";
+    "mutable element-range place borrow (span_mut / \
+     chunks_mut / chunks_exact_mut chunk) is inlined in \
+     the slabob subset (writes land in the receiver; view \
+     mutability and borrow lifetime are not modelled, \
+     proof omitted)";
   let recv' = rewrite_expr ctx subst env ~expected:None recv in
   let lo' =
     rewrite_expr ctx subst env
@@ -10074,12 +10076,52 @@ and rewrite_res_closure ?expected ctx subst env (e : expr) (c : expr)
                         err e.espan
                           "cannot infer the Result.and_then \
                            result type in the slabob subset")
-                | None ->
-                    err e.espan
-                      "cannot infer the Result.and_then result \
-                       type in the slabob subset (bind it with \
-                       a Result<T, E> annotation or a use of \
-                       the Ok binder that names T)"))
+                | None -> (
+                    (* fix7-b (demo 73): [Ok(v)] body -- the
+                       error type is already fixed by the
+                       receiver ([E] never changes across
+                       [and_then]), so the result type is
+                       [Result<typeof v, E>] even though
+                       [infer_ty] of a bare [Ok(..)] is [None]
+                       (it needs an expected type to name [E]).
+                       This is the bob cli.rt chain shape
+                       [opened().and_then(|f| Ok(..)).map_err(..)]
+                       where the outer [map_err] rewrites its
+                       receiver with no expected type. *)
+                    let rec ok_payload = function
+                      | { edesc = Ok_ctor v; _ } -> Some v
+                      | { edesc = Unsafe_expr b; _ } -> (
+                          match b.tail with
+                          | Some tail -> ok_payload tail
+                          | None -> None)
+                      | _ -> None
+                    in
+                    match ok_payload body with
+                    | Some v -> (
+                        match infer_ty ctx subst env' v with
+                        | Some u ->
+                            Some
+                              (Enum_ty
+                                 (register_res ctx u err_ty))
+                        | None when unanchored_int_expr v ->
+                            Some
+                              (Enum_ty
+                                 (register_res ctx
+                                    (Prim Sa_types.I32) err_ty))
+                        | None ->
+                            err e.espan
+                              "cannot infer the Result.and_then \
+                               result type in the slabob subset \
+                               (bind it with a Result<T, E> \
+                               annotation or a use of the Ok \
+                               binder that names T)")
+                    | None ->
+                        err e.espan
+                          "cannot infer the Result.and_then \
+                           result type in the slabob subset \
+                           (bind it with a Result<T, E> \
+                           annotation or a use of the Ok binder \
+                           that names T)")))
       in
       { c with
         edesc =

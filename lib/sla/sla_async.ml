@@ -1795,6 +1795,80 @@ let sleep_stmt span ms =
              ( "sa_time_sleep_ms",
                [ expr ~span (Cast (ms, Prim Sa_types.U64)) ] ))))
 
+(* fix7-c (RattleDemos 90/91): unsizing coercion to a
+   [dyn Trait] / [impl Trait] fat pointer at call and let
+   sites.  The parser desugars both [dyn Trait] and
+   [impl Trait] to the generated [__BtDyn_<Trait>] struct,
+   and the BT dispatch fns expect [data] to hold the base
+   of an inner [Rc<Concrete>] (see the [Rc<dyn T>]
+   construction in [rw_stmts_plain]); previously only
+   [let o: Rc<dyn T> = Rc::new(Concrete)] built that fat
+   pointer, so [&Concrete] against a [&dyn Trait]
+   parameter and [Concrete] against an [impl Trait]
+   parameter reached lowering as a plain type mismatch.
+   [dyn_coerce_payload] builds the same fat pointer from a
+   rewritten concrete struct payload.  It returns [None]
+   when the payload already is a fat pointer (forwarding
+   a [&dyn T] / [Rc<dyn T>] value keeps its existing
+   path, ownership included) or when its type is unknown
+   here (lowering then rejects loudly as before); a known
+   concrete type with no trait impl, and non-struct
+   concrete types, reject loudly here instead of silently
+   mismatching.  A borrowed coercion ([&dyn Trait] from
+   [&Concrete]) heap-copies the concrete value behind the
+   inner Rc, so writes through the trait object do not
+   alias the original place: that downgrade warns.  A
+   by-value coercion ([impl Trait]) moves the value into
+   the inner Rc and dispatches through the vtable, which
+   is the full semantics for the method shapes the BT
+   dispatch supports. *)
+let dyn_coerce_payload ctx span trait payload payload_vty ~borrowed :
+    expr option =
+  match payload_vty with
+  | VDyn _ -> None
+  | VOther (Rc_ty (_, elem)) when is_dyn_struct elem -> None
+  | VOther (Box_ty elem) when is_dyn_struct elem -> None
+  | VOther (Struct_ty concrete)
+    when not (is_dyn_struct (Struct_ty concrete)) ->
+      let tag =
+        match Hashtbl.find_opt ctx.dyn_tags (trait, concrete) with
+        | Some tag -> tag
+        | None ->
+            err span
+              (Printf.sprintf
+                 "no impl %s for %s (dyn/impl Trait coercion                   needs a declared trait and impl)"
+                 trait concrete)
+      in
+      if not (List.mem trait ctx.bt_dyn_used) then
+        ctx.bt_dyn_used <- trait :: ctx.bt_dyn_used;
+      if borrowed then
+        Sla_error.warn span
+          (Printf.sprintf
+             "&dyn %s argument heap-copies the %s value               behind the trait object (downgrade: writes               through the trait object do not alias the               original place)"
+             trait concrete);
+      Some
+        (expr ~span
+           (Struct_lit
+              ( "__BtDyn_" ^ trait,
+                [ ("tag", int_lit ~span tag);
+                  ( "data",
+                    expr ~span
+                      (Cast
+                         ( expr ~span
+                             (Assoc_call
+                                ( "Rc", "into_raw",
+                                  [ expr ~span
+                                      (Assoc_call
+                                         ("Rc", "new", [ payload ])) ] )),
+                           i64_ty )) ) ],
+                None )))
+  | VOther (Enum_ty _ | Generic_ty _) | VScalar _ ->
+      err span
+        (Printf.sprintf
+           "dyn/impl Trait coercion to dyn %s from a             non-struct concrete value is not in the async             subset (concrete struct payloads only)"
+           trait)
+  | _ -> None
+
 let rec rw_expr ctx mode env ~allow_await (e : expr) :
     stmt list * expr * vty =
   let span = e.espan in
@@ -2225,7 +2299,107 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
             int_lit ~span 0,
             VScalar (Prim Sa_types.Void) )
       | _ ->
-          let (pre, args', _) = rw_list args in
+          let (pre, args', arg_vtys) = rw_list args in
+          (* fix7-c (RattleDemos 90/91): coerce concrete
+             arguments against [&dyn Trait] / [impl Trait]
+             (fat-pointer) parameters of a known sync fn;
+             see [dyn_coerce_payload].  An [&dyn T] local
+             forwarded bare ([via(d)]) takes the address
+             of its fat-pointer home, no copy.  [Rc<dyn T>]
+             parameters accept [Rc::new(Concrete)] the way
+             the let construction does.  Extern/async
+             callees and arity mismatches keep their
+             existing loud paths. *)
+          let (pre, args') =
+            match Hashtbl.find_opt ctx.fn_sigs name with
+            | Some (params, _, false, false)
+              when List.length params = List.length args' ->
+                let (pre, acc) =
+                  List.fold_left
+                    (fun (pre, acc) ((p : param), (arg', av)) ->
+                       let (extra, arg'') =
+                         if is_dyn_struct p.pty then
+                           let trait = dyn_trait_of p.pty in
+                           if p.pref then
+                             match (av, arg'.edesc) with
+                             | VDyn _, Ident _ ->
+                                 ([], expr ~span (Ref arg'))
+                             | VDyn _, _ -> ([], arg')
+                             | _ ->
+                                 let payload =
+                                   match arg'.edesc with
+                                   | Ref a | Ref_mut a | Borrow a -> a
+                                   | _ -> arg'
+                                 in
+                                 (match
+                                    dyn_coerce_payload ctx span trait
+                                      payload av ~borrowed:true
+                                  with
+                                  | Some fat ->
+                                      let tmp =
+                                        fresh ctx "dyntmp"
+                                      in
+                                      ( [ stmt ~span
+                                            (Let
+                                               ( tmp, Some p.pty,
+                                                 fat )) ],
+                                        expr ~span
+                                          (Ref (ident ~span tmp)) )
+                                  | None -> ([], arg'))
+                           else if p.pborrow then ([], arg')
+                           else
+                             match
+                               dyn_coerce_payload ctx span trait
+                                 arg' av ~borrowed:false
+                             with
+                             | Some fat -> ([], fat)
+                             | None -> ([], arg')
+                         else
+                           match p.pty with
+                           | (Rc_ty (_, elem) | Box_ty elem)
+                             when is_dyn_struct elem && not p.pref -> (
+                               let outer =
+                                 match p.pty with
+                                 | Rc_ty (Arc, _) -> "Arc"
+                                 | _ -> "Rc"
+                               in
+                               match arg'.edesc with
+                               | Assoc_call
+                                   ( ("Rc" | "Box" | "Arc"), "new",
+                                     [ payload ] ) ->
+                                   let pvty =
+                                     match payload.edesc with
+                                     | Struct_lit (n, _, _) ->
+                                         VOther (Struct_ty n)
+                                     | Ident n -> (
+                                         match lookup env n with
+                                         | Some b -> b.bvty
+                                         | None -> VOther i64_ty)
+                                     | _ -> VOther i64_ty
+                                   in
+                                   (match
+                                      dyn_coerce_payload ctx span
+                                        (dyn_trait_of elem) payload
+                                        pvty ~borrowed:false
+                                    with
+                                    | Some fat ->
+                                        ( [],
+                                          expr ~span
+                                            (Assoc_call
+                                               (outer, "new", [ fat ]))
+                                        )
+                                    | None -> ([], arg'))
+                               | _ -> ([], arg'))
+                           | _ -> ([], arg')
+                       in
+                       (pre @ extra, arg'' :: acc))
+                    (pre, [])
+                    (List.combine params
+                       (List.combine args' arg_vtys))
+                in
+                (pre, List.rev acc)
+            | _ -> (pre, args')
+          in
           let v =
             match Hashtbl.find_opt ctx.fns name with
             | Some { async_ret = Some elem; _ } -> VFut elem
@@ -5320,6 +5494,65 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
                                 [ init' ] )),
                          VDyn super_name )
                    | _ -> (init', iv))
+               | _ -> (init', iv)
+             in
+             (* fix7-c (RattleDemos 90/91): let-site unsizing
+                coercion, the [let] twin of the call-site one
+                ([let d: &dyn Shape = &sq], [let v: impl Val
+                = W { .. }], [let o: Rc<dyn T> = Concrete]).
+                Already-fat initializers ([&*obj], an
+                [Rc<dyn T>] construction above) return [None]
+                from [dyn_coerce_payload] and keep their
+                existing path. *)
+             let (init', iv) =
+               match ann with
+               | Some (Ref_ty elem) when is_dyn_struct elem ->
+                   let payload =
+                     match init'.edesc with
+                     | Ref a | Ref_mut a | Borrow a -> a
+                     | _ -> init'
+                   in
+                   (match
+                      dyn_coerce_payload ctx span
+                        (dyn_trait_of elem) payload iv
+                        ~borrowed:true
+                    with
+                    | Some fat -> (fat, VDyn (dyn_trait_of elem))
+                    | None -> (init', iv))
+               | Some elem when is_dyn_struct elem -> (
+                   match
+                     dyn_coerce_payload ctx span
+                       (dyn_trait_of elem) init' iv
+                       ~borrowed:false
+                   with
+                   | Some fat -> (fat, VDyn (dyn_trait_of elem))
+                   | None -> (init', iv))
+               | Some (Rc_ty (kind, elem)) when is_dyn_struct elem -> (
+                   match
+                     dyn_coerce_payload ctx span
+                       (dyn_trait_of elem) init' iv
+                       ~borrowed:false
+                   with
+                   | Some fat ->
+                       ( expr ~span
+                           (Assoc_call
+                              ( (match kind with
+                                 | Arc -> "Arc"
+                                 | Rc | Weak -> "Rc"),
+                                "new", [ fat ] )),
+                         VOther (Rc_ty (kind, elem)) )
+                   | None -> (init', iv))
+               | Some (Box_ty elem) when is_dyn_struct elem -> (
+                   match
+                     dyn_coerce_payload ctx span
+                       (dyn_trait_of elem) init' iv
+                       ~borrowed:false
+                   with
+                   | Some fat ->
+                       ( expr ~span
+                           (Assoc_call ("Rc", "new", [ fat ])),
+                         VOther (Rc_ty (Rc, elem)) )
+                   | None -> (init', iv))
                | _ -> (init', iv)
              in
              let bvty =

@@ -373,6 +373,40 @@ type ctx = {
      not to the immutable binding itself.  Block-scoped
      save/restore like [immutable_locals]. *)
   mutable mutable_slice_locals : string list;
+  (* RattleDemos 77: a mutable slice view of a [Vec<T>]
+     whose element stride is under 8 bytes views a packed
+     copy ([vec_slice_pair]), so element writes land in
+     the copy, not the Vec's 8-byte slots.  While lowering
+     a [span_mut]-inline / [chunks*_mut] view creation
+     ([mutable_slice_depth] > 0, the synthetic
+     [__sla_span_mut_] lets mark it) the packed copy is
+     registered here as (copy-ptr slot, Vec home, element
+     prim; the copy carries its length in an 8-byte
+     header before the elements, since the length
+     register is branch-local) and copied back
+     after every statement and after every call drain, so
+     a receiver read after a write through the view (or a
+     [&mut [T]] / [&mut [T; N]] callee) sees it.  The
+     A view created in a branch arm's statements is
+     flushed inside that arm and dropped at its join
+     ([lower_block_into] / loop-body save-restore); one
+     created by a block tail (the [span_mut] value
+     itself) escapes to the enclosing scope, where the
+     binder lives.  Interleaving a
+     direct receiver write while the view is live is the
+     borrow-conflict shape; the copy-back may overwrite
+     it (proof omitted, as the span_mut warning states). *)
+  mutable packed_mut_views :
+    (string * string * Sa_types.prim_type) list;
+  (* Slots pre-allocated at each [span_mut]-inline
+     [Unsafe_expr] entry, before its synthetic branch:
+     the packed copy pointer is branch-local, so the
+     registration stores it into the innermost slot and
+     the flush loads it back from there (a register
+     defined inside the branch is unknown after the
+     join).  Innermost first. *)
+  mutable packed_slots : string list;
+  mutable mutable_slice_depth : int;
   mutable borrow_group_counter : int;
   (* unit 21 S4b-2 (borrow-origin diagnostics, referee
      E_res): view bindings currently in scope as (binding,
@@ -8910,8 +8944,37 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
          block expression (the synthetic node lets [lower_if]
          recognise the unreachable else edge). *)
       ctx.unsafe_depth <- ctx.unsafe_depth + 1;
+      (* The synthetic [__sla_span_mut_] lets mark a mutable
+         slice view creation (span_mut inline, chunks*_mut
+         chunk): a packed Vec copy made under it registers
+         its copy-back (see [packed_mut_views]). *)
+      let is_mut_slice =
+        List.exists
+          (fun (st : stmt) ->
+             match st.sdesc with
+             | Let (n, _, _) ->
+                 String.length n > 15
+                 && String.sub n 0 15 = "__sla_span_mut_"
+             | _ -> false)
+          b.stmts
+      in
+      if is_mut_slice then begin
+        ctx.mutable_slice_depth <- ctx.mutable_slice_depth + 1;
+        let slot = fresh_reg ctx in
+        emit ctx ((slot) ^ " = stack_alloc 8");
+        ctx.packed_slots <- slot :: ctx.packed_slots
+      end;
       Fun.protect
-        ~finally:(fun () -> ctx.unsafe_depth <- ctx.unsafe_depth - 1)
+        ~finally:(fun () ->
+           ctx.unsafe_depth <- ctx.unsafe_depth - 1;
+           if is_mut_slice then begin
+             ctx.mutable_slice_depth <-
+               ctx.mutable_slice_depth - 1;
+             ctx.packed_slots <-
+               (match ctx.packed_slots with
+                | _ :: rest -> rest
+                | [] -> [])
+           end)
         (fun () ->
            match (b.stmts, b.tail) with
            | [], None ->
@@ -10328,6 +10391,57 @@ and slice_elem_stride ctx span elem =
   | Box_ty _ | Refcell_ty _ | Rc_ty _ -> 8 (* r9q: handle slot *)
   | _ -> err span "internal: slice stride of a rejected element type"
 
+(* Copy every registered packed mutable view back into its
+   Vec's 8-byte slots (see [packed_mut_views]).  Emitted
+   after each statement and each call drain while a view
+   is in scope; a no-op when none is registered. *)
+and flush_packed_mut_views ctx =
+  List.iter
+    (fun (slot, home, t) ->
+       let stride = elem_stride t in
+       let buf = vec_load_buf ctx home in
+       let dst = fresh_reg ctx in
+       emit ctx ((dst) ^ " = load " ^ (slot) ^ "+0 as ptr");
+       let zero = fresh_reg ctx in
+       emit ctx ((zero) ^ " = 0 as i64");
+       let neg8 = fresh_reg ctx in
+       emit ctx ((neg8) ^ " = sub " ^ (zero) ^ ", 8");
+       let hdr = fresh_reg ctx in
+       emit ctx ((hdr) ^ " = ptr_add " ^ (dst) ^ ", " ^ (neg8));
+       let len = fresh_reg ctx in
+       emit ctx ((len) ^ " = load " ^ (hdr) ^ "+0 as u64");
+       emit ctx ("!" ^ (hdr));
+       let i = fresh_reg ctx in
+       emit ctx ((i) ^ " = 0 as u64");
+       let l_cond = fresh_label ctx "VPACKWB_COND" in
+       let l_body = fresh_label ctx "VPACKWB_BODY" in
+       let l_end = fresh_label ctx "VPACKWB_END" in
+       emit_label ctx l_cond;
+       let more = fresh_reg ctx in
+       emit ctx ((more) ^ " = ult " ^ (i) ^ ", " ^ (len));
+       emit_terminator ctx
+         ("br " ^ (more) ^ " -> " ^ (l_body) ^ ", " ^ (l_end));
+       emit_label ctx l_body;
+       let soff = fresh_reg ctx in
+       emit ctx ((soff) ^ " = mul " ^ (i) ^ ", " ^ string_of_int (stride));
+       let saddr = fresh_reg ctx in
+       emit ctx ((saddr) ^ " = ptr_add " ^ (dst) ^ ", " ^ (soff));
+       let v = fresh_reg ctx in
+       emit ctx
+         ((v) ^ " = load " ^ (saddr) ^ "+0 as " ^ ((prim_name t)));
+       emit ctx ("!" ^ (saddr));
+       let doff = fresh_reg ctx in
+       emit ctx ((doff) ^ " = mul " ^ (i) ^ ", 8");
+       let daddr = fresh_reg ctx in
+       emit ctx ((daddr) ^ " = ptr_add " ^ (buf) ^ ", " ^ (doff));
+       emit ctx
+         ("store " ^ (daddr) ^ "+0, " ^ (v) ^ " as " ^ ((prim_name t)));
+       emit ctx ("!" ^ (daddr));
+       emit ctx ((i) ^ " = add " ^ (i) ^ ", 1");
+       emit_terminator ctx ("jmp " ^ (l_cond));
+       emit_label ctx l_end)
+    ctx.packed_mut_views
+
 and slice_pair_load ctx home =
   let p = fresh_reg ctx in
   emit ctx ((p) ^ " = load " ^ (home) ^ "+0 as ptr");
@@ -10354,7 +10468,23 @@ and vec_slice_pair ctx home elem : string * string * ty =
       let stride = elem_stride t in
       let bytes = fresh_reg ctx in
       emit ctx ((bytes) ^ " = mul " ^ (len) ^ ", " ^ string_of_int (stride));
-      let dst = str_buf_alloc ctx "alloc" bytes in
+      (* A mutable view's copy carries an 8-byte length
+         header before the elements: the copy-back flush
+         runs after the creating branch joins, where the
+         length register is no longer visible, but the
+         copy pointer is. *)
+      let mut_view = ctx.mutable_slice_depth > 0 in
+      let dst =
+        if mut_view then begin
+          let size = fresh_reg ctx in
+          emit ctx ((size) ^ " = add " ^ (bytes) ^ ", 8");
+          let raw = str_buf_alloc ctx "alloc" size in
+          emit ctx ("store " ^ (raw) ^ "+0, " ^ (len) ^ " as u64");
+          let off = fresh_reg ctx in
+          emit ctx ((off) ^ " = ptr_add " ^ (raw) ^ ", 8");
+          ptr_slot_copy ctx off
+        end else str_buf_alloc ctx "alloc" bytes
+      in
       let i = fresh_reg ctx in
       emit ctx ((i) ^ " = 0 as u64");
       let l_cond = fresh_label ctx "VSLICE_COND" in
@@ -10387,6 +10517,24 @@ and vec_slice_pair ctx home elem : string * string * ty =
       emit_str_nul ctx dst bytes;
       Hashtbl.replace ctx.str_lens dst len;
       Hashtbl.replace ctx.str_durable dst true;
+      (* A mutable view (span_mut inline / chunks*_mut)
+         writes into this packed copy; register the
+         copy-back so writes land in the Vec (see
+         [packed_mut_views]).  Readonly views keep the
+         plain copy: flushing one would revert a direct
+         receiver write made while it is in scope. *)
+      if mut_view then
+        (match ctx.packed_slots with
+         | slot :: _ ->
+             emit ctx ("store " ^ (slot) ^ "+0, " ^ (dst) ^ " as ptr");
+             ctx.packed_mut_views <-
+               (slot, home, t) :: ctx.packed_mut_views
+         | [] ->
+             let slot = fresh_reg ctx in
+             emit ctx ((slot) ^ " = stack_alloc 8");
+             emit ctx ("store " ^ (slot) ^ "+0, " ^ (dst) ^ " as ptr");
+             ctx.packed_mut_views <-
+               (slot, home, t) :: ctx.packed_mut_views);
       (dst, len, elem)
   | _ ->
       Hashtbl.replace ctx.str_lens buf len;
@@ -10705,20 +10853,29 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
     | _ -> operand_text (ensure_reg ctx opnd Sa_types.I64)
   in
   let len_r = len_reg_of ctx len_text in
-  (* Clamp a bound register into [0, len] through branch
-     overwrites of a result slot (the slice-index caliber). *)
+  (* Clamp a bound register into [0, len].  The result rides
+     a stack slot (store in each branch, load at the join),
+     like the primitive [select] lowering: a plain register
+     overwritten only inside a branch and read after the
+     join is lost by the native backend's register
+     coalescing (the bound came back as its 0 initializer,
+     so every range slice had length 0 natively while the
+     interpreter was correct -- RattleDemos 70/76/77). *)
   let clamp_bound x =
-    let r = fresh_reg ctx in
-    emit ctx ((r) ^ " = 0 as i64");
+    let slot = fresh_reg ctx in
+    emit ctx ((slot) ^ " = stack_alloc 8");
+    emit ctx ("store " ^ (slot) ^ "+0, 0 as i64");
     let pos = fresh_reg ctx in
     emit ctx ((pos) ^ " = slt 0, " ^ (x));
     let l_set = fresh_label ctx "SSLICE_SET" in
     let l_cap = fresh_label ctx "SSLICE_CAP" in
     emit_terminator ctx ("br " ^ (pos) ^ " -> " ^ (l_set) ^ ", " ^ (l_cap));
     emit_label ctx l_set;
-    emit ctx ((r) ^ " = " ^ (x));
+    emit ctx ("store " ^ (slot) ^ "+0, " ^ (x) ^ " as i64");
     emit_terminator ctx ("jmp " ^ (l_cap));
     emit_label ctx l_cap;
+    let r = fresh_reg ctx in
+    emit ctx ((r) ^ " = load " ^ (slot) ^ "+0 as i64");
     let over = fresh_reg ctx in
     emit ctx ((over) ^ " = slt " ^ (len_r) ^ ", " ^ (r));
     let l_over = fresh_label ctx "SSLICE_OVER" in
@@ -10726,9 +10883,11 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
     emit_terminator
       ctx ("br " ^ (over) ^ " -> " ^ (l_over) ^ ", " ^ (l_done));
     emit_label ctx l_over;
-    emit ctx ((r) ^ " = " ^ (len_r));
+    emit ctx ("store " ^ (slot) ^ "+0, " ^ (len_r) ^ " as i64");
     emit_terminator ctx ("jmp " ^ (l_done));
     emit_label ctx l_done;
+    let r = fresh_reg ctx in
+    emit ctx ((r) ^ " = load " ^ (slot) ^ "+0 as i64");
     r
   in
   let lo_c = clamp_bound (bound_reg lo_e) in
@@ -10737,8 +10896,9 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
     | Some hi -> clamp_bound (bound_reg hi)
     | None -> len_r
   in
-  let n = fresh_reg ctx in
-  emit ctx ((n) ^ " = 0 as u64");
+  let n_slot = fresh_reg ctx in
+  emit ctx ((n_slot) ^ " = stack_alloc 8");
+  emit ctx ("store " ^ (n_slot) ^ "+0, 0 as u64");
   let fwd = fresh_reg ctx in
   emit ctx ((fwd) ^ " = slt " ^ (lo_c) ^ ", " ^ (hi_c));
   let l_fwd = fresh_label ctx "SSLICE_FWD" in
@@ -10747,9 +10907,11 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
   emit_label ctx l_fwd;
   let diff = fresh_reg ctx in
   emit ctx ((diff) ^ " = sub " ^ (hi_c) ^ ", " ^ (lo_c));
-  emit ctx ((n) ^ " = " ^ (diff));
+  emit ctx ("store " ^ (n_slot) ^ "+0, " ^ (diff) ^ " as u64");
   emit_terminator ctx ("jmp " ^ (l_end));
   emit_label ctx l_end;
+  let n = fresh_reg ctx in
+  emit ctx ((n) ^ " = load " ^ (n_slot) ^ "+0 as u64");
   let base_ptr = ptr_slot_copy ctx ptr_text in
   let off = fresh_reg ctx in
   emit ctx ((off) ^ " = mul " ^ (lo_c) ^ ", " ^ string_of_int (stride));
@@ -11053,6 +11215,10 @@ and drain_pending ctx =
   let wbs = List.rev ctx.pending_writebacks in
   ctx.pending_writebacks <- [];
   List.iter (fun f -> f ()) wbs;
+  (* A [&mut [T]] / [&mut [T; N]] callee may have written
+     through a packed mutable view's copy; land it in the
+     Vec before anything reads the receiver. *)
+  flush_packed_mut_views ctx;
   match ctx.pending_miss with
   | [] -> ()
   | misses ->
@@ -18824,8 +18990,12 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
          ^ ((ty_name p.pty)));
     let slot = fresh_reg ctx in
     emit ctx (slot ^ " = stack_alloc 16");
-    emit ctx
-      ("store " ^ slot ^ "+0, " ^ borrow_text ptr ^ " as ptr");
+    (* Store the pointer VALUE: [borrow_text] would spell
+       [&reg], the address of the register's own slot, so
+       callee element writes landed in a caller temporary
+       instead of the receiver (RattleDemos 76).  A const
+       blob text already carries its [&]. *)
+    emit ctx ("store " ^ slot ^ "+0, " ^ ptr ^ " as ptr");
     emit ctx ("store " ^ slot ^ "+8, " ^ len ^ " as u64");
     [ slot ]
   end else if p.pref then begin
@@ -30744,7 +30914,15 @@ and lower_block_into ctx env (b : block) result =
      the tail still counts at its creation check *)
   ctx.borrow_write_stack <-
     compute_borrow_writes ctx b.stmts b.tail :: ctx.borrow_write_stack;
+  (* Packed mutable views (see [packed_mut_views]): one
+     created in this block's statements is flushed inside
+     the block and dropped at its join (its copy pointer
+     is branch-local); one created by the tail -- the
+     [span_mut] value itself -- escapes to the enclosing
+     scope where its binder lives. *)
+  let saved_packed = ctx.packed_mut_views in
   let (env', _ret) = lower_stmts ctx env b.stmts in
+  let packed_after_stmts = ctx.packed_mut_views in
   (match b.tail with
    | Some tail -> check_inline_refcell_borrows ctx env' [ tail ]
    | None -> ());
@@ -30941,6 +31119,15 @@ and lower_block_into ctx env (b : block) result =
     in
     release_owned_locals ctx (added env') ~except
   end;
+  ctx.packed_mut_views <-
+    List.filter
+      (fun (dst, _, _) ->
+         not
+           (List.exists
+              (fun (d, _, _) -> d = dst)
+              packed_after_stmts))
+      ctx.packed_mut_views
+    @ saved_packed;
   ctx.borrow_write_stack <- List.tl ctx.borrow_write_stack
 
 (* A block diverges when control never falls through to whatever
@@ -30992,6 +31179,82 @@ and never_stmt ctx seen (s : stmt) =
   | _ -> false
 
 and never_block ctx seen (b : block) =
+  (* fix7-c (RattleDemos 90/91): a [return] nested inside a
+     preceding [if]/[match]/block statement is still a way
+     back to the caller, so a later [panic] does not make
+     the function never-returning.  The generated dyn
+     dispatch fns have exactly that shape ([if tag == n
+     { return .. }; panic(9601)] with a dummy tail), and
+     misclassifying them dropped the result of a tail
+     [d.area()] call (panic(32) fallthrough, exit 160).
+     Conservative: any deep [return]/[break]/[continue] in
+     the block (closure bodies excluded -- their [return]
+     is the closure's) vetoes the never verdict; missing a
+     never callee only emits unreachable code. *)
+  let rec esc_block (b : block) =
+    List.exists esc_stmt b.stmts
+    || (match b.tail with Some e -> esc_expr e | None -> false)
+  and esc_stmt (s : stmt) =
+    match s.sdesc with
+    | Return _ | Break | Continue -> true
+    | Let (_, _, e) | Let_const (_, _, e) | Expr_stmt e
+    | Defer e ->
+        esc_expr e
+    | Place_assign (a, _, v) | Nullish_assign (a, v) ->
+        esc_expr a || esc_expr v
+    | Block_stmt b | Arena_block b -> esc_block b
+    | While (c, b) -> esc_expr c || esc_block b
+    | For (_, lo, hi, b) ->
+        esc_expr lo || esc_expr hi || esc_block b
+    | For_keys (_, recv, b) -> esc_expr recv || esc_block b
+    | Select_stmt arms ->
+        List.exists (fun a -> esc_block a.selbody) arms
+    | Handle_fails _ | Using_stmt _ -> false
+  and esc_expr (e : expr) =
+    match e.edesc with
+    | If_expr (c, t, el) ->
+        esc_expr c || esc_block t
+        || (match el with Some b -> esc_block b | None -> false)
+    | Match_expr (scrut, arms) ->
+        esc_expr scrut
+        || List.exists
+             (fun (a : match_arm) ->
+                (match a.guard with
+                 | Some g -> esc_expr g
+                 | None -> false)
+                || esc_block a.body)
+             arms
+    | Switch_expr (scrut, cases) ->
+        esc_expr scrut
+        || List.exists (fun c -> esc_block c.sbody) cases
+    | Unsafe_expr b -> esc_block b
+    | Call (_, args) | Apply (_, args)
+    | Generic_call (_, _, args) | Array_lit args ->
+        List.exists esc_expr args
+    | Method_call (r, _, args) ->
+        esc_expr r || List.exists esc_expr args
+    | Assoc_call (_, _, args) -> List.exists esc_expr args
+    | Binary (_, a, b) | Index (a, b) | Nullish (a, b) ->
+        esc_expr a || esc_expr b
+    | Unary (_, a) | Cast (a, _) | Ref a | Ref_mut a
+    | Borrow a | Deref a | Try a | Some_ctor a | Ok_ctor a
+    | Err_ctor a | Await a | Array_repeat (a, _)
+    | Field (a, _) | Go_spawn (_, a) ->
+        esc_expr a
+    | Struct_lit (_, fields, update)
+    | Generic_struct_lit (_, _, fields, update) ->
+        List.exists (fun (_, fe) -> esc_expr fe) fields
+        || (match update with
+            | Some u -> esc_expr u
+            | None -> false)
+    | Enum_lit (_, _, fields)
+    | Generic_enum_lit (_, _, _, fields) ->
+        List.exists (fun (_, fe) -> esc_expr fe) fields
+    | Opt_chain (a, _, b) -> esc_expr a || esc_expr b
+    | Closure _ | Int_lit _ | Float_lit _ | String_lit _
+    | Bool_lit _ | Ident _ | None_ctor ->
+        false
+  in
   let rec scan = function
     | [] ->
         (match b.tail with
@@ -31004,7 +31267,9 @@ and never_block ctx seen (b : block) =
            | Return _ | Break | Continue -> false
            | _ -> scan rest)
   in
-  scan b.stmts
+  (* Deep escape scan only vetoes a positive verdict, so
+     ordinary callees never pay for it. *)
+  scan b.stmts && not (esc_block b)
 
 and block_diverges_seen ctx env seen (b : block) =
   List.exists (stmt_diverges_seen ctx env seen) b.stmts
@@ -32986,6 +33251,10 @@ and lower_stmts_body ctx env stmts =
         in
         let roots_since = List.length ctx.pending_temp_roots in
         let (env', diverged) = lower_stmt ctx env s in
+        (* Land packed mutable-view writes in their Vec
+           before the next statement reads the receiver
+           (see [packed_mut_views]). *)
+        if not diverged then flush_packed_mut_views ctx;
         if not diverged then
           (match s.sdesc with
            | Let (_, _, v) | Let_const (_, _, v) | Expr_stmt v ->
@@ -35130,12 +35399,14 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       arena_check ctx env b;
       let carried = collect_carried env b in
       let env = pin_carried_strings ctx (pin_env env carried) carried in
+      let saved_packed = ctx.packed_mut_views in
       let (env', _diverged) = lower_stmts ctx env b.stmts in
       (match b.tail with
        | Some t ->
            let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
            ()
        | None -> ());
+      ctx.packed_mut_views <- saved_packed;
       (env, block_diverges ctx env b)
   | Block_stmt b ->
       (* Same write-through rule as [if] branches: assignments to
@@ -35143,12 +35414,14 @@ and lower_stmt ctx env (s : stmt) : env * bool =
          slot, since the block environment is discarded. *)
       let carried = collect_carried env b in
       let env = pin_carried_strings ctx (pin_env env carried) carried in
+      let saved_packed = ctx.packed_mut_views in
       let (env', _diverged) = lower_stmts ctx env b.stmts in
       (match b.tail with
        | Some t ->
            let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
            ()
        | None -> ());
+      ctx.packed_mut_views <- saved_packed;
       (* Heap temp batch: block-local bindings die at the
          block edge (for-in synthetic collection included);
          a diverged block released on its return/break edge. *)
@@ -35174,12 +35447,14 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       ctx.loops <- (l_end, l_cond) :: ctx.loops;
       let place_pre_loop = place_snapshot ctx in
       loop_frame_push ctx env';
+      let saved_packed = ctx.packed_mut_views in
       let (env'', _diverged) = lower_stmts ctx env' body.stmts in
       (match body.tail with
        | Some t ->
            let (_opnd, _ty) = lower_expr ctx env'' ~expected:None t in
            ()
        | None -> ());
+      ctx.packed_mut_views <- saved_packed;
       (* unit 21 S4b-3: body locals die at the iteration
          edge; release them before the back edge (a diverged
          body already released on its return/break edge). *)
@@ -35236,12 +35511,14 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       ctx.loops <- (l_end, l_step) :: ctx.loops;
       let place_pre_loop = place_snapshot ctx in
       loop_frame_push ctx env';
+      let saved_packed = ctx.packed_mut_views in
       let (env'', _diverged) = lower_stmts ctx body_env body.stmts in
       (match body.tail with
        | Some t ->
            let (_opnd, _ty) = lower_expr ctx env'' ~expected:None t in
            ()
        | None -> ());
+      ctx.packed_mut_views <- saved_packed;
       (* unit 21 S4b-3: release body locals at the iteration
          edge, before the step. *)
       if not ctx.diverged then release_loop_locals ctx env'';
@@ -36174,6 +36451,9 @@ let lower_func_body ctx (f : func_decl) =
        if p.pborrow || p.pstr then
          Hashtbl.replace ctx.borrow_params p.pname ())
     f.params;
+  ctx.packed_mut_views <- [];
+  ctx.packed_slots <- [];
+  ctx.mutable_slice_depth <- 0;
   Hashtbl.clear ctx.ref_params;
   (* slabob P0-C: an [&self] receiver (Ref_ty self parameter)
      is immutable in the body: field assignment and [&mut]
@@ -36821,6 +37101,9 @@ let lower_test ctx (t : test_decl) =
   Hashtbl.clear ctx.ref_params;
   ctx.immutable_locals <- [];
   ctx.mutable_slice_locals <- [];
+  ctx.packed_mut_views <- [];
+  ctx.packed_slots <- [];
+  ctx.mutable_slice_depth <- 0;
   Hashtbl.clear ctx.fn_params;
   Hashtbl.clear owned_homes; Hashtbl.clear str_owned_homes;
   Hashtbl.clear ctx.ref_slots;
@@ -38877,6 +39160,8 @@ let lower_program (prog : program) : string =
       active_borrows = []; borrow_group_counter = 0;
       immutable_locals = [];
       mutable_slice_locals = [];
+      packed_mut_views = []; packed_slots = [];
+      mutable_slice_depth = 0;
       view_origins = []; view_invalidated = Hashtbl.create 8;
       cur_ret_origin = None;
       borrow_write_stack = [];
