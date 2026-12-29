@@ -5,7 +5,7 @@ name: sla-full-test
 # (user ruling 2026-12-26).
 on:
   push:
-    branches: [xiaomao-sla, "xiaomao-sla-*", cloudshell-sla-fix]
+    branches: [xiaomao-sla, "xiaomao-sla-*", cloudshell-sla-fix, "instaboxmain-*"]
   workflow_dispatch:
 
 permissions:
