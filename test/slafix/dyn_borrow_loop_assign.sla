@@ -1,0 +1,6 @@
+@rattle_compat;
+fn main() -> i32 {
+    let mut f: Box<dyn Fn(i32) -> i32> = Box::new(|n| n);
+    for i in 0..1 { let x = 40; let r = &x; f = Box::new(|n| *r + n); }
+    return f(2);
+}

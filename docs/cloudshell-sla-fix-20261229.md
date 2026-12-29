@@ -18,7 +18,7 @@
 
 工具链 OCaml 4.14.1，Dune 3.14.2（临时 bootstrap），`dune build -j2 bin/main.exe test/test_sla.exe test/sla_def_cache_test.exe` 成功。
 
-`python3 tools/slafix_regressions.py`：**14 passed; 0 failed**。
+`python3 tools/slafix_regressions.py`：**21 passed; 0 failed**。
 正例原生 exit42、stdout空；负例必须编译失败且包含 `borrowed capture`，不是仅看非零退出。
 
 `test_sla.exe --only-slabob` 初次修复后 **281 passed; 0 failed**。最终重跑日志在 `/tmp/opencode/slafix-slabob-final.log`，以实际尾部结果为准。
@@ -28,7 +28,9 @@
 ## 尚未闭合，禁止宣称全部修复
 
 - 第二批复现并封锁借用捕获 block-result 逃逸，epoch升至76；14个原生回归与slabob 281/0通过。dyn env 仍按现有实现每次带捕获 coercion 泄漏；写入外层变量、经参数转发/未知调用传播仍需反例与完整 provenance 检查。
-- 第一批提交 `07cfbf483ccd42e50d70021d69903993eb91261f` 已用gcp1推送；GHA run https://github.com/layola13/ocaml-sci/actions/runs/52446175011 已启动，记录时仍in_progress，不能宣称全绿。
+- 第一批 `07cfbf4` GHA run https://github.com/layola13/ocaml-sci/actions/runs/52446175011 success。
+- 第二批 `df04c2f` GHA run https://github.com/layola13/ocaml-sci/actions/runs/52446830867 success；native/test_sla full/defcache full均success。
+- 第三批epoch77：普通block/if/for内局部借用dyn写入外层Box/Vec响亮拒绝；生成dyn pair的return-view摘要传播捕获参数，阻止经forward函数绕过；21原生回归通过，自有捕获外层赋值与forward仍exit42。dyn env泄漏尚未修复。
 - struct-update 数组/集合/String 新分支需进一步覆盖，深释放/双释/imported macro/weak 同名仍需系统性原生验证。
 - 两个 `extend_from_slice`（range与借用参数）反例 epoch74 和75 均 exit42，不能据旧文档推断仍有同一 bug，也不能据这两例宣称全部正确。
 - bob 整程序 compile+run、274 crates 执行证据、1042 tests sweep、framed字节等价、cap后端契约、cold38均未验收。

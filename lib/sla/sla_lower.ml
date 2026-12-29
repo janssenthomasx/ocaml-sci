@@ -16644,6 +16644,13 @@ and ensure_ret_view ctx : unit =
         | Int_lit _ | Float_lit _ | Bool_lit _ | String_lit _
         | None_ctor | Closure _ -> []
         | Call ("__str_slice", base :: _) -> expr_origins env base
+        | Call (name, args)
+          when String.starts_with ~prefix:"__sla_dyn_pair_" name ->
+            (* Generated pair construction has no user function
+               signature, but its environment carries every borrowed
+               dyn value it captures, including a forwarded parameter. *)
+            List.concat_map (expr_origins env) args
+            |> List.sort_uniq compare
         | Call (name, args) | Generic_call (name, _, args) -> (
             match Hashtbl.find_opt ctx.ret_view name with
             | Some idxs ->
@@ -33216,6 +33223,26 @@ and lower_stmts_gen ctx env stmts keep_views =
   ctx.borrow_write_stack <-
     compute_borrow_writes ctx stmts None :: ctx.borrow_write_stack;
   let finish result =
+    let (env', _ret) = result in
+    List.iter
+        (fun (key, origin) ->
+           if String.starts_with ~prefix:"$dyn:" origin
+              && List.mem_assoc (place_root key) env
+           then begin
+             let root =
+               place_root (String.sub origin 5 (String.length origin - 5))
+             in
+             let survives =
+               match List.assoc_opt root env, List.assoc_opt root env' with
+               | Some (before, _, _), Some (after, _, _) -> before = after
+               | _ -> false
+             in
+             if not survives then
+               err Sla_error.dummy_span
+                 "dyn Fn borrowed capture escapes into an outer binding; \
+                  the captured local dies at block exit (use an owned capture)"
+           end)
+        ctx.view_origins;
     ctx.borrow_write_stack <- List.tl ctx.borrow_write_stack;
     ctx.active_borrows <- saved_borrows;
     ctx.immutable_locals <- saved_immutable;

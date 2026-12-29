@@ -21,6 +21,13 @@ CASES = {
     "dyn_mut_escape": (None, "borrowed capture"),
     "update_refcell_rc": (42, None),
     "dyn_borrow_block": (None, "borrowed capture"),
+    "dyn_borrow_outer_assign": (None, "borrowed capture"),
+    "dyn_borrow_outer_vec": (None, "borrowed capture"),
+    "dyn_owned_outer_assign": (42, None),
+    "dyn_borrow_if_assign": (None, "borrowed capture"),
+    "dyn_borrow_loop_assign": (None, "borrowed capture"),
+    "dyn_borrow_forward": (None, "borrowed capture"),
+    "dyn_owned_forward": (42, None),
 }
 
 

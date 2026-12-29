@@ -22,6 +22,12 @@
 - epoch74原生反例：dyn借用返回compile=0（不安全但一次native exit42不能证明安全）；update_box_rc native exit3（预期42，计数3 vs2）；extend_slice/extend_slice_param均42，未复现旧文档垃圾值。
 - 07cfbf4已SSH推送，git ls-remote远程头一致。GHA https://github.com/layola13/ocaml-sci/actions/runs/52446175011 最后in_progress（apt步骤），尚无全量结果。未在本地跑全量。
 
+## 最新继续进度
+- 用户明确要求当前会话继续，不开新会话；每完成一批提交推送。
+- 第二批df04c2f49e3bc230fbf713b86094a0a295b458ee已推送，全量GHA 52446830867 success（native/test_sla/defcache全部success）。
+- 第三批epoch77：lower_stmts_gen检查内层借用dyn逃逸至外层Box/Vec/if/for；ensure_ret_view传播生成pair捕获参数，阻止forward绕过。21原生回归、slabob281/0通过。准备提交推送，以git log为准。
+- dyn env泄漏仍未修复，是下一正确性优先事项。
+
 ## 4. 未完成事项与下一步第一条指令
 1. 阅读本文件及docs/cloudshell-sla-fix-20261229.md，git status/log确认第二批已提交推送；重建epoch76，跑14个native小回归；用GitHub公开API查cloudshell-sla-fix最新GHA，等全量结果并修真实失败。gh未登录但公开API可读，SSH gcp1已认证。
 2. 优先修dyn逃逸残余：block内把借用dyn赋给外层变量、借用经嵌套pair/函数参数转发、heap env每coercion泄漏。当前$dyn:标记在call摘要/参数传递可能丢失，不能认定完整生命周期系统已闭合。正确性优先、不能以warning替代安全。
