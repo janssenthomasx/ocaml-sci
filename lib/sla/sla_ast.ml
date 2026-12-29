@@ -1043,7 +1043,8 @@ let builtin_turbofish_ty (tname : string) : (string * ty) option =
              match ty_decode enc with
              | Some elem -> (
                  match name with
-                 | "Vec" | "VecDeque" -> Some (name, Vec_ty elem)
+                 | "Vec" | "VecDeque" | "GrowVec" ->
+                     Some (name, Vec_ty elem)
                  | "Box" -> Some (name, Box_ty elem)
                  | "RefCell" | "Cell" ->
                      Some (name, Refcell_ty elem)

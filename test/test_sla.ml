@@ -12861,6 +12861,49 @@ let test_z3_std () =
        sa_growvec_free(gv2); \
        return n as i64; }"
     1;
+  (* gapfix-d: bare Bytes/GrowVec names (RattleDemos 52/58)
+     register on the Vec carrier; the modelled import
+     surfaces above keep their struct/free-function routes. *)
+  expect_run "gapfix-d Bytes::from literal rattle"
+    "@rattle_compat; \
+     fn main() -> i32 { let b = Bytes::from(\"42\"); \
+       if b.len() == 2 { 42 } else { 0 } }"
+    42;
+  expect_run "gapfix-d GrowVec::new push index rattle"
+    "@rattle_compat; \
+     fn main() -> i32 { let mut g = GrowVec::new(); \
+       g.push(42); return g[0]; }"
+    42;
+  expect_run "gapfix-d Bytes/GrowVec native annotated"
+    "fn main() -> i32 { \
+       let b: Bytes = Bytes::from(\"hello\"); \
+       let g: GrowVec<i32> = GrowVec::new(); \
+       g.push(40); g.push(2); \
+       let h = GrowVec::from([10, 20]); \
+       let e = Bytes::new(); e.push(7); \
+       let s = \"xy\"; let b2 = Bytes::from(s); \
+       let v: Vec<u8> = Vec::new(); v.push(65); \
+       let b3 = Bytes::from(v); \
+       return (b.len() as i32) + g[0] + g[1] + h[1] - 20 \
+         + (e[0] as i32) - 7 + (b2.len() as i32) - 2 \
+         + (b3[0] as i32) - 65 - 5; }"
+    42;
+  expect_run "gapfix-d user Bytes struct wins"
+    "struct Bytes { n: i32 } \
+     impl Bytes { fn make() -> Bytes { \
+       return Bytes { n: 42 }; } } \
+     fn main() -> i32 { let b: Bytes = Bytes::make(); \
+       return b.n; }"
+    42;
+  expect_sla_error "gapfix-d Bytes unknown assoc loud"
+    "fn main() -> i32 { \
+       let b = Bytes::frobnicate(\"x\"); return 0; }"
+    "Bytes has no associated function";
+  expect_sla_error "gapfix-d GrowVec unknown assoc loud"
+    "fn main() -> i32 { \
+       let g: GrowVec<i32> = GrowVec::frobnicate(); \
+       return 0; }"
+    "GrowVec has no associated function";
   expect_run "z3 modelled toml wrap"
     "@import \"sla_std/wrap/encoding/toml.sla\" \
      fn main() -> i64 { \

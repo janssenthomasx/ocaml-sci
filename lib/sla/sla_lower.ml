@@ -5141,7 +5141,19 @@ and static_ty ctx env (e : expr) : ty option =
                    | None -> None)
               | _ -> None)
            else if
-             tname = "VecDeque" && mname = "from" then
+             tname = "Bytes"
+             && not (Hashtbl.mem ctx.structs tname)
+             && not (Hashtbl.mem ctx.enums tname)
+           then
+             (* gapfix-d: bare Bytes constructors yield the
+                Vec<u8> carrier (see the lowering). *)
+             (match mname with
+              | "from" | "new" | "with_capacity" ->
+                  Some (Vec_ty (Prim Sa_types.U8))
+              | _ -> None)
+           else if
+             (tname = "VecDeque" || tname = "GrowVec")
+             && mname = "from" then
              (match args with
               | [ { edesc = Array_lit (first :: _); _ } ] ->
                   (match static_ty ctx env first with
@@ -5191,7 +5203,7 @@ and static_ty ctx env (e : expr) : ty option =
               | "from_raw", [ _ ] -> None
               | _ -> None)
            else if
-             List.mem tname [ "Vec"; "VecDeque" ]
+             List.mem tname [ "Vec"; "VecDeque"; "GrowVec" ]
              && mname = "new" && args = []
              && not (Hashtbl.mem ctx.structs "Vec")
              && not (Hashtbl.mem ctx.enums "Vec")
@@ -13828,7 +13840,7 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
            err e.espan
              "this index expression does not produce a Vec in \
               sla unit 8")
-  | Assoc_call ("Vec", "new", _) ->
+  | Assoc_call (("Vec" | "GrowVec" | "Bytes"), "new", _) ->
       (match expected with
        | Some elem ->
            vec_check_elem ctx e.espan elem;
@@ -17172,7 +17184,10 @@ and lower_vec_value_mv ctx env ?expected (e : expr) : string * ty * bool =
   let fresh =
     move_on
     && (fresh_value_kind e
-        || (match e.edesc with Assoc_call ("Vec", "new", _) -> true | _ -> false))
+        || (match e.edesc with
+            | Assoc_call (("Vec" | "GrowVec" | "Bytes"), "new", _) ->
+                true
+            | _ -> false))
     && (match Hashtbl.find_opt fresh_home_seq src with
         | Some n -> n > c0
         | None -> false)
@@ -25361,7 +25376,15 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
         err e.espan
           "thread::spawn takes one zero-argument closure in            the sla subset"
   end else
-  if tname = "VecDeque" && mname = "from" then begin
+  if
+    (tname = "VecDeque"
+     || (tname = "GrowVec"
+         && not (Hashtbl.mem ctx.structs tname)
+         && not (Hashtbl.mem ctx.enums tname)))
+    && mname = "from"
+  then begin
+    (* gapfix-d: [GrowVec::from([..])] shares the VecDeque
+       array-literal constructor on the Vec carrier. *)
     match args with
     | [ { edesc = Array_lit elems; _ } ] ->
         let elem =
@@ -25377,10 +25400,12 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                          | Some elem -> elem
                          | None ->
                              err e.espan
-                          "cannot infer the VecDeque element                            type of VecDeque::from()"))
+                          (Printf.sprintf
+                             "cannot infer the %s element type                              of %s::from()" tname tname)))
                | [] ->
                    err e.espan
-                     "cannot infer the VecDeque element type                       of VecDeque::from([]) (annotate)")
+                     (Printf.sprintf
+                        "cannot infer the %s element type of                         %s::from([]) (annotate)" tname tname))
         in
         vec_check_elem ctx e.espan elem;
         let home = vec_home_alloc ctx in
@@ -25390,17 +25415,143 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
         (Reg home, Vec_ty elem)
     | _ ->
         err e.espan
-          "VecDeque::from takes one array literal in the sla            subset"
+          (Printf.sprintf
+             "%s::from takes one array literal in the sla              subset" tname)
   end else
-  if List.mem tname [ "Vec"; "VecDeque" ] then begin
-    if mname <> "new" && not (tname = "Vec" && mname = "with_capacity")
+  if
+    tname = "Bytes"
+    && not (Hashtbl.mem ctx.structs tname)
+    && not (Hashtbl.mem ctx.enums tname)
+    && not (Hashtbl.mem ctx.methods (tname, mname))
+  then begin
+    (* gapfix-d: bare [Bytes] constructors on the Vec<u8>
+       carrier (the type registers in sla_parser; importing
+       sla_std/bytes.sla declares the struct and wins).
+       The distinct Bytes type is not modelled -- a Bytes
+       value is assignable where Vec<u8> is expected -- so
+       each constructor site warns (downgrade).  [from]
+       copies: a string's bytes, a Vec<u8> clone, or an
+       array literal's elements; anything else is loud. *)
+    if List.mem mname [ "from"; "new"; "with_capacity" ] then
+      Sla_error.warn e.espan
+        "Bytes is modelled on its Vec<u8> carrier here; the \
+         distinct Bytes type is not modelled (downgrade)";
+    (match expected with
+     | Some (Vec_ty (Prim Sa_types.U8)) | None -> ()
+     | Some ty ->
+         err e.espan
+           ("Bytes constructor used where " ^ ty_name ty
+            ^ " was expected"));
+    match (mname, args) with
+    | "new", [] -> (Reg (vec_home_alloc ctx), Vec_ty (Prim Sa_types.U8))
+    | "with_capacity", [ a ] ->
+        let (kopnd, kty) =
+          lower_expr ctx env ~expected:(Some (Prim Sa_types.U64)) a
+        in
+        let kopnd = coerce ctx a.espan kopnd kty (Prim Sa_types.U64) in
+        let kreg = fst (ptr_reg_of ctx kopnd) in
+        ( Reg
+            (vec_home_alloc_cap ctx
+               (vec_elem_stride ctx e.espan (Prim Sa_types.U8))
+               kreg),
+          Vec_ty (Prim Sa_types.U8) )
+    | "from", [ a ] ->
+        let a =
+          match a.edesc with
+          | Ref inner | Borrow inner -> inner
+          | _ -> a
+        in
+        (match a.edesc with
+         | Array_lit elems ->
+             let home = vec_home_alloc ctx in
+             List.iter
+               (fun el ->
+                  ignore
+                    (vec_push ctx env e home (Prim Sa_types.U8) el))
+               elems;
+             (Reg home, Vec_ty (Prim Sa_types.U8))
+         | _ -> (
+             match static_ty ctx env a with
+             | Some (Vec_ty (Prim Sa_types.U8)) ->
+                 lower_expr ctx env
+                   ~expected:(Some (Vec_ty (Prim Sa_types.U8)))
+                   { edesc = Method_call (a, "clone", []);
+                     espan = e.espan }
+             | Some (Prim Sa_types.Ptr) | None -> (
+                 match a.edesc with
+                 | String_lit lit ->
+                     (* A literal's string_const label cannot
+                        feed lower_to_vec's ptr_add (the same
+                        shape rejects ["42".into_bytes()]);
+                        push the known bytes directly. *)
+                     let home = vec_home_alloc ctx in
+                     String.iter
+                       (fun c ->
+                          ignore
+                            (vec_push ctx env e home
+                               (Prim Sa_types.U8)
+                               { edesc =
+                                   Int_lit
+                                     ( string_of_int (Char.code c),
+                                       Some Sa_types.U8 );
+                                 espan = a.espan }))
+                       lit;
+                     (Reg home, Vec_ty (Prim Sa_types.U8))
+                 | _ ->
+                     let (text, len_text) =
+                       string_operand ctx env a
+                     in
+                     lower_to_vec ctx env e text len_text
+                       (Prim Sa_types.U8) 1)
+             | Some ty ->
+                 err a.espan
+                   ("Bytes::from takes a string, a Vec<u8> or \
+                     an array literal in the sla subset, got "
+                    ^ ty_name ty)))
+    | "from", _ -> err e.espan "Bytes::from takes exactly one argument"
+    | "new", _ -> err e.espan "Bytes::new() takes no arguments"
+    | "with_capacity", _ ->
+        err e.espan "Bytes::with_capacity takes exactly one argument"
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "Bytes has no associated function '%s' in the sla \
+              subset (Bytes::new(), Bytes::with_capacity(n) \
+              and Bytes::from(x) are the constructors; the \
+              bytes_* surface is sla_std/bytes.sla)"
+             mname)
+  end else
+  if
+    List.mem tname [ "Vec"; "VecDeque" ]
+    || (tname = "GrowVec"
+        && not (Hashtbl.mem ctx.structs tname)
+        && not (Hashtbl.mem ctx.enums tname)
+        && not (Hashtbl.mem ctx.methods (tname, mname)))
+  then begin
+    (* gapfix-d: [GrowVec::new()]/[GrowVec::with_capacity(n)]
+       share the Vec constructor and the unit-21 d23 element
+       inference on the Vec carrier; the SA growvec capacity
+       bound (sla_growvec_new max_elems) is not modelled. *)
+    if
+      tname = "GrowVec"
+      && List.mem mname [ "new"; "with_capacity" ]
+    then
+      Sla_error.warn e.espan
+        "GrowVec is modelled on its Vec carrier here; the \
+         SA growvec capacity bound is not modelled \
+         (downgrade)";
+    if
+      mname <> "new"
+      && not
+           ((tname = "Vec" || tname = "GrowVec")
+            && mname = "with_capacity")
     then
       err e.espan
         (Printf.sprintf
-           "Vec has no associated function '%s' in sla unit 8 \
-            (Vec::new() and Vec::with_capacity(n) are the \
+           "%s has no associated function '%s' in sla unit 8 \
+            (%s::new() and %s::with_capacity(n) are the \
             constructors)"
-           mname);
+           tname mname tname tname);
     let cap_arg =
       match (mname, args) with
       | "new", [] -> None
@@ -25484,7 +25635,7 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                                 box binding. *)
                              match v.edesc with
                              | Assoc_call
-                                 ( "Vec",
+                                 ( ("Vec" | "GrowVec"),
                                    ("new" | "with_capacity"), _ ) -> (
                                  match
                                    Hashtbl.find_opt ctx.vec_infer
@@ -34014,7 +34165,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                         the existing home; [a = Vec::new()] is
                         the referee's clear-by-rebind shape. *)
                      (match value.edesc with
-                      | Assoc_call (("Vec" | "VecDeque"), "new", []) ->
+                      | Assoc_call
+                          (("Vec" | "VecDeque" | "GrowVec" | "Bytes"),
+                           "new", []) ->
                           (* unit 21 S4b-3: the clear-by-rebind
                              releases the old buffer (deep)
                              before the fresh empty home is
@@ -35296,8 +35449,8 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
                (match record_of name with
                 | Some r -> refine r elem
                 | None -> ())
-           | Assoc_call (("Vec" | "VecDeque"), "new", [])
-           | Assoc_call ("Vec", "with_capacity", [ _ ]) ->
+           | Assoc_call (("Vec" | "VecDeque" | "GrowVec"), "new", [])
+           | Assoc_call (("Vec" | "GrowVec"), "with_capacity", [ _ ]) ->
                refine (rec_for_span e.espan) elem
            | Method_call (recv, "clone", []) ->
                refine_from_expected expected recv
@@ -35575,8 +35728,9 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
       match s.sdesc with
       | Let (name, ann, value) | Let_const (name, ann, value) ->
           (match (ann, value.edesc) with
-           | None, (Assoc_call (("Vec" | "VecDeque"), "new", [])
-                   | Assoc_call ("Vec", "with_capacity", [ _ ])) ->
+           | None,
+             (Assoc_call (("Vec" | "VecDeque" | "GrowVec"), "new", [])
+             | Assoc_call (("Vec" | "GrowVec"), "with_capacity", [ _ ])) ->
                let r = rec_for_span value.espan in
                records := (name, r, false) :: !records;
                (match !(r.vi_elem) with
@@ -35587,7 +35741,8 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
                ( "Box", "new",
                  [ { edesc =
                        Assoc_call
-                         ( "Vec", ("new" | "with_capacity"), _ );
+                         ( ("Vec" | "GrowVec"),
+                           ("new" | "with_capacity"), _ );
                      espan = inner_span } ] ) ->
                let r = rec_for_span inner_span in
                records := (name, r, true) :: !records;

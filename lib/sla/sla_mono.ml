@@ -2529,6 +2529,21 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
            Some (Prim Sa_types.I32)
        | "String", ("new" | "with_capacity" | "from") ->
            Some (Prim Sa_types.Ptr)
+       | "Bytes", ("new" | "with_capacity" | "from")
+         when not (Hashtbl.mem ctx.plain_structs "Bytes")
+              && not (Hashtbl.mem ctx.plain_enums "Bytes") ->
+           (* gapfix-d: bare Bytes constructors yield the
+              Vec<u8> carrier (sla_lower). *)
+           Some (Vec_ty (Prim Sa_types.U8))
+       | "GrowVec", "from"
+         when not (Hashtbl.mem ctx.plain_structs "GrowVec")
+              && not (Hashtbl.mem ctx.plain_enums "GrowVec") -> (
+           match args with
+           | [ { edesc = Array_lit (first :: _); _ } ] -> (
+               match infer_ty ctx subst env first with
+               | Some elem -> Some (Vec_ty elem)
+               | None -> None)
+           | _ -> None)
        | ( ("std::str" | "str" | "String"),
            ("from_utf8" | "from_utf8_unchecked") ) ->
            Some
@@ -10229,7 +10244,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
           ( name,
             None,
             { edesc =
-                Assoc_call ("Vec", ("new" | "with_capacity"), _);
+                Assoc_call (("Vec" | "GrowVec"), ("new" | "with_capacity"), _);
               _ } ) ->
           name :: acc
       | Let
@@ -10730,7 +10745,7 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
         | None, None_ctor -> List.assoc_opt name !(ctx.none_anns)
         | None, (Ok_ctor _ | Err_ctor _) ->
             List.assoc_opt name !(ctx.gen_anns)
-        | None, Assoc_call ("Vec", ("new" | "with_capacity"), _) ->
+        | None, Assoc_call (("Vec" | "GrowVec"), ("new" | "with_capacity"), _) ->
             List.assoc_opt name !(ctx.gen_anns)
         | None, Call ("__sla_uninit", _) ->
             List.assoc_opt name !(ctx.gen_anns)

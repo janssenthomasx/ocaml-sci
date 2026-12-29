@@ -859,6 +859,44 @@ and parse_ty_primary ?(sugar_ok = true) st =
            err st
              "bare 'Vec' without an element type is not in the \
               sla unit 8 subset (write Vec<T>)")
+  | Sla_lexer.Ident "GrowVec"
+    when not (Hashtbl.mem st.struct_names "GrowVec")
+         && not (Hashtbl.mem st.enum_names "GrowVec") ->
+      (* gapfix-d: bare [GrowVec<T>] (Zig std surface; the
+         modelled sla_std/wrap/growvec.sla only exposes the
+         sla_growvec_* free functions, so the bare type name
+         was unregistered) reads as the Vec carrier it wraps
+         -- same copy semantics (docs/SLA_FRONTEND.md); the
+         SA growvec capacity bound is not modelled, warned
+         at the constructor in sla_lower.  A user-declared
+         GrowVec keeps the generic-struct route below. *)
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Less_than ->
+           advance st;
+           let elem = parse_ty ~sugar_ok st in
+           expect_gt st "GrowVec element type";
+           Vec_ty elem
+       | _ ->
+           err st
+             "bare 'GrowVec' without an element type is not \
+              in the sla subset (write GrowVec<T>)")
+  | Sla_lexer.Ident "Bytes"
+    when not (Hashtbl.mem st.struct_names "Bytes")
+         && not (Hashtbl.mem st.enum_names "Bytes") ->
+      (* gapfix-d: bare [Bytes] (Zig std surface; the
+         modelled sla_std/bytes.sla struct only registers
+         when imported) reads as its [Vec<u8>] carrier.
+         Importing sla_std/bytes.sla declares the struct and
+         keeps the struct route; [Bytes::from]/[Bytes::new]
+         lower in sla_lower with a downgrade warning. *)
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Less_than ->
+           err st
+             "'Bytes' takes no type arguments in the sla \
+              subset (Bytes is the Vec<u8> carrier)"
+       | _ -> Vec_ty (Prim Sa_types.U8))
   | Sla_lexer.Ident "MaybeNan"
     when not (Hashtbl.mem st.struct_names "MaybeNan")
          && not (Hashtbl.mem st.enum_names "MaybeNan") ->
@@ -1049,12 +1087,26 @@ and parse_ty_primary ?(sugar_ok = true) st =
         | "Weak" -> Rc_ty (Weak, elem)
         | "Box" -> Box_ty elem
         | _ -> Refcell_ty elem
-      end else if name = "Vec" || name = "VecDeque" then begin
-        expect_sym st Sla_lexer.Less_than "'<' after Vec";
+      end else if name = "Vec" || name = "VecDeque"
+                  || (name = "GrowVec"
+                      && not (Hashtbl.mem st.struct_names name)
+                      && not (Hashtbl.mem st.enum_names name))
+      then begin
+        (* gapfix-d: qualified [GrowVec<T>] reads as the Vec
+           carrier, like the bare spelling above. *)
+        expect_sym st Sla_lexer.Less_than
+          ("'<' after " ^ name);
         let elem = parse_ty ~sugar_ok st in
-        expect_gt st "Vec element type";
+        expect_gt st (name ^ " element type");
         Vec_ty elem
-      end else if is_fmt_path && name = "Formatter"
+      end else if name = "Bytes"
+                  && not (Hashtbl.mem st.struct_names name)
+                  && not (Hashtbl.mem st.enum_names name)
+      then
+        (* gapfix-d: qualified [Bytes] is the Vec<u8>
+           carrier, like the bare spelling above. *)
+        Vec_ty (Prim Sa_types.U8)
+      else if is_fmt_path && name = "Formatter"
                   && not (Hashtbl.mem st.struct_names name)
       then
         (* slabob P0-E: std [fmt::Formatter] is an opaque
