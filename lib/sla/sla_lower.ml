@@ -26864,10 +26864,15 @@ and lower_call ctx env ~expected (e : expr) name args =
        pair home.  Word 0 is the helper's vtable pointer
        (fn pointer at vtable +0), word 1 the environment
        home address, or null for a fn item (no argument).
-       The environment home is the caller's stack home for
-       the synthesized env struct literal; the pair value
-       copies by value, the environment stays owned by
-       the coercion site's frame. *)
+       Work-a 62: the environment home is heap-allocated
+       and deep-cloned from the synthesized env struct
+       literal, so a pair that escapes its coercion frame
+       (returned [Box<dyn Fn>], stored in a Vec/struct)
+       keeps live captures -- the stack home dangled and
+       a captured [Vec] read freed memory.  The heap env
+       is not freed when the pair drops (the pair type
+       carries no drop glue for it): one leaked env block
+       per coercion with captures, warned at the site. *)
     let helper = String.sub name 15 (String.length name - 15) in
     if not (List.mem helper ctx.dyn_vt_entries) then
       ctx.dyn_vt_entries <- helper :: ctx.dyn_vt_entries;
@@ -26883,9 +26888,27 @@ and lower_call ctx env ~expected (e : expr) name args =
          let (opnd, _ty) =
            lower_expr ctx env ~expected:None env_arg
          in
-         emit ctx
-           ("store " ^ home ^ "+8, " ^ operand_text opnd
-            ^ " as ptr")
+         (match env_arg.edesc with
+          | Struct_lit (env_name, _fields, _) ->
+              Sla_error.warn e.espan
+                "dyn Fn environment is heap-allocated so \
+                 the closure can escape its scope; the env \
+                 block is not freed when the dyn Fn value \
+                 drops (leak per coercion, downgrade)";
+              let heap = fresh_reg ctx in
+              emit ctx
+                (Printf.sprintf "%s = alloc %d" heap
+                   (aggregate_size ctx e.espan
+                      (Struct_ty env_name)));
+              clone_heap_payload ctx e.espan heap
+                (operand_text opnd) (Struct_ty env_name);
+              emit ctx
+                ("store " ^ home ^ "+8, " ^ heap ^ " as ptr");
+              emit ctx ("^" ^ heap)
+          | _ ->
+              emit ctx
+                ("store " ^ home ^ "+8, " ^ operand_text opnd
+                 ^ " as ptr"))
      | _ ->
          err e.espan
            "internal: dyn Fn pair coercion takes at most \

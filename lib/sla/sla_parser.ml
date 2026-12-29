@@ -2346,6 +2346,14 @@ and parse_postfix st =
                 invoked literal. *)
              let args = parse_call_args () in
              loop { edesc = Apply (lit, args); espan = e.espan } None
+         | _ when st.rattle_compat ->
+             (* work-a 63/64: [(v[0])(x)] / [(h.f)(x)] -- a
+                stored dyn Fn value (Vec element, struct
+                field) called in place; mono dispatches on
+                the callee type and rejects a non-dyn callee
+                loudly.  Native keeps the unit-12 rejection. *)
+             let args = parse_call_args () in
+             loop { edesc = Apply (e, args); espan = e.espan } None
          | _ ->
              err st
                "call target must be a function name, a method, a \

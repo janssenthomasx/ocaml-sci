@@ -247,8 +247,31 @@ let opt_payload_of ctx = function
        | _ -> None)
   | _ -> None
 
+(* work-a 63/64: the Option/Result enum name is computed
+   from the storage type (dyn Fn payloads store the
+   [__SlaDynFn] pair), matching the lowering's pop/get
+   construction over the storage element type; the
+   recorded payload stays the source type so match
+   binders keep the dyn signature.  Mirrors
+   [dyn_storage_ty] below, which is defined later. *)
+let rec dyn_storage_ty_early = function
+  | Closure_ty _ -> Struct_ty "__SlaDynFn"
+  | Ref_ty (Closure_ty _) | Mut_ref_ty (Closure_ty _) ->
+      Struct_ty "__SlaDynFn"
+  | Mut_ref_ty t -> Ref_ty (dyn_storage_ty_early t)
+  | Ref_ty t -> Ref_ty (dyn_storage_ty_early t)
+  | Vec_ty t -> Vec_ty (dyn_storage_ty_early t)
+  | Slice_ty t -> Slice_ty (dyn_storage_ty_early t)
+  | Box_ty t -> Box_ty (dyn_storage_ty_early t)
+  | Refcell_ty t -> Refcell_ty (dyn_storage_ty_early t)
+  | Rc_ty (k, t) -> Rc_ty (k, dyn_storage_ty_early t)
+  | Array_ty (t, n) -> Array_ty (dyn_storage_ty_early t, n)
+  | Generic_ty (n, args) ->
+      Generic_ty (n, List.map dyn_storage_ty_early args)
+  | t -> t
+
 let register_opt ctx payload =
-  let m = opt_enum_name payload in
+  let m = opt_enum_name (dyn_storage_ty_early payload) in
   if not (Hashtbl.mem ctx.opt_enums m) then begin
     let ed =
       { ename = m; etparams = [];
@@ -533,7 +556,10 @@ let res_payloads_of ctx = function
   | _ -> None
 
 let register_res ctx ok_ty err_ty =
-  let m = res_enum_name ok_ty err_ty in
+  let m =
+    res_enum_name (dyn_storage_ty_early ok_ty)
+      (dyn_storage_ty_early err_ty)
+  in
   if not (Hashtbl.mem ctx.res_enums m) then begin
     let ed =
       { ename = m; etparams = [];
@@ -6228,6 +6254,60 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                             ~expected:(Some ty) a)
                        sig_ps args ))
        | _ -> (
+      (* work-a 63/64: a dyn Fn binder that never entered
+         [dyn_subst] (a [pop]/match/iter element binder)
+         still dispatches through the invoke wrapper when
+         its environment type carries the signature and no
+         plain closure literal shadows it. *)
+      let binder_sig =
+        match List.assoc_opt name !(ctx.closure_env) with
+        | Some (Some _) -> None
+        | _ -> (
+            match List.assoc_opt name env with
+            | Some ty -> (
+                match closure_sig_of_ty ty with
+                | Some sig_ -> Some (sig_, 0)
+                | None -> (
+                    (* iter binder over [Vec<Box<dyn Fn>>]
+                       carries [&Box<dyn Fn>]: one deref for
+                       the borrow, one for the box *)
+                    let rec strip n = function
+                      | Ref_ty t | Mut_ref_ty t -> strip (n + 1) t
+                      | t -> (n, t)
+                    in
+                    let (refs, inner) = strip 0 ty in
+                    match boxed_dyn_sig_of_ty inner with
+                    | Some sig_ -> Some (sig_, refs + 1)
+                    | None -> None))
+            | None -> None)
+      in
+      match binder_sig with
+      | Some ((sig_ps, _) as sig_, derefs) ->
+          if List.length args <> List.length sig_ps then
+            err e.espan
+              (Printf.sprintf
+                 "dyn Fn value '%s' expects %d arguments, \
+                  got %d"
+                 name (List.length sig_ps)
+                 (List.length args));
+          let pair_arg =
+            let rec wrap n e =
+              if n <= 0 then e
+              else
+                wrap (n - 1) { edesc = Deref e; espan = e.espan }
+            in
+            wrap derefs { edesc = Ident name; espan = e.espan }
+          in
+          mk
+            (Call
+               ( dyn_invoke_name ctx e.espan sig_,
+                 pair_arg
+                 :: List.map2
+                      (fun ty a ->
+                         rewrite_expr ctx subst env
+                           ~expected:(Some ty) a)
+                      sig_ps args ))
+      | None -> (
       match List.assoc_opt name env with
        | Some (Closure_ty _) ->
            mk
@@ -6306,7 +6386,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                        (name,
                         List.map
                           (rewrite_expr ctx subst env ~expected:None)
-                          args)))))
+                          args))))))
   | Generic_call (name, targs, args) ->
       if not (Hashtbl.mem ctx.gfns name) then
         err e.espan
@@ -7875,7 +7955,64 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       ctx.cur_ret <- saved_ret;
       ctx.cur_dyn_ret <- saved_dyn_ret;
       mk (Closure (params', body'))
-  | Apply (callee, args) ->
+  | Apply (callee, args) -> (
+      (* work-a 63/64: a stored dyn Fn callee ([(v[0])(x)],
+         [(h.f)(x)] for [Box<dyn Fn>] fields/elements)
+         dispatches through the per-signature invoke
+         wrapper; a non-dyn callee in rattle compat is a
+         loud error, never a silent plain call. *)
+      let dyn_callee =
+        match callee.edesc with
+        | Closure _ -> None
+        | _ -> (
+            match
+              try infer_ty ctx subst env callee with _ -> None
+            with
+            | Some ty -> (
+                match closure_sig_of_ty ty with
+                | Some sig_ -> Some (sig_, 0)
+                | None -> (
+                    (* iter binder over [Vec<Box<dyn Fn>>]
+                       carries [&Box<dyn Fn>]: one deref for
+                       the borrow, one for the box *)
+                    let rec strip n = function
+                      | Ref_ty t | Mut_ref_ty t -> strip (n + 1) t
+                      | t -> (n, t)
+                    in
+                    let (refs, inner) = strip 0 ty in
+                    match boxed_dyn_sig_of_ty inner with
+                    | Some sig_ -> Some (sig_, refs + 1)
+                    | None -> None))
+            | None -> None)
+      in
+      match dyn_callee with
+      | Some ((sig_ps, _) as sig_, derefs) ->
+          if List.length args <> List.length sig_ps then
+            err e.espan
+              (Printf.sprintf
+                 "dyn Fn value expects %d arguments, got %d"
+                 (List.length sig_ps) (List.length args));
+          let callee' =
+            rewrite_expr ctx subst env ~expected:None callee
+          in
+          let pair_arg =
+            let rec wrap n e =
+              if n <= 0 then e
+              else
+                wrap (n - 1) { edesc = Deref e; espan = e.espan }
+            in
+            wrap derefs callee'
+          in
+          mk
+            (Call
+               ( dyn_invoke_name ctx e.espan sig_,
+                 pair_arg
+                 :: List.map2
+                      (fun ty a ->
+                         rewrite_expr ctx subst env
+                           ~expected:(Some ty) a)
+                      sig_ps args ))
+      | None ->
       let args' =
         List.map (rewrite_expr ctx subst env ~expected:None) args
       in
@@ -7908,9 +8045,17 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                   },
                   args' ))
        | _ ->
-           mk
-             (Apply
-                (rewrite_expr ctx subst env ~expected:None callee, args')))
+           if Sla_error.is_rattle_compat () then
+             err e.espan
+               "call target is not a dyn Fn value in the \
+                slabob subset (a stored closure element/field \
+                must be typed dyn Fn / Box<dyn Fn>)"
+           else
+             mk
+               (Apply
+                  ( rewrite_expr ctx subst env ~expected:None
+                      callee,
+                    args' ))))
   | Go_spawn _ ->
       Sla_error.error e.espan
         "go spawn survived the async transform (internal error)"))
@@ -10855,6 +11000,25 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
             | Some t -> boxed_dyn_sig_of_ty t
             | None -> None)
       in
+      (* work-a 63/64: a container of dyn Fn values
+         ([Vec<dyn Fn(..)>], [Vec<Box<dyn Fn(..)>>], also
+         unannotated from a producer) binds the storage
+         container ([Vec<__SlaDynFn>] /
+         [Vec<Box<__SlaDynFn>>]); the body environment
+         keeps the source type so push/index/iter see the
+         dyn element signature. *)
+      let dyn_container_ty =
+        match (dyn_let_sig, dyn_boxed_sig) with
+        | Some _, _ | _, Some _ -> None
+        | None, None -> (
+            match ann' with
+            | Some t when dyn_ty_mentions_closure t -> Some t
+            | Some _ -> None
+            | None -> (
+                match dyn_probe_ty with
+                | Some t when dyn_ty_mentions_closure t -> Some t
+                | _ -> None))
+      in
       let dyn_resolved = ref None in
       let dyn_boxed = ref false in
       let ann' =
@@ -10871,7 +11035,12 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
               (Box_ty
                  (dyn_storage_ty
                     (Closure_ty (fst sig_, snd sig_))))
-        | None, None, _ -> ann'
+        | None, None, _ -> (
+            match dyn_container_ty with
+            | Some t ->
+                register_dyn_pair ctx s.sspan;
+                Some (dyn_storage_ty t)
+            | None -> ann')
       in
       let value' =
         match (dyn_let_sig, dyn_boxed_sig) with
@@ -11049,7 +11218,13 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
                                !(ctx.gen_anns))
                           el)
                      elems) }
-        | _ -> rewrite_expr ctx subst env ~expected:ann' value)
+        | _ ->
+            rewrite_expr ctx subst env
+              ~expected:
+                (match dyn_container_ty with
+                 | Some t -> Some t
+                 | None -> ann')
+              value)
       in
       (match (!dyn_resolved, closure_lit) with
        | Some sig_, _ ->
@@ -11074,6 +11249,9 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
             Box_ty (Closure_ty (ps, r))
         | Some (ps, r) -> Closure_ty (ps, r)
         | None -> (
+            match dyn_container_ty with
+            | Some t -> t
+            | None -> (
             match ann' with
             | Some t -> t
             | None ->
@@ -11088,7 +11266,7 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
                     | _ -> infer_ty ctx subst env value')
                  with
                  | Some t -> t
-                 | None -> Prim Sa_types.I32))
+                 | None -> Prim Sa_types.I32)))
       in
       (mk
          (match orig with
@@ -11324,7 +11502,15 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
                  { p with pty = dyn_storage_ty p.pty;
                           pref = false; pborrow = false;
                           pmut = false }
-             | None -> p))
+             | None ->
+                 if dyn_ty_mentions_closure p.pty then begin
+                   (* work-a 63/64: a container parameter
+                      ([Vec<dyn Fn>]/[Vec<Box<dyn Fn>>], by
+                      value or borrow) stores the pair
+                      container; body env keeps source type. *)
+                   register_dyn_pair ctx f.fspan;
+                   { p with pty = dyn_storage_ty p.pty }
+                 end else p))
       resolved_params
   in
   let ret_ty =
@@ -11337,7 +11523,11 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
         | Some _ ->
             register_dyn_pair ctx f.fspan;
             dyn_storage_ty resolved_ret
-        | None -> resolved_ret)
+        | None ->
+            if dyn_ty_mentions_closure resolved_ret then begin
+              register_dyn_pair ctx f.fspan;
+              dyn_storage_ty resolved_ret
+            end else resolved_ret)
   in
   let saved_ret = ctx.cur_ret in
   ctx.cur_ret <- ret_ty;
@@ -12232,11 +12422,17 @@ let monomorphize (prog : program) : program =
               sd.sfields)
       ctx.inst_structs false
   then register_dyn_pair ctx Sla_error.dummy_span;
+  (* work-a 63: [Option<dyn Fn>] / [Result<Box<dyn Fn>, _>]
+     payloads store the pair like a declared enum field. *)
   let opt_decls =
-    Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.opt_enums []
+    Hashtbl.fold
+      (fun _ ed acc -> Enum (dyn_storage_enum ctx ed) :: acc)
+      ctx.opt_enums []
   in
   let res_decls =
-    Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.res_enums []
+    Hashtbl.fold
+      (fun _ ed acc -> Enum (dyn_storage_enum ctx ed) :: acc)
+      ctx.res_enums []
   in
   let inst_struct_decls =
     Hashtbl.fold
