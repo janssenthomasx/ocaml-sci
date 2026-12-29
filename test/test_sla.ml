@@ -6852,6 +6852,36 @@ let test_z1 () =
      impl A for Item { } \
      fn main() -> i32 { return 0; }"
     "missing required method 'a'";
+  (* Gapfix B (2026-12-29, RattleDemos 29_supertrait): a
+     trait default method body is inherited by an impl
+     that omits it; an impl-provided method wins. *)
+  expect_run "gapfix-b supertrait default method inherited exit42"
+    "trait A { fn a(&self) -> i32; } \
+     trait B: A { fn b(&self) -> i32 { self.a() + 2 } } \
+     struct S { } \
+     impl A for S { fn a(&self) -> i32 { 40 } } \
+     impl B for S { } \
+     fn main() -> i32 { return S { }.b(); }"
+    42;
+  expect_run "gapfix-b default method override wins exit42"
+    "trait A { fn a(&self) -> i32; } \
+     trait B: A { fn b(&self) -> i32 { self.a() + 2 } } \
+     struct S { } \
+     impl A for S { fn a(&self) -> i32 { 40 } } \
+     impl B for S { fn b(&self) -> i32 { 42 } } \
+     fn main() -> i32 { return S { }.b(); }"
+    42;
+  expect_run "gapfix-b dyn default method dispatch exit42"
+    "trait A { fn a(&self) -> i32; } \
+     trait B: A { fn b(&self) -> i32 { self.a() + 2 } } \
+     struct S { } \
+     impl A for S { fn a(&self) -> i32 { 40 } } \
+     impl B for S { } \
+     fn main() -> i32 { \
+       let obj: Rc<dyn B> = Rc::new(S { }); \
+       let borrowed: &dyn B = &*obj; \
+       return borrowed.b(); }"
+    42;
   expect_run "z1 derive ord native lexicographic exit42"
     "@derive(ord) struct K { g: i64, o: i64 } \
      fn main() -> i32 { let a = K { g: 1, o: 20 }; \

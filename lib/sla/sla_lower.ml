@@ -36716,6 +36716,22 @@ let slabob_self_assoc_rewrite (prog : program) : program =
      associated-type bindings by (target, assoc). *)
   let trait_assoc_defaults = Hashtbl.create 8 in
   let trait_const_defaults = Hashtbl.create 8 in
+  (* Gapfix B (2026-12-29): trait default method bodies.
+     The parser records them on the trait marker impl but
+     nothing inherited them, so [impl B for S {}] with
+     [trait B: A { fn b(&self) -> i32 { self.a() + 2 } }]
+     left [S{}.b()] with no method (RattleDemos
+     29_supertrait).  A non-empty body is a default, the
+     same test [Sla_async.validate_supertraits] uses for
+     required methods (an empty-bodied [fn b(&self) {}]
+     default stays indistinguishable from a prototype and
+     remains a loud missing-method error).  Generic-trait
+     defaults whose signature carries the trait parameters
+     are not inherited: the impl's trait arguments are not
+     recorded on [impl_decl], so the parameters cannot be
+     substituted here and a free parameter could silently
+     misbind in mono; those stay loud as before. *)
+  let trait_method_defaults = Hashtbl.create 8 in
   let assoc_bindings = Hashtbl.create 8 in
   let trait_names = ref [] in
   List.iter
@@ -36723,8 +36739,11 @@ let slabob_self_assoc_rewrite (prog : program) : program =
       | Impl im when is_trait_marker im.itype ->
           let tname = trait_name_of_marker im.itype in
           trait_names := tname :: !trait_names;
+          let generic_trait =
+            starts_with im.itype "__SlabobTrait_"
+          in
           List.iter
-            (fun ((m : func_decl), _) ->
+            (fun ((m : func_decl), has_self) ->
                match assoc_kind m.fname with
                | Some (`Type, aname) ->
                    (match m.ret_ty with
@@ -36736,7 +36755,14 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                    if m.body.tail <> None then
                      Hashtbl.replace trait_const_defaults
                        (tname, aname) m
-               | None -> ())
+               | None ->
+                   if
+                     (not (starts_with m.fname "__"))
+                     && (m.body.stmts <> [] || m.body.tail <> None)
+                     && not (generic_trait && m.ftparams <> [])
+                   then
+                     Hashtbl.replace trait_method_defaults
+                       (tname, m.fname) (m, has_self))
             im.imethods
       | Impl im ->
           List.iter
@@ -36778,6 +36804,42 @@ let slabob_self_assoc_rewrite (prog : program) : program =
     List.find_map
       (fun ((m : func_decl), _) -> from_fname m.fname)
       im.imethods
+  in
+  (* Gapfix B: the trait default methods an impl omits, as
+     [(encoded_name, decl, has_self)] in the impl's own
+     encoding ([__bt_dyn_<T>_<m>] plain, [__slabob_trait_
+     <T>__<m>] generic), so static dispatch, bound dispatch
+     and the dyn table all see the inherited method exactly
+     as if the impl had written it. *)
+  let missing_default_methods (im : impl_decl) =
+    match trait_of_impl im with
+    | None -> []
+    | Some t ->
+        let generic_encoding =
+          List.exists
+            (fun ((m : func_decl), _) ->
+               starts_with m.fname "__slabob_trait_")
+            im.imethods
+        in
+        let encode mname =
+          if generic_encoding then
+            "__slabob_trait_" ^ t ^ "__" ^ mname
+          else "__bt_dyn_" ^ t ^ "_" ^ mname
+        in
+        Hashtbl.fold
+          (fun (tt, mname) ((m : func_decl), has_self) acc ->
+             if
+               tt = t
+               && not
+                    (List.exists
+                       (fun ((pm : func_decl), _) ->
+                          pm.fname = "__bt_dyn_" ^ t ^ "_" ^ mname
+                          || pm.fname
+                             = "__slabob_trait_" ^ t ^ "__" ^ mname)
+                       im.imethods)
+             then (encode mname, m, has_self) :: acc
+             else acc)
+          trait_method_defaults []
   in
   let target_ty_of_name name args : ty =
     match slabob_prim_of_name name with
@@ -36951,6 +37013,7 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                                  im.imethods)))
                   trait_const_defaults false
             | None -> false)
+        || missing_default_methods im <> []
     | Const c -> ty_needs c.cty || expr_needs c.cvalue
     | Macro m ->
         List.exists
@@ -37438,6 +37501,37 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                             else acc)
                          trait_const_defaults []
                  in
+                 (* Gapfix B: inherit omitted trait default
+                    methods, [Self]/associated substitution
+                    applied like a written impl method; the
+                    primitive-target receiver rule matches
+                    the written-method path below. *)
+                 let inherited_methods =
+                   List.map
+                     (fun (encoded, (m : func_decl), has_self) ->
+                        let has_self =
+                          if prim_target then
+                            match has_self with
+                            | Self_ref -> Self_copy
+                            | Self_mut ->
+                                err m.fspan
+                                  "&mut self receiver on a \
+                                   primitive impl target is \
+                                   not in the slabob subset \
+                                   yet (slabob P0-D recorded \
+                                   blocker: no receiver \
+                                   place write-back for \
+                                   primitive receivers; \
+                                   &mut returns stay \
+                                   frozen)"
+                            | other -> other
+                          else has_self
+                        in
+                        ( func ~self_name ~self_ty ~assoc
+                            { m with fname = encoded },
+                          has_self ))
+                     (missing_default_methods im)
+                 in
                  let methods =
                    List.filter_map
                      (fun ((m : func_decl), has_self) ->
@@ -37479,7 +37573,10 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                      im.imethods
                  in
                  Impl
-                   { im with imethods = methods @ inherited_consts }
+                   { im with
+                     imethods =
+                       methods @ inherited_consts
+                       @ inherited_methods }
              | (Import _ | Using _ | Sublanguage_reg _ | Shader _
                | Check_hook _ | Type_alias _) as d -> d)
         prog.decls

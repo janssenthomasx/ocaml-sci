@@ -7020,7 +7020,9 @@ let parse_impl_decl st =
    supertraits-first, mirroring the referee
    traitMethodCount/dynMethodSlot/findTraitMethod order.
    Associated types are consumed; default method bodies
-   are recorded as signatures only and are not inherited. *)
+   are recorded on the marker impl and inherited by an
+   impl that omits them in the lowering pre-rewrite
+   ([Sla_lower.slabob_self_assoc_rewrite], gapfix B). *)
 let parse_trait_decl st =
   let sp = span st in
   expect_kw st "trait";
