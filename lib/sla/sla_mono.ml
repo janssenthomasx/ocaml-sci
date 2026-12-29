@@ -254,21 +254,35 @@ let opt_payload_of ctx = function
    recorded payload stays the source type so match
    binders keep the dyn signature.  Mirrors
    [dyn_storage_ty] below, which is defined later. *)
-let rec dyn_storage_ty_early = function
+let rec dyn_mentions_closure_early = function
+  | Closure_ty _ -> true
+  | Vec_ty t | Slice_ty t | Box_ty t | Refcell_ty t
+  | Ref_ty t | Mut_ref_ty t | Array_ty (t, _) | Iter_ty t
+  | Future_ty t | Task_ty t | Rc_ty (_, t) ->
+      dyn_mentions_closure_early t
+  | Generic_ty (_, args) ->
+      List.exists dyn_mentions_closure_early args
+  | _ -> false
+
+let dyn_storage_ty_early ty =
+  if not (dyn_mentions_closure_early ty) then ty
+  else
+  let rec go = function
   | Closure_ty _ -> Struct_ty "__SlaDynFn"
   | Ref_ty (Closure_ty _) | Mut_ref_ty (Closure_ty _) ->
       Struct_ty "__SlaDynFn"
-  | Mut_ref_ty t -> Ref_ty (dyn_storage_ty_early t)
-  | Ref_ty t -> Ref_ty (dyn_storage_ty_early t)
-  | Vec_ty t -> Vec_ty (dyn_storage_ty_early t)
-  | Slice_ty t -> Slice_ty (dyn_storage_ty_early t)
-  | Box_ty t -> Box_ty (dyn_storage_ty_early t)
-  | Refcell_ty t -> Refcell_ty (dyn_storage_ty_early t)
-  | Rc_ty (k, t) -> Rc_ty (k, dyn_storage_ty_early t)
-  | Array_ty (t, n) -> Array_ty (dyn_storage_ty_early t, n)
-  | Generic_ty (n, args) ->
-      Generic_ty (n, List.map dyn_storage_ty_early args)
+  | Mut_ref_ty t -> Ref_ty (go t)
+  | Ref_ty t -> Ref_ty (go t)
+  | Vec_ty t -> Vec_ty (go t)
+  | Slice_ty t -> Slice_ty (go t)
+  | Box_ty t -> Box_ty (go t)
+  | Refcell_ty t -> Refcell_ty (go t)
+  | Rc_ty (k, t) -> Rc_ty (k, go t)
+  | Array_ty (t, n) -> Array_ty (go t, n)
+  | Generic_ty (n, args) -> Generic_ty (n, List.map go args)
   | t -> t
+  in
+  go ty
 
 let register_opt ctx payload =
   let m = opt_enum_name (dyn_storage_ty_early payload) in
