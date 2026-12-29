@@ -39,6 +39,21 @@ CASES = {
     "dyn_drop_return": (42, None),
     "dyn_drop_struct_update": (42, None),
     "dyn_drop_borrow_param": (42, None),
+    "deep_drop_box_param": (42, None),
+    "deep_drop_refcell_param": (42, None),
+    "deep_drop_box_vec": (42, None),
+    "deep_drop_box_nested": (42, None),
+    "deep_drop_fresh_param": (42, None),
+    "deep_drop_forward": (42, None),
+    "deep_drop_borrow_param": (42, None),
+    "deep_drop_vec_copy": (42, None),
+    "deep_drop_return": (42, None),
+    "deep_drop_array_enum": (42, None),
+    "deep_drop_fresh_loop": (42, None),
+    "deep_drop_field_arg": (42, None),
+    "deep_drop_param_overwrite": (42, None),
+    "deep_drop_box_assign": (42, None),
+    "deep_drop_refcell_return": (42, None),
 }
 
 

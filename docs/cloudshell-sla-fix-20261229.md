@@ -38,7 +38,8 @@
 ## 尚未闭合，禁止宣称全部修复
 
 - 小堆压力已定位为独立SA后端问题：17指令无dyn原生反例direct超时（sa_heap_mt偏移+1锁循环）、GNU as exit235（free约4MiB却16字节分配失败，core_live下溢）；epoch77/78该对象字节一致。详见`docs/slafix-heap-pressure-20261229.md`；禁改SA，未修后端。
-- 第四批5721258已gcp1推送，GHA https://github.com/layola13/ocaml-sci/actions/runs/52450438672 pending。
+- 第四批5721258已gcp1推送，其GHA52450438672及第三批52447891743最终cancelled，不能算全量通过。
+- 后端诊断提交8561c3d的GHA https://github.com/layola13/ocaml-sci/actions/runs/52451551883 最终failure：native、SLA_MOVE=0、defcache full均success，test_sla full失败。匿名下载job日志403，公开annotation只有exit1，无失败测试名；未假设本批修复已解决该失败。后续GHA将保留完整suite并把FAIL行公开为annotation。
 
 - 第二批复现并封锁借用捕获 block-result 逃逸，epoch升至76；14个原生回归与slabob 281/0通过。dyn env 仍按现有实现每次带捕获 coercion 泄漏；写入外层变量、经参数转发/未知调用传播仍需反例与完整 provenance 检查。
 - 第一批 `07cfbf4` GHA run https://github.com/layola13/ocaml-sci/actions/runs/52446175011 success。
@@ -54,3 +55,17 @@
 ## 审核结论
 
 95/97 demos只能证明该语料的原生编译执行，不推出bob或任意组合形正确。GHA冷编61.586s只能标明特定语料、机器、jobs4和开关，不可外推本地性能。md5相等是同环境产物门，不代替执行差分。framed保留opt-in且默认关；cold38属于SA后端优化，在本次禁止修改SA约束下不实施。&mut返回冻结不解除，warning不能充当生命周期/并发/证明正确性的替代品。
+
+## 第五批：深释放、借用重复释放与复制边界（epoch79）
+
+- `release_owned_locals`：所有按值Box/RefCell参数在退出时释放深复制/转移的payload及block，过去只释放Rc/dyn，导致Box<struct/Vec/Box/array/enum>泄漏。
+- 同一入口排除`^`借用参数：旧Box<Rc>/RefCell<Rc>参数错误减少调用者的Rc计数，重复借用原生失败；现不释放借用块。
+- `lower_arg`：新鲜Box/RefCell参数直接转移，避免遗留无名原始block；命名binding仍深克隆，借用仍传原地址。
+- `aggregate_home_mv/lower_vec_value_mv/copy_or_move_*`：独立追踪fresh所有权；SLA_MOVE=0时深复制后释放源临时值。dyn仍保留强制新鲜转移。
+- `release_overwritten`：按值Box/RefCell参数覆盖时释放旧块；Box赋值改走完整payload深克隆，旧代码仅alloc8/word-copy导致大payload截断、Rc浅别名；RefCell返回SA签名正确为ptr，不再void。
+- 新增15个`test/slafix/deep_drop_*.sla`：参数、fresh、forward、重复借用、Vec复制、返回、数组/enum、循环、field参数、覆盖、Box完整字段赋值和RefCell返回。
+- epoch78原生对照15例：**2 passed; 13 failed**；修复后全部15例native exit42/空stdout。命名Box源保持可读、field消费保持既有禁止再次读取策略，源slot仍随owner清理。
+- 最终`python3 tools/slafix_regressions.py`：**47 passed; 0 failed**；GHA同款SLA_MOVE=0（15 deep + 6 dyn）：**21 passed; 0 failed**。
+- `test_sla.exe --only-slabob`：**281/0/0**；新增`--only-face3`只运行既有5条所有权测试，**5/0/0**；既有`--only-z2` **10/0/0**（本批中间验证）。本地没有跑全量。
+- Dune三目标构建成功；生成deep_drop_box_assign的SA check **OK (317 instructions, gas 317)**；git diff --check通过。SA后端及bob src零修改。
+- GHA新增公开FAIL注释，仅提高可读性，仍执行完整test_sla并保留真实退出码，defcache继续独立运行；新run须实际成功后才宣称本批全量验收。

@@ -37,7 +37,7 @@ jobs:
         timeout-minutes: 5
         run: python3 tools/slafix_regressions.py
 
-      - name: Dyn ownership with optional moves disabled
+      - name: Ownership with optional moves disabled
         timeout-minutes: 5
         env:
           SLA_MOVE: "0"
@@ -45,11 +45,30 @@ jobs:
           python3 tools/slafix_regressions.py
           dyn_drop_rc dyn_drop_nested dyn_drop_vec dyn_drop_fresh_arg
           dyn_drop_return dyn_drop_borrow_param
+          deep_drop_box_param deep_drop_refcell_param deep_drop_box_vec
+          deep_drop_box_nested deep_drop_fresh_param deep_drop_forward
+          deep_drop_borrow_param deep_drop_vec_copy deep_drop_return
+          deep_drop_array_enum deep_drop_fresh_loop deep_drop_field_arg
+          deep_drop_param_overwrite deep_drop_box_assign deep_drop_refcell_return
 
       - name: test_sla (full)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
-        run: ./_build/default/test/test_sla.exe
+        # Public check annotations expose failure names even when anonymous
+        # log download is forbidden. Preserve the actual suite exit status.
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          result = subprocess.run(["./_build/default/test/test_sla.exe"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True)
+          print(result.stdout, end="", flush=True)
+          for line in result.stdout.splitlines():
+              if line.startswith("FAIL "):
+                  escaped = line.replace("%", "%25").replace("\r", "%0D")
+                  print("::error::" + escaped, flush=True)
+          raise SystemExit(result.returncode)
+          PY
 
       - name: sla_def_cache_test (full)
         # Run even when test_sla failed: the two suites are

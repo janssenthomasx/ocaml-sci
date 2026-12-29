@@ -44,9 +44,9 @@
 - 下一步查两批GHA，不将当前诊断失败算作通过；其余SLA深释放/宏/weak/bob事项仍待修。
 
 ## 4. 未完成事项与下一步第一条指令
-1. 阅读本文件及docs/cloudshell-sla-fix-20261229.md，git status/log确认第二批已提交推送；重建epoch76，跑14个native小回归；用GitHub公开API查cloudshell-sla-fix最新GHA，等全量结果并修真实失败。gh未登录但公开API可读，SSH gcp1已认证。
-2. 优先修dyn逃逸残余：block内把借用dyn赋给外层变量、借用经嵌套pair/函数参数转发、heap env每coercion泄漏。当前$dyn:标记在call摘要/参数传递可能丢失，不能认定完整生命周期系统已闭合。正确性优先、不能以warning替代安全。
-3. 扩大struct-update数组/集合/String与深释放/别名/宏双释/weak同名原生回归；小批bob整程序复测首墙。274执行证据、1042sweep、framed/cap/cold38、分支收敛均未完成。SA/OCOC受禁改/暂停约束，问题只能只读复现和移交，不能擅自恢复或删除分支。
+1. 先git status/log确认epoch79提交及远程头，查询最新GHA。8561c3d的52451551883已failure（native/moves-disabled/defcache success，test_sla full fail）；第三/四批run已cancelled。新workflow将FAIL行公开为check annotations，可匿名查询失败名，再小批复现修复；不得本地全量或关闭失败测试。
+2. 当前15个deep_drop原生回归已修并加入runner；先复用47 native及21 moves-disabled子集，不重复旧批。SA小堆17指令反例仍0/2失败，禁改后端只能移交；完整dyn/aggregate所有权、深释放组合仍未全验收。
+3. 扩大struct-update数组/集合/String、宏双释/weak同名原生回归，再小批bob整程序复测首墙。274执行证据、1042sweep、framed/cap/cold38、分支收敛均未完成。OCOC保持暂停，bob src零修改。
 
 ## 5. 关键约束与已排雷结论
 - 用户定版：不动SA编译器，SLA生成SA文本自由；&mut直接/间接返回冻结；bob src零改动；不查Rattle证明；全量GHA，本地小批/子集/二分；正确性优先。
@@ -55,5 +55,11 @@
 - /home/sonygodx旧目录有用户工作，不碰；本次主仓路径/home/sonygodx/slafix/ocaml-sci。
 - 临时epoch74对照二进制/tmp/opencode/slafix-epoch74.exe，仅native对照；禁--run-file。工具临时文件可能重启丢失。
 - mem2reg疑点只能前端避开/只读SA探针，禁止修改emit_asm等SA文件。cold38也是SA后端优化，当前不能实施。OCOC不推进。
-- 已知限制：dyn env仍泄漏、只封返回/block-result，不是完整所有权；95/97 demos不能推出bob通过；GHA61.586s不能推出本地或新树达标；md5相同不能替代执行差分。
+- 历史dyn env泄漏已在epoch78修复所测形状，不能外推完整所有权；95/97 demos不能推出bob通过；GHA61.586s不能推出本地或新树达标；md5相同不能替代执行差分。
 - 工具工具调用约78~80轮安全交接点，继续前请新会话。
+
+## 第五批最新状态（优先于所有历史快照）
+- epoch79：Box/RefCell所有payload参数退出及覆盖deep-drop，^借用不drop；fresh参数转移；SLA_MOVE=0 fresh aggregate/Vec复制后释放源临时；Box assignment完整payload克隆；RefCell return ptr ABI。
+- 修改lib/sla/sla_lower.ml、lib/compiler_version.ml、tools/slafix_regressions.py、test/slafix/deep_drop_*.sla（15例）、test/test_sla.ml（--only-face3既有子集入口）、.github/workflows/sla-full-test.yml（21 moves-disabled及全量FAIL annotations）、docs/cloudshell-sla-fix-20261229.md、HANDOFF.md。
+- epoch78原生对照15例2通过/13失败；本批native47/0、SLA_MOVE=0的15 deep+6 dyn=21/0、slabob281/0/0、Face3既有5/0/0、Z2既有10/0/0；Dune三目标成功，SA check317/317、diff check成功。
+- 本批提交/推送SHA以git log和远程头为准；GHA未全量验收。旧8561c3d GHA全量test_sla失败，匿名日志403，下一run公开annotations将给真实失败名。后端小堆仍阻塞，不修改SA。
