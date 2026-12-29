@@ -1,0 +1,17 @@
+@rattle_compat;
+fn forward(f: Box<dyn Fn(i32) -> i32>) -> Box<dyn Fn(i32) -> i32> {
+    let mut a: Box<dyn Fn(i32) -> i32> = Box::new(|n| n);
+    let mut b: Box<dyn Fn(i32) -> i32> = Box::new(|n| n);
+    let mut c: Box<dyn Fn(i32) -> i32> = Box::new(|n| n);
+    let mut d: Box<dyn Fn(i32) -> i32> = Box::new(|n| n);
+    let mut i = 0;
+    while i < 4 {
+        a = b.clone(); b = c.clone(); c = d.clone(); d = f.clone();
+        i = i + 1;
+    }
+    return a;
+}
+fn make(x: &i32) -> Box<dyn Fn(i32) -> i32> {
+    return forward(Box::new(|n| *x + n));
+}
+fn main() -> i32 { return 42; }

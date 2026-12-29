@@ -1,0 +1,13 @@
+@rattle_compat;
+fn copy(s: &str) -> String { return s; }
+fn which(w: &str, list: &str) -> i32 {
+    if str_eq(w, list) { 42 } else { 1 }
+}
+fn main() -> i32 {
+    if which(&copy("hello"), "hello") != 42 { return 11; }
+    let s = copy("hello");
+    if which(&s, "hello") != 42 { return 12; }
+    if which(&s, "hello") != 42 { return 13; }
+    if !str_eq(s, "hello") { return 14; }
+    return 42;
+}

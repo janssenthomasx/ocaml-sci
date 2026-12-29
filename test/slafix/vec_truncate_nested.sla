@@ -1,0 +1,16 @@
+struct Item { value: Rc<i32> }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let mut v: Vec<Item> = Vec::new();
+        v.push(Item { value: probe.clone() });
+        v.push(Item { value: probe.clone() });
+        v.truncate(1);
+        if v.len() != 1 { return 11; }
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+        v.truncate(0);
+        if probe.strong_count() != 1 { return 12; }
+    }
+    if probe.strong_count() != 1 { return 13; }
+    return 42;
+}

@@ -1,0 +1,6 @@
+@rattle_compat;
+fn take(s: String) -> i32 { 42 }
+fn main() -> i32 {
+    let s = Box::new(String::from("hello"));
+    return take(&s);
+}

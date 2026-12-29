@@ -5,7 +5,7 @@ name: sla-full-test
 # (user ruling 2026-12-26).
 on:
   push:
-    branches: [xiaomao-sla, "xiaomao-sla-*", cloudshell-sla-fix, "instaboxmain-*"]
+    branches: [xiaomao-sla, "xiaomao-sla-*", cloudshell-sla-fix, "instaboxmain-*", gpt-sla-rattle-audit-fix-20261229]
   workflow_dispatch:
 
 permissions:
@@ -44,6 +44,20 @@ jobs:
         run: >-
           python3 tools/slafix_regressions.py
           dyn_call_alias dyn_call_box dyn_call_field dyn_call_binder
+          dyn_summary_block dyn_summary_if dyn_summary_shadow
+          dyn_summary_for dyn_summary_while
+          dyn_summary_while_chain dyn_summary_local_shadow
+          dyn_summary_owned_block dyn_summary_owned_if
+          dyn_summary_owned_for dyn_summary_owned_shadow
+          vec_clear_rc vec_clear_nested vec_truncate_rc vec_truncate_nested
+          bob_strict_u128 u128_expression_home u128_typed_argument
+          bob_str_borrow str_borrow_owned_reject
+          trait_ref_item trait_ref_io trait_ref_self trait_ref_mut
+          trait_ref_readonly_reject trait_ref_shadow_reject
+          trait_ref_match_shadow_reject trait_ref_ambiguous_reject
+          trait_ref_mut_return_reject
+          bob_box_str_borrow box_str_borrow_nested box_str_owned_reject
+          box_str_mut_borrow_reject box_nonstr_borrow_reject
           dyn_drop_rc dyn_drop_nested dyn_drop_vec dyn_drop_fresh_arg
           dyn_drop_return dyn_drop_borrow_param
           deep_drop_box_param deep_drop_refcell_param deep_drop_box_vec
@@ -51,6 +65,16 @@ jobs:
           deep_drop_borrow_param deep_drop_vec_copy deep_drop_return
           deep_drop_array_enum deep_drop_fresh_loop deep_drop_field_arg
           deep_drop_param_overwrite deep_drop_box_assign deep_drop_refcell_return
+
+      - name: SLA multi-unit public ABI regressions
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: python3 tools/slafix_link_regressions.py
+
+      - name: SLA module diagnostics and paired compatibility gates
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: python3 tools/slafix_diagnostic_regressions.py
 
       - name: test_sla (full)
         if: ${{ !cancelled() }}

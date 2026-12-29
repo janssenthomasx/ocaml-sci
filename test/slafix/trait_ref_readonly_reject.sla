@@ -1,0 +1,8 @@
+@rattle_compat;
+struct Item { v: i32 }
+trait Piece { fn put_to(self) -> i32; }
+impl Piece for &mut Item {
+    fn put_to(self) -> i32 { self.v = 42; self.v }
+}
+fn piece(e: &Item) -> i32 { e.put_to() }
+fn main() -> i32 { let e = Item { v: 1 }; return piece(&e); }

@@ -12976,6 +12976,12 @@ let () =
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
         !passed !failed 0;
       if !failed > 0 then exit 1
+  | _ :: "--only-views" :: _ ->
+      (* Existing borrow/view tests affected by return-origin summaries. *)
+      test_unit21_s4b4 ();
+      Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
+        !passed !failed 0;
+      if !failed > 0 then exit 1
   | _ ->
       test_lexer ();
       test_frontend ();

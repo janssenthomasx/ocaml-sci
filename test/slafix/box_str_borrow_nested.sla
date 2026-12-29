@@ -1,0 +1,11 @@
+@rattle_compat;
+fn take(s: &str) -> i32 {
+    if str_eq(s, "hello") { 42 } else { 1 }
+}
+fn main() -> i32 {
+    let s = Box::new(Box::new(String::from("hello")));
+    if take(&s) != 42 { return 1; }
+    if take(&s) != 42 { return 2; }
+    if take(&**s) != 42 { return 3; }
+    return take(&s);
+}

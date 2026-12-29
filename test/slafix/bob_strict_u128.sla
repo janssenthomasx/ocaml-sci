@@ -1,0 +1,55 @@
+@rattle_compat;
+trait Strict {
+    fn plus(self, other: Self) -> Self;
+    fn minus(self, other: Self) -> Self;
+    fn times(self, other: Self) -> Self;
+    fn modulo(self, other: Self) -> Self;
+    fn over(self, other: Self) -> Self;
+    fn up(self) -> Self;
+}
+trait Shift {
+    fn lsh(self, n: u32) -> Self;
+    fn rsh(self, n: u32) -> Self;
+}
+fn overflow() -> ! { panic!("arithmetic overflow") }
+macro_rules! strict {
+    ($($T:ty),*) => {$(
+        impl Strict for $T {
+            fn plus(self, other: $T) -> $T {
+                match self.checked_add(other) { Some(v) => v, None => overflow() }
+            }
+            fn minus(self, other: $T) -> $T {
+                match self.checked_sub(other) { Some(v) => v, None => overflow() }
+            }
+            fn times(self, other: $T) -> $T {
+                match self.checked_mul(other) { Some(v) => v, None => overflow() }
+            }
+            fn modulo(self, other: $T) -> $T {
+                match self.checked_rem(other) { Some(v) => v, None => overflow() }
+            }
+            fn over(self, other: $T) -> $T {
+                match self.checked_div(other) { Some(v) => v, None => overflow() }
+            }
+            fn up(self) -> $T { self.plus(1) }
+        }
+        impl Shift for $T {
+            fn lsh(self, n: u32) -> $T {
+                match self.checked_shl(n) { Some(v) => v, None => overflow() }
+            }
+            fn rsh(self, n: u32) -> $T {
+                match self.checked_shr(n) { Some(v) => v, None => overflow() }
+            }
+        }
+    )*};
+}
+strict!(usize, u64, u32, u8, i64, i32, u128);
+fn main() -> i32 {
+    let x = (1u128 << 100) + 40u128;
+    if x.plus(2).minus(x) != 2u128 { return 11; }
+    if x.up().minus(x) != 1u128 { return 12; }
+    if 21u128.times(2u128) != 42u128 { return 13; }
+    if 85u128.modulo(43u128) != 42u128 { return 14; }
+    if 84u128.over(2u128) != 42u128 { return 15; }
+    if 21u128.lsh(1) != 42u128 || 84u128.rsh(1) != 42u128 { return 16; }
+    return 42;
+}

@@ -58,6 +58,40 @@ CASES = {
     "dyn_call_box": (42, None),
     "dyn_call_field": (42, None),
     "dyn_call_binder": (42, None),
+    "dyn_summary_block": (None, "borrowed capture"),
+    "dyn_summary_if": (None, "borrowed capture"),
+    "dyn_summary_shadow": (None, "borrowed capture"),
+    "dyn_summary_for": (None, "borrowed capture"),
+    "dyn_summary_while": (None, "borrowed capture"),
+    "dyn_summary_while_chain": (None, "borrowed capture"),
+    "dyn_summary_local_shadow": (42, None),
+    "dyn_summary_owned_block": (42, None),
+    "dyn_summary_owned_if": (42, None),
+    "dyn_summary_owned_for": (42, None),
+    "dyn_summary_owned_shadow": (42, None),
+    "vec_clear_rc": (42, None),
+    "vec_clear_nested": (42, None),
+    "vec_truncate_rc": (42, None),
+    "vec_truncate_nested": (42, None),
+    "bob_strict_u128": (42, None),
+    "u128_expression_home": (42, None),
+    "u128_typed_argument": (None, "expected a struct/enum value"),
+    "bob_str_borrow": (42, None),
+    "str_borrow_owned_reject": (None, "ref argument passed to plain parameter"),
+    "trait_ref_item": (42, None),
+    "trait_ref_io": (42, None),
+    "trait_ref_self": (42, None),
+    "trait_ref_mut": (42, None),
+    "trait_ref_readonly_reject": (None, "has no method 'put_to'"),
+    "trait_ref_shadow_reject": (None, "has no method 'put_to'"),
+    "trait_ref_match_shadow_reject": (None, "has no method 'put_to'"),
+    "trait_ref_ambiguous_reject": (None, "is ambiguous between trait impls"),
+    "trait_ref_mut_return_reject": (None, "&mut return values are frozen"),
+    "bob_box_str_borrow": (42, None),
+    "box_str_borrow_nested": (42, None),
+    "box_str_owned_reject": (None, "ref argument passed to plain parameter"),
+    "box_str_mut_borrow_reject": (None, "ref argument passed to plain parameter"),
+    "box_nonstr_borrow_reject": (None, "expected a string"),
 }
 
 
@@ -76,18 +110,20 @@ def main():
             result = subprocess.run(
                 [str(args.compiler.resolve()), "build", str(source),
                  "--cold", "-o", str(binary)], capture_output=True,
-                text=True, timeout=60)
+                text=True, encoding="utf-8", timeout=60)
             if diagnostic is not None:
-                ok = result.returncode != 0 and diagnostic in result.stderr
+                ok = result.returncode > 0 and diagnostic in result.stderr
                 evidence = f"compile={result.returncode}, diagnostic={diagnostic!r}"
             elif result.returncode:
                 ok = False
                 evidence = f"compile={result.returncode}"
             else:
                 run = subprocess.run([str(binary)], capture_output=True,
-                                     text=True, timeout=10)
-                ok = run.returncode == expected and run.stdout == ""
-                evidence = f"native exit={run.returncode}, expected={expected}, stdout={run.stdout!r}"
+                                      text=True, encoding="utf-8", timeout=10)
+                ok = (run.returncode == expected and run.stdout == ""
+                      and run.stderr == "")
+                evidence = (f"native exit={run.returncode}, expected={expected}, "
+                            f"stdout={run.stdout!r}, stderr={run.stderr!r}")
             print(f"{'PASS' if ok else 'FAIL'} {name}: {evidence}", flush=True)
             if not ok:
                 failed += 1
