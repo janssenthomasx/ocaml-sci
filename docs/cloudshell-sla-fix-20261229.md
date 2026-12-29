@@ -69,3 +69,11 @@
 - `test_sla.exe --only-slabob`：**281/0/0**；新增`--only-face3`只运行既有5条所有权测试，**5/0/0**；既有`--only-z2` **10/0/0**（本批中间验证）。本地没有跑全量。
 - Dune三目标构建成功；生成deep_drop_box_assign的SA check **OK (317 instructions, gas 317)**；git diff --check通过。SA后端及bob src零修改。
 - GHA新增公开FAIL注释，仅提高可读性，仍执行完整test_sla并保留真实退出码，defcache继续独立运行；新run须实际成功后才宣称本批全量验收。
+
+## 第六批：dyn invoke 生成调用借用一致性（epoch80）
+
+- 第五批`c0da83b`已推送；GHA [52454301162](https://github.com/layola13/ocaml-sci/actions/runs/52454301162) **failure**。构建、native47、moves-disabled21和defcache full均success；test_sla full唯一公开失败为`closure alias`，生成调用未满足`__dyn_pair`的`&place`签名。
+- `sla_mono.ml`三个生成invoke调用路径（dyn binding、pop/iter binder、computed callee）均显式传`Ref pair_arg`。保持wrapper借用、不创建拥有副本，不放宽普通SLA借用参数检查。
+- 新增`dyn_call_alias/box/field/binder`四例：plain alias、plain Box和plain iter binder在修复前均编译失败；field调用仅在既有rattle兼容语法下允许。修复后四例原生exit42、空stdout。
+- `python3 tools/slafix_regressions.py` **51 passed; 0 failed**；`SLA_MOVE=0` GHA同款25例 **25 passed; 0 failed**。原始GHA失败源程序原生编译exit0、执行exit0、stdout精确`2,42\n`。Dune三目标和`git diff --check`成功。
+- 本批全量仅在新GHA执行，尚未宣称验收。宏重复释放及weak同名的初步探针见下一批待办，不据局部通过推出系统性闭合。

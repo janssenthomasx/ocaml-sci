@@ -63,3 +63,11 @@
 - 修改lib/sla/sla_lower.ml、lib/compiler_version.ml、tools/slafix_regressions.py、test/slafix/deep_drop_*.sla（15例）、test/test_sla.ml（--only-face3既有子集入口）、.github/workflows/sla-full-test.yml（21 moves-disabled及全量FAIL annotations）、docs/cloudshell-sla-fix-20261229.md、HANDOFF.md。
 - epoch78原生对照15例2通过/13失败；本批native47/0、SLA_MOVE=0的15 deep+6 dyn=21/0、slabob281/0/0、Face3既有5/0/0、Z2既有10/0/0；Dune三目标成功，SA check317/317、diff check成功。
 - 本批提交/推送SHA以git log和远程头为准；GHA未全量验收。旧8561c3d GHA全量test_sla失败，匿名日志403，下一run公开annotations将给真实失败名。后端小堆仍阻塞，不修改SA。
+
+## 第六批最新状态（优先于所有历史快照）
+- 第五批c0da83b已推送、远程头一致、当时工作树干净；GHA52454301162 failure。构建/native47/moves-disabled21/defcache full success；test_sla full唯一公开失败closure alias：argument for & parameter '__dyn_pair' must be a ref argument (&place)。
+- epoch80：lib/sla/sla_mono.ml三个生成invoke调用入口显式Ref pair_arg，保留借用wrapper，未放宽用户&place检查。新增test/slafix/dyn_call_alias/box/field/binder.sla，runner共51例；workflow moves-disabled共25例。
+- Dune三目标成功、native51/0、SLA_MOVE=0 25/0、原始GHA失败源native exit0/stdout精确2,42\n、git diff --check成功。本批提交/推送SHA及新GHA须以git/API核实，不能宣称全量通过。
+- 初步宏探针：Box/RefCell重复按值调用exit42；重复push Rc/Box明确UseAfterMove拒绝，尚需持久化回归。同名普通helper三个SLA object命名空间链接exit42。
+- 新复现：两个SLA object显式extern定义same，ld成功且仅交换对象顺序就native exit10/32；nm显示same和sa_f_same均weak。禁改SA后端，下一步检查SLA生成SA或前端链接校验能否响亮拒绝真实重复导出，不把全部weak符号一刀切，也不冒称已修。
+- 下一步：先提交推送第六批并查询新GHA；期间独立推进宏/weak回归与可修改SLA问题，仍不本地全量、不动三只读仓和bob src。

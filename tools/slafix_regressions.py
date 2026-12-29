@@ -54,6 +54,10 @@ CASES = {
     "deep_drop_param_overwrite": (42, None),
     "deep_drop_box_assign": (42, None),
     "deep_drop_refcell_return": (42, None),
+    "dyn_call_alias": (42, None),
+    "dyn_call_box": (42, None),
+    "dyn_call_field": (42, None),
+    "dyn_call_binder": (42, None),
 }
 
 

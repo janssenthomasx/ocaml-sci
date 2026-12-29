@@ -43,6 +43,7 @@ jobs:
           SLA_MOVE: "0"
         run: >-
           python3 tools/slafix_regressions.py
+          dyn_call_alias dyn_call_box dyn_call_field dyn_call_binder
           dyn_drop_rc dyn_drop_nested dyn_drop_vec dyn_drop_fresh_arg
           dyn_drop_return dyn_drop_borrow_param
           deep_drop_box_param deep_drop_refcell_param deep_drop_box_vec
