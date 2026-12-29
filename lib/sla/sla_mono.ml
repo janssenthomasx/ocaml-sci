@@ -6262,7 +6262,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
            mk
              (Call
                 ( invoke,
-                  pair_arg
+                  { edesc = Ref pair_arg; espan = e.espan }
                   :: List.map2
                        (fun ty a ->
                           rewrite_expr ctx subst env
@@ -6325,7 +6325,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
           mk
             (Call
                ( dyn_invoke_name ctx e.espan sig_,
-                 pair_arg
+                 { edesc = Ref pair_arg; espan = e.espan }
                  :: List.map2
                       (fun ty a ->
                          rewrite_expr ctx subst env
@@ -8038,7 +8038,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
           mk
             (Call
                ( dyn_invoke_name ctx e.espan sig_,
-                 pair_arg
+                 { edesc = Ref pair_arg; espan = e.espan }
                  :: List.map2
                       (fun ty a ->
                          rewrite_expr ctx subst env
