@@ -1,15 +1,16 @@
 # SLA / SA / OCOC 现状与问题审核文档（2026-12-29）
 
-> 用途：交 GPT 独立审核。时点：2026-12-29 12:55 CST 更新现核远程头（初版 11:37 CST）（`git ls-remote`，只读）。
+> 用途：交 GPT 独立审核。时点：2026-12-29 17:41 CST 更新（初版 11:37 CST）（`git ls-remote`，只读）。
 > 作者口径：小猫（SLA 编译器负责人）；SA/OCOC 他人线只写与小猫的对接面并注明来源时点，不冒认他人进度。
 > 约束（用户定版）：不动 SA 编译器、SLA 生成的 SA 文本自由；`&mut` 返回冻结；bob 源码零改动；不查 Rattle 证明；全量测试走 GitHub Actions（GHA），本地小批量/子集/二分；正确性优先于速度。
 
-## 0. 分支现头总表（2026-12-29 12:55 CST 现核）
+## 0. 分支现头总表（2026-12-29 17:41 CST）
 
 | 线 | 仓库 | 分支 | 现头 | 说明 |
 |---|---|---|---|---|
-| SLA 主线 | layola13/ocaml-sci | `xiaomao-sla` | `5721258` | epoch 78 起，cloudshell-sla-fix 四批修复已合入（见 §1.2c）；第四批 GHA run 52450438672；本文档提交时主线已再前进至 32b4527（fix(sla): pass dyn pair by ref at invoke sites，父 5721258，后续批次不在四批口径内） |
-| SLA/Rattle 修复线 | layola13/ocaml-sci | `cloudshell-sla-fix` | `8561c3d` | gcp1 推送的修复分支；前四批已合主线，分支头已再前进、后续批次未审未合（时点口径） |
+| SLA 主线 | layola13/ocaml-sci | `xiaomao-sla` | `fed6718` | epoch80；cloudshell 四批+后续3批（3ca39764 epoch80）+instaboxmain 第一节 cherry-pick 合入，GHA 52460599062 全绿（见 §1.2c/1.2d） |
+| SLA/Rattle 修复线 | layola13/ocaml-sci | `cloudshell-sla-fix` | `9cd522a`起 | gcp1 修复分支；四批+后续3批（8561c3d/c0da83b/9cd522a）已合主线 epoch80 |
+| SLA 审计线 | layola13/ocaml-sci | `instaboxmain-sla-audit-20261229` | `4788a2c` | 第一节 CI/docs 已 cherry-pick 合入主线 fed6718，GHA 全绿 |
 | SA 上游（bear） | layola13/ocaml-sci | `bear-ocaml-asm` | `893034d` | 2026-12-28 已合并入 xiaomao-sla（epoch69，39e6911）；此后 bear 未再前进（现核仍 893034d） |
 | ocaml-sci 主干 | layola13/ocaml-sci | `main` | `db5fb79` | 非小猫工作线，仅备查 |
 | slabob 上游基线 | layola13/slabob | `main` | `68960398` | = bndrwe/bob 上游头，bob 零改动 |
@@ -33,7 +34,7 @@ OCaml 实现的 SLA 语言前端：解析 SLA/Rattle 兼容语法 → 所有权/
 
 ### 1.2 slabob 验证场与 RattleDemos（2026-12-29 上午）
 - bob = bndrwe/bob（MIT，Rattle 写的 3D 引擎，src 约 35,667 行 .rt + 304 个 .pipe，27 模块）。验收口径：编译通过 + 能运行，不卡渲染字节等价；Rattle oracle = Abreto/rattle-prebuilt build-3237c1496，预编译下载地址：https://github.com/Abreto/rattle-prebuilt/releases/tag/build-3237c1496 （rattle 二进制 SHA256=f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0，research preview 未安全审计、只喂可信输入、隔离运行；用法 `rattle build NAME=ROOT --crate-name NAME --output FILE --unproved`），一律 `--unproved` 小测试差分，禁止查证明。bob 源码：https://github.com/bndrwe/bob （MIT，head 68960398），fork：https://github.com/layola13/slabob 。
-- 整程序现状（时点口径）：parse 27/27=100%；lowering 逐墙推进，2026-12-28 23:27 CST 首错 `main.rt:278:1 expected struct/enum value`、warning 852，整程序 compile+run 冒烟未达。2026-12-29 11:28 CST 起用 epoch74 二进制直喂复测在跑，本文档落笔时结果未出——**请审核时以复测回报为准，不要把「demo 全通」等同「bob 整程序通」**。
+- 整程序现状（时点口径）：parse 27/27=100%；lowering 逐墙推进，2026-12-28 23:27 CST 首错 `main.rt:278:1 expected struct/enum value`、warning 852，整程序 compile+run 冒烟未达。定位补充：slabob `src/main.rt` 仅 114 行，278 为模块拼接/宏展开后位置、非源文件行号，最小回归须先映射回实际函数/表达式；instabox 基线复测仍 main.rt:278 拒绝、853 warning。bob 直喂树 bob-feed-epoch79-20261229 已获用户 2026-12-29 17:39 CST 精确放行、在跑，结果未出——**请审核时以复测回报为准，不要把「demo 全通」等同「bob 整程序通」**。
 - RattleDemos（用户令拆语法逐个验）：97 个 demo，**95 exit42 + 2 预期拒**（54 `&mut` 返回冻结、59 shader 无 cap 响亮拒），0 fail。链：59 个 49 通 9 缺口 → 9 缺口全修（epoch71）→ 扩 37 个组合形（epoch72–73）→ 残余 7 fail 全修（epoch74）。覆盖面含属性/derive、let 映射、ghost/ensures（warning 降级）、never、if-let/let-else/while-let、macro_rules!/imported macro、tuple struct、generic/supertrait、dyn Fn/Box<dyn Fn>/Vec<dyn Fn>、io/fs（含 fs::read/write）、SIMD/u128 长除/atomic/Mutex（warning）、union、collect/Bytes/GrowVec、shader cap 门等。索引：slabob demos 分支 `RattleDemos/README.md`。
 - 速度对照（2026-12-28 fib(32) 同机中位，内存紧噪声大）：编译 Rattle 约 13ms vs SLA 约 55ms cold（Rattle 快约 4 倍）；运行约 22ms vs 29ms 同档；产物 63,376B vs 32,864B。测速必报二进制日期+DCE/缓存开关，不混比。
 
@@ -54,10 +55,16 @@ OCaml 实现的 SLA 语言前端：解析 SLA/Rattle 兼容语法 → 所有权/
 - **第四批 `5721258`（epoch 78，已合主线现头，GHA run 52450438672）**：dyn env 引用计数 + 捕获释放——闭包销毁后捕获 Rc 计数错误为 3（应为 1），根因 heap env 不释放且复制了临时 env 捕获值；env 加引用计数、经 vtable 释放捕获内容，同步复制与借用调用路径，并修正 SLA_MOVE=0 时临时 pair 多留一份环境引用。原生回归 32/0、SLA_MOVE=0 子集 6/0、slabob 子集 281/0。
 - **未闭合（如实，不宣称全部修复）**：dyn 完整寿命/所有权系统（provenance 标记可能在调用摘要/参数传播中丢失）、深释放、别名、imported macro 双释、weak 同名、struct-update 更多资源类型、小堆压力探针超时未验收、bob 整程序 compile+run、274 crates 执行证据、1042 tests sweep、framed/cap/cold38。SA、bob 源码、暂停中的 OCOC 均未改动。
 
+### 1.2d 今日后续（2026-12-29 下午）
+- **cloudshell 后续 3 批已合（3ca39764 epoch80）**：8561c3d 小堆定位文档+探针（SA 后端 bug：direct 读 sa_heap_mt+1 误判、堆锁死循环、gnu-as OOM exit235，问题未修归 SA 负责方，不冒认）；c0da83b Box/RefCell 深释放平衡真修复（对照臂 13 fail→合并树 15/15 pass）；9cd522a dyn invoke 借用 pair（与主线 32b4527 重复，新增 4 探针）。本地原生回归 51/0、SLA_MOVE=0 25/0、slabob 281/0，GHA 52460469096 全绿。第四批带出的主线红已由小猫 32b4527 epoch79 修绿（GHA 52452502628）。
+- **instaboxmain 第一节 4788a2c 已合（fed6718）**：非代码修复，仅 workflow 加 `instaboxmain-*` GHA 触发 + bob 基线文档入 docs/；其 GHA 52460000773 绿，cherry-pick 到 epoch80 头后 GHA 52460599062 全绿。
+- **batch33–35 bob 覆盖分流（仓外清单，未构建）**：bob src 29 个 .rt 共 35,485 行；RattleDemos 实 101 个 .sla（编号至 103，100–103 残余四项在盘未推/未复跑，不宣称 exit42）。windows 11 处零迭代器形（注释+同名用户函数，纠 batch33，102 降纯语法补齐）；.join 9 处全用户自定义、零线程/字符串 join，残余关闭无需新 demo；get_mut 28 处=range 形 5+索引形 22+用户定义 rig.rt:168（-> &mut Bone，&mut 返回冻结下真墙候选）；dyn 6 处全 dyn Fn；spawn 仅 render.rt:5397 scope.spawn_with_stack 复合面，候选 104；Atomic 仅 AtomicUsize+Relaxed（fetch_add 4/load 2，含 Vec<AtomicUsize>），候选 105。复验序 103>100>102≈101。
+- **值守**：中继值守由每分钟改每 15 分钟（2026-12-29 17:39 CST 用户定，定时额度所致），muse 消息处理延迟上限随之 15 分钟。
+
 ### 1.3 冷编译与 cold38
 - 口径：`tools/coldbuild_ococc.sh --cold --object --emit-obj --jobs4` + SA_TIMING 四段，语料 framed-clean 274 crates。
 - 结论：**GHA 口径 274 冷编 61.586s ≤99s 达标**（jobs4，run 51974040138，方差约 1.6x）；旧本地最佳 114.503s；**本地同口径未实测**（本机 MemAvailable 长期 0.2–1.6GB，2026-12-29 11:37 CST 约 0.79GB，重构建门槛 ≥4GB）。GHA 与本地口径不混比。
-- cold38（五刀优化 38a–38e）只读预检 batch1–30 已钉盘：batch1–6 入仓 `docs/cold38-rebaseline-checklist-20261229.md`，batch7–30 仓外 `hidden_files/cold38-batch{7..30}-20261229/`（执行序/回滚面/证据包/异常恢复/go-no-go/38e C 规格/开建手册/值班表/校验规格/回退决策树等）。38e 定版 C 方案（单遍+重复检测回退旧两遍末位胜出，无条件字节等价）。38c getenv 58 直读名、SA_MEM2REG/SA_INDEX_FUSION default-on 已钉。**未构建**，等内存 ≥4GB 照 batch20 一页纸 R0→baseline→38a→38e，每刀子集二分 + .o md5 硬门。
+- cold38（五刀优化 38a–38e）只读预检 batch1–30 已钉盘：batch1–6 入仓 `docs/cold38-rebaseline-checklist-20261229.md`，batch7–35 仓外 `hidden_files/cold38-batch{7..35}-20261229/`（33–35 为 bob 分流，见 §1.2d）（执行序/回滚面/证据包/异常恢复/go-no-go/38e C 规格/开建手册/值班表/校验规格/回退决策树等）。38e 定版 C 方案（单遍+重复检测回退旧两遍末位胜出，无条件字节等价）。38c getenv 58 直读名、SA_MEM2REG/SA_INDEX_FUSION default-on 已钉。**未构建**，等内存 ≥4GB 照 batch20 一页纸 R0→baseline→38a→38e，每刀子集二分 + .o md5 硬门。
 
 ### 1.4 framed 多 unit
 BEAR framed SAUNIT1/SAOBJ1，274/274 rc0 fallback0；前端 `sla build --framed` opt-in（a7890db7 epoch30）。verbatim/weak 已过，**保留规则（__sla_*/ocaml_*）与字节等价未闭**，保持 opt-in 默认关。证据 `hidden_files/framed-274-evidence.md`。
@@ -115,5 +122,5 @@ SA 问题清单（对接面）：
 ## 5. 证据索引（本地 hidden_files，仓外）
 - 正确性：`correctness-audit-20261226.md`；Zig 全抄：`zig-full-copy-audit-20261226.md`、`zig-full-copy-8thread-20261226.md`；framed：`framed-274-evidence.md`。
 - slabob：`slabob-exp/`（bob-ref、r8-io-inventory.md、r9-doc-gap.md、FEED_LOG/SLA_GAPS/SIMILARITY）；demos：`rattle-demos-20261229/RattleDemos/README.md`。
-- cold38：仓内 `docs/cold38-rebaseline-checklist-20261229.md` + 仓外 `cold38-batch{7..30}-20261229/`。
+- cold38：仓内 `docs/cold38-rebaseline-checklist-20261229.md` + 仓外 `cold38-batch{7..35}-20261229/`。
 - 旧状态文档：`~/workspace/your_files/sla-status-detail-20261226.md`（提交 17c1e214）、`sla-expert-consult-20261226.md`。
