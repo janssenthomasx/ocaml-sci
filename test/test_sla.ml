@@ -12048,7 +12048,7 @@ let test_slabob_rattle () =
        let n = !*pf as u32; \
        let w: i32 = 40; \
        let neg = -w as i64; \
-       let z = !(0 as u32) as i32; \
+       let z = !(-2 as i32); \
        return s + n as i32 + z + (neg + 40) as i32; }"
     42;
   (* Plain SLA keeps the historical grouping: without
