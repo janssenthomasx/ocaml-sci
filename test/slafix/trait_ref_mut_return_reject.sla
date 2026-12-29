@@ -1,0 +1,5 @@
+@rattle_compat;
+struct Item { v: i32 }
+trait Piece { fn borrow(self) -> &mut Item; }
+impl Piece for &mut Item { fn borrow(self) -> &mut Item { self } }
+fn main() -> i32 { return 42; }

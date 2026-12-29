@@ -1,0 +1,11 @@
+@rattle_compat;
+struct __Audit__Item { v: i32 }
+trait Piece { fn put_to(&self) -> i32; }
+impl Piece for &__Audit__Item {
+    fn put_to(&self) -> i32 { self.v }
+}
+fn piece(e: &__Audit__Item) -> i32 { e.put_to() }
+fn main() -> i32 {
+    let e = __Audit__Item { v: 42 };
+    return piece(&e);
+}

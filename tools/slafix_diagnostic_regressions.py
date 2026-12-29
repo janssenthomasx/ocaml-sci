@@ -46,6 +46,17 @@ def main():
              "cannot assign to immutable binding 'x'", "cannot assign to immutable binding 'x'"),
             ("mut-return", "fn bad(x: &mut i32) -> &mut i32 { return x; } "
              "fn main() -> i32 { return 42; }", "&mut return values are frozen", "&mut return values are frozen"),
+            ("trait-ref", "struct Item { v: i32 } trait Piece { fn put_to(self) -> i32; } "
+             "impl Piece for &Item { fn put_to(self) -> i32 { self.v } } "
+             "fn piece(e: &Item) -> i32 { e.put_to() } "
+             "fn main() -> i32 { let e = Item { v: 42 }; return piece(&e); }", None, None),
+            ("trait-ref-readonly", "struct Item { v: i32 } trait Piece { fn put_to(self) -> i32; } "
+             "impl Piece for &mut Item { fn put_to(self) -> i32 { self.v = 42; self.v } } "
+             "fn piece(e: &Item) -> i32 { e.put_to() } fn main() -> i32 { return 42; }",
+             "has no method 'put_to'", "has no method 'put_to'"),
+            ("trait-ref-mut-return", "struct Item { v: i32 } trait Piece { fn borrow(self) -> &mut Item; } "
+             "impl Piece for &mut Item { fn borrow(self) -> &mut Item { self } } "
+             "fn main() -> i32 { return 42; }", "&mut return values are frozen", "&mut return values are frozen"),
         ]
         for case, body, native_error, compat_error in pairs:
             for mode, prefix, diagnostic in (("native", "", native_error),
@@ -68,6 +79,23 @@ def main():
                 print(f"{'PASS' if ok else 'FAIL'} {case}/{mode} {evidence}", flush=True)
                 if not ok:
                     print(result.stderr[-4000:], flush=True)
+        root.write_text("mod part; fn main() -> i32 { return part::run(); }\n", encoding="utf-8")
+        module.write_text(
+            "struct Item { v: i32 } trait Piece { fn put_to(&self) -> i32; } "
+            "impl Piece for &Item { fn put_to(&self) -> i32 { self.v } } "
+            "fn piece(e: &Item) -> i32 { e.put_to() } "
+            "pub fn run() -> i32 { let e = Item { v: 42 }; return piece(&e); }\n", encoding="utf-8")
+        output = directory / "module-ref"
+        result = subprocess.run([str(COMPILER), "build", str(root), "--cold", "-o", str(output)],
+                                capture_output=True, text=True, encoding="utf-8", timeout=30)
+        run = (subprocess.run([str(output)], capture_output=True, timeout=10)
+               if result.returncode == 0 else None)
+        total += 1
+        ok = run is not None and run.returncode == 42 and run.stdout == b"" and run.stderr == b""
+        failures += not ok
+        print(f"{'PASS' if ok else 'FAIL'} imported named-reference trait: native={run.returncode if run else None}")
+        if not ok:
+            print(result.stderr[-4000:])
     print(f"{total - failures} passed; {failures} failed")
     return int(failures != 0)
 

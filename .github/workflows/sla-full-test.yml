@@ -52,6 +52,10 @@ jobs:
           vec_clear_rc vec_clear_nested vec_truncate_rc vec_truncate_nested
           bob_strict_u128 u128_expression_home u128_typed_argument
           bob_str_borrow str_borrow_owned_reject
+          trait_ref_item trait_ref_io trait_ref_self trait_ref_mut
+          trait_ref_readonly_reject trait_ref_shadow_reject
+          trait_ref_match_shadow_reject trait_ref_ambiguous_reject
+          trait_ref_mut_return_reject
           dyn_drop_rc dyn_drop_nested dyn_drop_vec dyn_drop_fresh_arg
           dyn_drop_return dyn_drop_borrow_param
           deep_drop_box_param deep_drop_refcell_param deep_drop_box_vec

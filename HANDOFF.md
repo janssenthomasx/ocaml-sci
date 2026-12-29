@@ -86,3 +86,9 @@
 - cli.rt:94 缩减并修复：Rattle compat 显式 `&String` 传入 `&str`，只在 pstr 的只读 Ref 解包走已有借用pair ABI。native/按值String拒绝门和 &mut 冻结不放宽；cache epoch82。
 - 新2例默认/move0各2/0（epoch80 1/1），诊断成对门19/0，views59/0、slabob281/0；未修改bob已推进到 `cli.rt:99:5 __SlaIoError has no method 'put_to'`，仍exit1。
 - 本后续提交/push以git为准，不能使用第一批GHA绿灯替代epoch82验收。下一步查后续GHA，并小规模缩减io Error的Piece宏组合，SA与bob不改、proofs不查。
+
+## GPT 后续批 epoch83（最新）
+- epoch82 `545f7bc` GHA52511656657 completed/success，head已核对：native71/0、move0 45/0、link20/0、diagnostic19/0、test_sla全量1728/0/0、defcache774/0。此绿灯不覆盖epoch83。
+- 修复命名引用 builtin trait 模板名含 `__` 的目标解析，借用参数派发恢复 Ref/Mut_ref 形状；只读不升级可变，let/match shadow 元数据隔离及块退出恢复。无bob/SA改动，无冻结放宽。
+- 新9例默认/move0各9/0（epoch80 4/5），四正例实际执行，其余拒绝；跨模块与成对门diagnostic26/0、views59/0、slabob281/0、前批20例20/0、link20/0。cache83，GHA配置native80/move0 54。
+- bob越过cli.rt:99，最新首错cli.rt:124:10 `expected a string, but 's' has type Box<ptr>`，仍exit1。下一步小规模缩减Box<String>只读借用，并查本批GHA；全量仅GHA，其他未闭合清单保持。

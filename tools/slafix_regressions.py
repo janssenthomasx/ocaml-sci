@@ -78,6 +78,15 @@ CASES = {
     "u128_typed_argument": (None, "expected a struct/enum value"),
     "bob_str_borrow": (42, None),
     "str_borrow_owned_reject": (None, "ref argument passed to plain parameter"),
+    "trait_ref_item": (42, None),
+    "trait_ref_io": (42, None),
+    "trait_ref_self": (42, None),
+    "trait_ref_mut": (42, None),
+    "trait_ref_readonly_reject": (None, "has no method 'put_to'"),
+    "trait_ref_shadow_reject": (None, "has no method 'put_to'"),
+    "trait_ref_match_shadow_reject": (None, "has no method 'put_to'"),
+    "trait_ref_ambiguous_reject": (None, "is ambiguous between trait impls"),
+    "trait_ref_mut_return_reject": (None, "&mut return values are frozen"),
 }
 
 

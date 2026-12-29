@@ -1,0 +1,8 @@
+@rattle_compat;
+struct Item { v: i32 }
+trait Left { fn mark(self) -> i32; }
+trait Rght { fn mark(self) -> i32; }
+impl Left for &Item { fn mark(self) -> i32 { 1 } }
+impl Rght for &Item { fn mark(self) -> i32 { 42 } }
+fn piece(e: &Item) -> i32 { e.mark() }
+fn main() -> i32 { let e = Item { v: 42 }; return piece(&e); }

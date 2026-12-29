@@ -1771,7 +1771,20 @@ let bt_shapes_of_ty = function
   | Ref_ty (Struct_ty n | Enum_ty n) -> [ "Ref_" ^ n ]
   | Mut_ref_ty (Struct_ty n | Enum_ty n) ->
       [ "RefMut_" ^ n; "Ref_" ^ n ]
+  | Struct_ty n | Enum_ty n ->
+      (* Borrow parameters store their pointee in the body env;
+         owned places can also autoref to a readonly reference. *)
+      [ "Ref_" ^ n ]
   | _ -> []
+
+let bt_receiver_ty ctx (recv : expr) ty =
+  match recv.edesc, ty with
+  | Ident name, (Struct_ty _ | Enum_ty _) -> (
+      match List.assoc_opt name !(ctx.borrow_params) with
+      | Some true -> Mut_ref_ty ty
+      | Some false -> Ref_ty ty
+      | None -> ty)
+  | _ -> ty
 
 let bt_candidate ctx span recv_ty mname trait_filter =
   let shapes = bt_shapes_of_ty recv_ty in
@@ -3186,7 +3199,7 @@ and infer_method_ty ctx subst env e recv mname args =
                   "as_ptr"; "as_bytes"; "capacity"; "reserve";
                   "reserve_exact"; "try_reserve";
                   "try_reserve_exact" ]) -> (
-        match bt_candidate ctx e.espan ty mname None with
+        match bt_candidate ctx e.espan (bt_receiver_ty ctx recv ty) mname None with
         | Some f ->
             let subst_ref = ref [] in
             let all_args = recv :: args in
@@ -8389,6 +8402,8 @@ and bt_self_arg span (f : func_decl) recv recv_ty =
           { edesc = Ref recv; espan = span }
       | Ref_ty _, (Ref_ty _ | Mut_ref_ty _) -> recv
       | Ref_ty _, _ -> { edesc = Ref recv; espan = span }
+      | Mut_ref_ty _, Ref_ty _ ->
+          err span "cannot borrow a readonly receiver as &mut for this trait method"
       | Mut_ref_ty t, Mut_ref_ty _ when t = recv_ty ->
           { edesc = Ref_mut recv; espan = span }
       | Mut_ref_ty _, Mut_ref_ty _ -> recv
@@ -8489,6 +8504,7 @@ and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
                 "as_ptr"; "as_bytes"; "capacity"; "reserve";
                   "reserve_exact"; "try_reserve";
                   "try_reserve_exact" ]) -> (
+      let recv_ty = bt_receiver_ty ctx recv recv_ty in
       match bt_candidate ctx e.espan recv_ty mname trait_filter with
       | Some f ->
           let self_arg = bt_self_arg e.espan f recv recv_ty in
@@ -10300,11 +10316,25 @@ and rewrite_arm ctx subst env sty expected ?(scrut_shape = "...")
         (pat', arm_env ctx subst env sty { arm with pat = pat' })
     | PWildcard -> (arm.pat, arm_env ctx subst env sty arm)
   in
+  let saved_borrow_params = !(ctx.borrow_params) in
+  let rec shadowed = function
+    | names when names == env -> []
+    | (name, _) :: rest -> name :: shadowed rest
+    | [] -> []
+  in
+  let names = shadowed env' in
+  ctx.borrow_params :=
+    List.filter (fun (name, _) -> not (List.mem name names))
+      saved_borrow_params;
   let guard' =
     Option.map (rewrite_expr ctx subst env' ~expected:None) arm.guard
   in
-  { pat = pat'; guard = guard';
-    body = rewrite_block ctx subst env' ~expected arm.body }
+  let result =
+    { pat = pat'; guard = guard';
+      body = rewrite_block ctx subst env' ~expected arm.body }
+  in
+  ctx.borrow_params := saved_borrow_params;
+  result
 
 and rewrite_block ctx subst env ~expected (b : block) : block =
   (* Block-scoped [using] (BI): a [Using_stmt] registers
@@ -10314,6 +10344,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
   let saved_scopes = !(ctx.using_scopes) in
   let saved_closure_env = !(ctx.closure_env) in
   let saved_dyn_subst = !(ctx.dyn_subst) in
+  let saved_borrow_params = !(ctx.borrow_params) in
   (* slabob R5-D: [let mut x = None] payload inference from
      later assignments in this block (nested blocks and
      match/if arms included): [x = Some(v)], [x = <Option
@@ -10962,6 +10993,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
   ctx.using_scopes := saved_scopes;
   ctx.closure_env := saved_closure_env;
   ctx.dyn_subst := saved_dyn_subst;
+  ctx.borrow_params := saved_borrow_params;
   ctx.none_anns := saved_none_anns;
   ctx.gen_anns := saved_gen_anns;
   { stmts = List.rev stmts'; tail }
@@ -11341,6 +11373,9 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
                  | Some t -> t
                  | None -> Prim Sa_types.I32)))
       in
+      (* The initializer still sees the old parameter; the new
+         binding shadows its borrow metadata only afterwards. *)
+      ctx.borrow_params := List.remove_assoc name !(ctx.borrow_params);
       (mk
          (match orig with
           | Let_const _ -> Let_const (name, ann', value')
@@ -11822,13 +11857,42 @@ let make_ctx (prog : program) ~validate =
                      (String.length f.fname - 12)
                  in
                  let shape_opt =
+                   (* A named reference target may itself contain
+                      [__] (module mangling or an injected builtin).
+                      Recover that shape from the receiver signature,
+                      not from the first separator in its name. *)
+                   let named_shape =
+                     let rec named = function
+                       | Ref_ty t | Mut_ref_ty t -> named t
+                       | Struct_ty n | Enum_ty n -> Some n
+                       | _ -> None
+                     in
+                     match f.params with
+                     | (p : param) :: _ -> (
+                         match named p.pty with
+                         | Some n ->
+                             (* [&self] adds a signature layer, not
+                                a target-shape layer. The generated
+                                prefix identifies the impl target. *)
+                             List.find_opt
+                               (fun shape ->
+                                  String.length rest > String.length shape + 2
+                                  && String.sub rest 0 (String.length shape + 2)
+                                     = shape ^ "__")
+                               (List.map (fun pre -> pre ^ "_" ^ n)
+                                  [ "Ref"; "RefMut"; "RefRef"; "RefMutRef" ])
+                         | None -> None)
+                     | [] -> None
+                   in
                    let rec find i =
                      if i + 1 >= String.length rest then None
                      else if rest.[i] = '_' && rest.[i + 1] = '_'
                      then Some (String.sub rest 0 i)
                      else find (i + 1)
                    in
-                   find 0
+                   match named_shape with
+                   | Some _ as shape -> shape
+                   | None -> find 0
                  in
                  match shape_opt with
                  | Some shape ->

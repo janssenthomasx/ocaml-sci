@@ -102,3 +102,16 @@ fork 元数据使用权限受限的临时文件，避免父进程 wait、子进�
 - 两个新回归 epoch80 **1/1**，epoch82 默认及 `SLA_MOVE=0` 均 **2/0**；正例覆盖临时返回 String、重复借用后仍可读；负例按值 String 仍拒绝。新增两组成对门后 diagnostic 为 **19/0**；views **59/0/0**、slabob **281/0/0**。缓存升 epoch82 防旧失败/放行缓存干扰。
 - 未修改 bob 继续复测越过 cli.rt:94，目前首错 **`cli.rt:99:5: type '__SlaIoError' has no method 'put_to' in sla unit 7`**，exit1。当前不是整程序成功。原文上方 cli.rt:94 为第一批时点，以上更新优先。
 - GHA native runner 增至71例，moves-disabled45例；本增量单独提交/push 后仍需本分支 GHA，不把第一批绿灯冒充 epoch82 验收。
+
+### epoch82 最终验收
+
+`545f7bccd0c8736b7cdc620b40a46691a971dead` 的 [GHA52511656657](https://github.com/layola13/ocaml-sci/actions/runs/52511656657) **completed/success**。已核对 API head 和完整日志：native71/0、moves-disabled45/0、link20/0、diagnostic19/0、test_sla全量1728/0/0、defcache774/0。该结果不覆盖以下 epoch83 修改。
+
+## 后续批：命名引用 trait 派发（epoch83）
+
+- `impl Piece for &std::io::Error` 与用户 `impl Piece for &Item` 分别暴露两处前端缺口：模板名按首个 `__` 拆分截断 `__SlaIoError` 等类型名；借用参数 body env 只存 pointee，导致方法候选看不到 Ref 形状。
+- 模板收集由 receiver signature 提取命名类型，再核对生成名称的完整目标前缀；`&self` 的额外签名层不误作 impl 目标层。命名值允许只读 autoref；借用参数只在派发时恢复真实只读/可变层，避免全局改变 infer_ty。只读不升级可变；let 和 match shadow 清除旧借用元数据、块退出恢复。
+- 新增9例：4个真实原生执行（Item 参数/局部借用/值、I/O Error 宏内字符串输出、带双下划线类型的 `&self`、可变参数写回与 shadow 恢复）和5个拒绝门（readonly、let shadow、match shadow、trait ambiguity、冻结返回）。epoch80 对照 **4/5**，epoch83 默认和 `SLA_MOVE=0` 均 **9/0**。I/O 正例使用空文件名得到真实 ENOENT，不依赖外部文件或虚构 Error 值。
+- 成对 native/compat 门及跨模块 mangled 类型执行增至 **diagnostic26/0**；views59/0/0、slabob281/0/0、既有新增20例20/0、link20/0。全量仍只 GHA，native runner80例、moves-disabled54例。
+- 未修改 bob 再编译已经越过 cli.rt:99，目前首错 **`src/cli.rt:124:10: expected a string, but 's' has type Box<ptr>`**，exit1。最终epoch83编译器复测日志 `/tmp/opencode/sla-review-bob-epoch83.log`；`rig.rt:168 -> &mut Bone` 冻结冲突和其他未闭合项不变；SA、bob源码、proofs 均未动。
+- 本批单独提交/push 后需核对 epoch83 GHA；不能将 epoch82 绿灯替代本批验收。

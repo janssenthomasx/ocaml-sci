@@ -1,0 +1,25 @@
+@rattle_compat;
+trait Piece { fn put_to(self, out: &mut String); }
+impl Piece for &std::io::Error {
+    fn put_to(self, out: &mut String) {
+        if self.raw_os_error().unwrap() == 2 { out.push_str("missing"); }
+        else { out.push_str("wrong"); }
+    }
+}
+macro_rules! words {
+    ($piece:expr) => {{
+        let mut out = String::new();
+        ($piece).put_to(&mut out);
+        out
+    }};
+}
+fn format_error(e: &std::io::Error) -> String { words!(e) }
+fn main() -> i32 {
+    // Empty paths always fail with ENOENT; no external fixture is needed.
+    match std::fs::read("") {
+        Ok(_) => 1,
+        Err(e) => {
+            if str_eq(format_error(&e), "missing") { 42 } else { 2 }
+        }
+    }
+}
