@@ -826,6 +826,20 @@ let closure_sig_of_ty = function
       Some (ps, r)
   | _ -> None
 
+(* gapfix-c: [Box<dyn Fn(..) -> ..>] carries the same
+   signature one container deep.  Its storage type is
+   [Box<__SlaDynFn>] (the pair rides inline in the heap
+   block, [dyn_storage_ty] already maps it), construction
+   coerces the [Box::new] argument to the pair, a call
+   through the binding dispatches on [*f], and forwarding
+   it where a plain [dyn Fn] is expected dereferences the
+   box.  The environment home stays owned by the coercion
+   site's frame, exactly like an unboxed pair; the box
+   drop frees the block holding the pair words. *)
+let boxed_dyn_sig_of_ty = function
+  | Box_ty t -> closure_sig_of_ty t
+  | _ -> None
+
 let is_dyn_template (f : func_decl) =
   f.ftparams = []
   && (List.exists
@@ -4856,7 +4870,10 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
       (fun (name, ty, _) ->
          match closure_sig_of_ty ty with
          | Some s -> Some (name, s)
-         | None -> None)
+         | None -> (
+             match boxed_dyn_sig_of_ty ty with
+             | Some s -> Some (name, s)
+             | None -> None))
       captures
   in
   Queue.add (decl, capture_sigs) ctx.dyn_queue;
@@ -4964,7 +4981,15 @@ and dyn_coerce ctx subst env span sig_ ~rewrite (arg : expr) =
             b.cb_scope
       | _ -> (
           match List.assoc_opt name !(ctx.dyn_subst) with
-          | Some _ -> (a, sig_)
+          | Some _ ->
+              (* A [Box<dyn Fn>] binding forwards as the pair
+                 stored in its heap block: [*f].  An unboxed
+                 pair binding forwards as itself. *)
+              ( (match List.assoc_opt name env with
+                 | Some (Box_ty _) ->
+                     { edesc = Deref a; espan = span }
+                 | _ -> a),
+                sig_ )
           | None -> (
               match Hashtbl.find_opt ctx.fn_sigs name with
               | Some f when not (List.mem_assoc name env) ->
@@ -5003,6 +5028,20 @@ and dyn_coerce ctx subst env span sig_ ~rewrite (arg : expr) =
                         subset (computed function values are \
                         a recorded blocker)"
                        name))))
+  | Deref inner -> (
+      (* gapfix-c: [&*f] against a [&dyn Fn] parameter (the
+         deref-coercion wrap of a [Box<dyn Fn>] binding)
+         strips to [*f], which is the pair itself. *)
+      match inner.edesc with
+      | Ident name
+        when List.mem_assoc name !(ctx.dyn_subst) ->
+          (a, sig_)
+      | _ ->
+          err span
+            "dyn Fn argument is not a closure literal, \
+             let-bound closure, dyn Fn binding, or fn item in \
+             the slabob subset (computed function values are a \
+             recorded blocker)")
   | Field _ | Index _ ->
       (* A stored pair (struct/enum field, environment
          slot, Vec element) forwards as-is. *)
@@ -6151,10 +6190,23 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                   name (List.length sig_ps)
                   (List.length args));
            let invoke = dyn_invoke_name ctx e.espan sig_ in
+           (* gapfix-c: a [Box<dyn Fn>] binding holds the
+              pair inline in its heap block, so the invoke
+              wrapper takes [*name]; an unboxed binding is
+              the pair itself. *)
+           let pair_arg =
+             match List.assoc_opt name env with
+             | Some (Box_ty _) ->
+                 { edesc =
+                     Deref
+                       { edesc = Ident name; espan = e.espan };
+                   espan = e.espan }
+             | _ -> { edesc = Ident name; espan = e.espan }
+           in
            mk
              (Call
                 ( invoke,
-                  { edesc = Ident name; espan = e.espan }
+                  pair_arg
                   :: List.map2
                        (fun ty a ->
                           rewrite_expr ctx subst env
@@ -10722,9 +10774,9 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
         | Closure (params, body) -> Some (params, body)
         | _ -> None
       in
-      let dyn_let_sig =
+      let dyn_probe_ty =
         match ann' with
-        | Some t -> closure_sig_of_ty t
+        | Some _ -> None
         | None -> (
             match closure_lit with
             | Some _ -> None
@@ -10751,24 +10803,52 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
                 in
                 if not probe then None
                 else
-                  match
-                    try infer_ty ctx subst env value
-                    with _ -> None
-                  with
-                  | Some t -> closure_sig_of_ty t
-                  | None -> None))
+                  try infer_ty ctx subst env value
+                  with _ -> None))
+      in
+      let dyn_let_sig =
+        match ann' with
+        | Some t -> closure_sig_of_ty t
+        | None -> (
+            match dyn_probe_ty with
+            | Some t -> closure_sig_of_ty t
+            | None -> None)
+      in
+      (* gapfix-c: [let f: Box<dyn Fn(..)> = Box::new(|..| ..)]
+         (or an unannotated binding of a [Box<dyn Fn>]
+         producer value) binds the heap block holding the
+         pair; the emitted annotation is the storage type
+         [Box<__SlaDynFn>] and the body environment keeps
+         [Box<dyn Fn>] so calls dispatch on [*f]. *)
+      let dyn_boxed_sig =
+        match ann' with
+        | Some t -> boxed_dyn_sig_of_ty t
+        | None -> (
+            match dyn_probe_ty with
+            | Some t -> boxed_dyn_sig_of_ty t
+            | None -> None)
       in
       let dyn_resolved = ref None in
+      let dyn_boxed = ref false in
       let ann' =
-        match dyn_let_sig with
-        | Some _ ->
+        match (dyn_let_sig, dyn_boxed_sig, ann') with
+        | Some _, _, _ ->
             register_dyn_pair ctx s.sspan;
             Some dyn_pair_ty
-        | None -> ann'
+        | None, Some _, Some t ->
+            register_dyn_pair ctx s.sspan;
+            Some (dyn_storage_ty t)
+        | None, Some sig_, None ->
+            register_dyn_pair ctx s.sspan;
+            Some
+              (Box_ty
+                 (dyn_storage_ty
+                    (Closure_ty (fst sig_, snd sig_))))
+        | None, None, _ -> ann'
       in
       let value' =
-        match dyn_let_sig with
-        | Some sig_ ->
+        match (dyn_let_sig, dyn_boxed_sig) with
+        | Some sig_, _ ->
             let (v, sig') =
               dyn_coerce ctx subst env value.espan sig_
                 ~rewrite:
@@ -10777,7 +10857,19 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
             in
             dyn_resolved := Some sig';
             v
-        | None -> (
+        | None, Some sig_ ->
+            (* Rewrite against the source [Box<dyn Fn>]
+               annotation so [Box::new]'s argument coerces
+               to the pair; a forwarding/producer value
+               rewrites plainly at that type. *)
+            dyn_resolved := Some sig_;
+            dyn_boxed := true;
+            rewrite_expr ctx subst env
+              ~expected:
+                (Some
+                   (Box_ty (Closure_ty (fst sig_, snd sig_))))
+              value
+        | None, None -> (
         match (ann', value.edesc) with
         | _, Call ("__sla_uninit", _) ->
             (* slabob r9r: deferred [let cut;] assigned a
@@ -10951,6 +11043,8 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
              (name, None) :: !(ctx.closure_env));
       let ty =
         match !dyn_resolved with
+        | Some (ps, r) when !dyn_boxed ->
+            Box_ty (Closure_ty (ps, r))
         | Some (ps, r) -> Closure_ty (ps, r)
         | None -> (
             match ann' with
@@ -11189,7 +11283,21 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
              register_dyn_pair ctx f.fspan;
              { p with pty = dyn_pair_ty; pref = false;
                       pborrow = false; pmut = false }
-         | None -> p)
+         | None -> (
+             match
+               if p.pref then None
+               else boxed_dyn_sig_of_ty p.pty
+             with
+             | Some _ ->
+                 (* gapfix-c: [Box<dyn Fn>] parameter stores
+                    [Box<__SlaDynFn>]; the body environment
+                    keeps [Box<dyn Fn>] (resolved_params) so
+                    calls dispatch on [*f]. *)
+                 register_dyn_pair ctx f.fspan;
+                 { p with pty = dyn_storage_ty p.pty;
+                          pref = false; pborrow = false;
+                          pmut = false }
+             | None -> p))
       resolved_params
   in
   let ret_ty =
@@ -11197,19 +11305,33 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
     | Some _ ->
         register_dyn_pair ctx f.fspan;
         dyn_pair_ty
-    | None -> resolved_ret
+    | None -> (
+        match boxed_dyn_sig_of_ty resolved_ret with
+        | Some _ ->
+            register_dyn_pair ctx f.fspan;
+            dyn_storage_ty resolved_ret
+        | None -> resolved_ret)
   in
   let saved_ret = ctx.cur_ret in
   ctx.cur_ret <- ret_ty;
   let saved_dyn_ret = ctx.cur_dyn_ret in
-  ctx.cur_dyn_ret <- closure_sig_of_ty resolved_ret;
+  ctx.cur_dyn_ret <-
+    (match closure_sig_of_ty resolved_ret with
+     | Some _ as sig_ -> sig_
+     | None -> boxed_dyn_sig_of_ty resolved_ret);
   let saved_dyn_subst = !(ctx.dyn_subst) in
   ctx.dyn_subst :=
     List.filter_map
       (fun (p : param) ->
          match closure_sig_of_ty p.pty with
          | Some sig_ -> Some (p.pname, sig_)
-         | None -> None)
+         | None -> (
+             match
+               if p.pref then None
+               else boxed_dyn_sig_of_ty p.pty
+             with
+             | Some sig_ -> Some (p.pname, sig_)
+             | None -> None))
       resolved_params
     @ saved_dyn_subst;
   let saved_scopes = !(ctx.using_scopes) in

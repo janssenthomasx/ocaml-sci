@@ -10623,6 +10623,45 @@ let test_slabob_rattle () =
          r = apply(&g, 5) + inner(0) - 1000; } \
        return (r + 11) as i32; }"
     42;
+  (* gapfix-c (RattleDemos 41/56/57): a sub-64-bit [dyn Fn]
+     return leaked the non-ephemeral [call_indirect]
+     destination when the invoke wrapper's exit wrap
+     truncated it into a fresh register (i64 returns were
+     exempt as the returned register itself); and
+     [Box<dyn Fn>] binds the pair inline in its heap block
+     (storage [Box<__SlaDynFn>], call on [*f], box drop
+     frees the block), across let/parameter/return and
+     forwarding to a plain [dyn Fn] parameter. *)
+  expect_run "gapfix-c dyn Fn i32 return no leak exit42"
+    "@rattle_compat; \
+     fn apply(f: &dyn Fn(i32) -> i32, x: i32) -> i32 { f(x) } \
+     fn main() -> i32 { let k = 40; apply(&|x| x + k, 2) }"
+    42;
+  expect_run "gapfix-c impl Fn i32 return no leak exit42"
+    "@rattle_compat; \
+     fn make() -> impl Fn(i32) -> i32 { |x| x + 40 } \
+     fn main() -> i32 { let f = make(); f(2) }"
+    42;
+  expect_run "gapfix-c Box dyn Fn let param return exit42"
+    "@rattle_compat; \
+     fn apply(f: Box<dyn Fn(i32) -> i32>, x: i32) -> i32 { f(x) } \
+     fn make() -> Box<dyn Fn(i32) -> i32> { \
+       Box::new(|x| x + 40) } \
+     fn main() -> i32 { \
+       let k = 40; \
+       let f: Box<dyn Fn(i32) -> i32> = Box::new(|x| x + k); \
+       let g = make(); \
+       f(0) + apply(Box::new(|x| x + 1), 0) + g(0) - 39 }"
+    42;
+  expect_run "gapfix-c Box dyn Fn forward capture exit42"
+    "@rattle_compat; \
+     fn apply(f: &dyn Fn(i32) -> i32, x: i32) -> i32 { f(x) } \
+     fn go(f: Box<dyn Fn(i32) -> i32>) -> i32 { apply(&f, 2) } \
+     fn main() -> i32 { \
+       let k = 40; \
+       let f: Box<dyn Fn(i32) -> i32> = Box::new(|x| x + k); \
+       apply(&|x| f(x), 0) + go(Box::new(|x| x + k)) - 40 }"
+    42;
   expect_run "slabob generic method fail types exit42"
     "@rattle_compat; \
      struct P { bad: i64 } \

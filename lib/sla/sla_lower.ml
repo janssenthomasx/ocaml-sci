@@ -6985,6 +6985,24 @@ and refcell_clone ctx span (opnd : operand) (elem : ty) : string =
   if mat then emit ctx ("!" ^ (base));
   nb
 
+and box_clone ctx span (opnd : operand) (elem : ty) : string =
+  (* Clone-transfer a Box value, the [refcell_clone] shape:
+     a fresh block of the full payload size holding a deep
+     copy.  gapfix-c: the Box-parameter argument path used
+     to alloc 8 and copy one word regardless of payload,
+     silently truncating inline aggregate payloads
+     ([Box<P{a,b}>] read [b] past the block; a
+     [Box<dyn Fn>] pair lost its env word and segfaulted
+     on dispatch). *)
+  let (base, mat) = ptr_reg_of ctx opnd in
+  let nb = fresh_reg ctx in
+  emit ctx
+    ((nb) ^ " = alloc "
+     ^ string_of_int (box_payload_size ctx span elem));
+  clone_heap_payload ctx span nb base elem;
+  if mat then emit ctx ("!" ^ (base));
+  nb
+
 (* ---- Rc/Arc/Weak (BC line) ----
 
    One heap block per allocation: [strong:i64 @+0,
@@ -18919,38 +18937,18 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
   | Box_ty elem ->
       (* Box parameter (unit 21 S2a2): the alloc base travels
          as one ptr argument.  A plain by-value argument is
-         clone-transferred (fresh block, payload word copied)
-         so the source binding stays live, like a Vec
-         argument; a [^] borrow argument passes the base
-         itself. *)
+         clone-transferred (fresh block, deep payload copy
+         via [box_clone] -- a handle payload bumps its
+         count there, face3) so the source binding stays
+         live, like a Vec argument; a [^] borrow argument
+         passes the base itself. *)
       box_check_elem arg.espan elem;
       let (opnd, ty) = lower_expr ctx env ~expected:(Some p.pty) arg in
       if ty <> p.pty then
         err arg.espan
           ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name ty)) ^ ", expected " ^ ((ty_name p.pty)));
       if p.pborrow then [ operand_text opnd ]
-      else begin
-        let (base, mat) = ptr_reg_of ctx opnd in
-        let nb = fresh_reg ctx in
-        emit ctx ((nb) ^ " = alloc 8");
-        (match elem with
-         | Rc_ty (kind, _) ->
-             (* Face3: clone-transfer of a handle payload
-                bumps the count; the callee's box drop and
-                the caller's box drop each decrement once. *)
-             let w = fresh_reg ctx in
-             emit ctx ((w) ^ " = load " ^ (base) ^ "+0 as ptr");
-             if kind = Weak then rc_bump_weak ctx kind w
-             else rc_bump ctx kind w;
-             emit ctx ("store " ^ (nb) ^ "+0, " ^ (w) ^ " as ptr");
-             emit ctx ("^" ^ (w))
-         | _ ->
-             let w = fresh_reg ctx in
-             emit ctx ((w) ^ " = load " ^ (base) ^ "+0 as u64");
-             emit ctx ("store " ^ (nb) ^ "+0, " ^ (w) ^ " as u64"));
-        if mat then emit ctx ("!" ^ (base));
-        [ nb ]
-      end
+      else [ box_clone ctx arg.espan opnd elem ]
   | Rc_ty (kind, _) ->
       (* BC: by-value Rc/Arc/Weak moves a whole handle,
          bumps a field/index extract, transfers a temporary;
@@ -26870,7 +26868,28 @@ and lower_call ctx env ~expected (e : expr) name args =
           let r = fresh_reg ctx in
           emit ctx (r ^ " = " ^ call_text);
           drain_pending ctx;
-          (Reg r, wrapper.ret_ty)
+          (match wrapper.ret_ty with
+           | Prim
+               ( Sa_types.I8 | Sa_types.I16 | Sa_types.I32
+               | Sa_types.U8 | Sa_types.U16 | Sa_types.U32 as t ) ->
+               (* gapfix-c: a [call_indirect] destination binds
+                  non-ephemeral in the referee (unlike a plain
+                  call's scalar result), so it leaks unless it
+                  is the returned register itself.  The invoke
+                  wrapper's tail is this call, and for a
+                  sub-64-bit integer return the function-exit
+                  [wrap] truncates into a fresh register,
+                  orphaning [r] (MemoryLeak on every
+                  [dyn Fn(..) -> i32]-shaped signature; i64 /
+                  f64 / bool returns return [r] itself and
+                  were exempt).  Truncate-copy here and settle
+                  [r] with [!r]; the copy is an ephemeral op
+                  result, so the exit wrap may truncate it
+                  again safely. *)
+               let w = wrap ctx e.espan (Reg r) t in
+               emit ctx ("!" ^ r);
+               (w, wrapper.ret_ty)
+           | _ -> (Reg r, wrapper.ret_ty))
     in
     List.iter
       (fun (home, ty) -> release_at ctx home ty)
@@ -33317,16 +33336,12 @@ and lower_stmt ctx env (s : stmt) : env * bool =
              | Field _ ->
                  (* Clone on extract (unit 19): the field place
                     stays live, so the binding takes a fresh
-                    block holding a copy of the payload word. *)
-                 let (base, mat) = ptr_reg_of ctx opnd in
-                 let nb = fresh_reg ctx in
-                 emit ctx ((nb) ^ " = alloc 8");
-                 let w = fresh_reg ctx in
-                 emit ctx
-                   ((w) ^ " = load " ^ (base) ^ "+0 as u64");
-                 emit ctx ("store " ^ (nb) ^ "+0, " ^ (w) ^ " as u64");
-                 if mat then emit ctx ("!" ^ (base));
-                 nb
+                    block holding a deep copy of the payload
+                    ([box_clone]; gapfix-c: the old alloc-8
+                    word copy truncated inline aggregate
+                    payloads, e.g. a captured [Box<dyn Fn>]
+                    pair lost its env word). *)
+                 box_clone ctx s.sspan opnd elem
              | Index _ ->
                  (* slabob r9q: a let from a container slot
                     ([let m = coll[i]], the for-binder over
