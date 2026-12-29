@@ -38836,6 +38836,45 @@ let lower_program (prog : program) : string =
                 sh.shname)
        | _ -> ())
     prog.decls;
+  (* BEAR caliber, registration-only shape: a file that
+     registers [@sublanguage shader;] but declares no
+     [shader] block still runs shader execution through
+     its extern entries, so an extern prototype holding
+     no capability token at all (unannotated, or
+     [@capability(none)]) is a loud refusal here, never a
+     silently stubbed call.  Runs after the [Shader] loop
+     above so shader-declaration diagnostics keep their
+     priority; an extern annotated with a capability
+     (gpu/fs/net) is left to the cap contract, and files
+     without the shader registration are untouched. *)
+  if
+    List.exists
+      (function
+        | Sublanguage_reg ("shader", _) -> true
+        | _ -> false)
+      prog.decls
+  then
+    List.iter
+      (fun d ->
+         match d with
+         | Func f
+           when f.is_proto
+                && (match f.fcaps with
+                    | None | Some [] -> true
+                    | Some _ -> false) ->
+             err f.fspan
+               (Printf.sprintf
+                  "extern entry `%s` in a @sublanguage shader \
+                   file holds no capability token: shader \
+                   execution runs via extern+cap token and \
+                   no cap is a loud refusal in the slabob \
+                   subset (BEAR caliber; declare \
+                   @capability(gpu) on the extern gpu \
+                   entry, a GPU handle is never a raw ptr; \
+                   refusing to stub the call silently)"
+                  f.fname)
+         | _ -> ())
+      prog.decls;
   build_consts ctx prog;
   List.iter
     (fun d ->
