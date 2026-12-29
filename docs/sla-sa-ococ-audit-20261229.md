@@ -43,6 +43,7 @@ framed 多 unit：274/274 rc0 fallback0，前端 `sla build --framed` opt-in（a
 - parse 27/27=100%；lowering 逐墙推进，2026-12-28 23:27 CST 首错 `main.rt:278:1 expected struct/enum value`、warning 852，整程序 compile+run 冒烟未达。
 - **278 定位（独立审核修正）**：slabob `src/main.rt` 仅 114 行。原先把模块局部 span 用入口文件名打印；本次保留原始 token 的模块来源后，未改动基线 `68960398` 显示为 **`src/conv.rt:278:1` 的 `strict!(usize, u64, u32, u8, i64, i32, u128)` 宏调用**。仍需缩减展开后失败表达式；尚非完整宏展开回溯。
 - **本分支继续修复**：已缩减并修复该宏的 u128 算术返回 home 与 `self.plus(1)` 实参物化，未改 bob 复测已越过 conv 墙；当前首错为 `src/cli.rt:94:43 ref argument passed to plain parameter 'w'`，exit1。整程序仍未通过，详见独立审核报告。
+- **后续 epoch82**：compat `&String` 到 `&str` 的只读借用 ABI 已修复，保留 native/按值String拒绝门，bob 首错推进到 `src/cli.rt:99:5 __SlaIoError has no method 'put_to'`。第一批 `3ad4932` GHA52510712443 全量绿；这不覆盖随后 epoch82 修改。
 - bob 直喂树 bob-feed-epoch79-20261229 已获用户 2026-12-29 17:39 CST 精确放行、在跑，结果未出——**不要把「demo 全通」等同「bob 整程序通」**，以复测回报为准。
 - .pipe 文件（304 个）未纳入编译面，渲染管线语义未验。
 - 27 模块不等于 29 个 `.rt` 文件；35,667 与 §2.3 的 35,485 行尚缺相同提交/目录/计数脚本的核对，保留为不同来源快照，不合并成单一统计。

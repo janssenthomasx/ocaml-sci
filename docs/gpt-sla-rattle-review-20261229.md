@@ -93,3 +93,12 @@ fork 元数据使用权限受限的临时文件，避免父进程 wait、子进�
 - **S-7**：slabob 分叉收敛是需用户裁定的仓库操作，未合并/改主线/强推。
 
 下一批先小规模缩减 cli 墙与 imported macro 资源组合；必须保持冻结和零改动边界。另请 SA 负责方处理后端反例，再由 SLA 原生执行复验。
+
+## 后续批：cli 显式字符串借用（epoch82）
+
+- 第一批 `3ad4932e2ad3da758e09df5d3ab132e368a8a796` 已提交推送，[GHA 52510712443](https://github.com/layola13/ocaml-sci/actions/runs/52510712443) **completed/success**：native 69/0、moves-disabled 43/0、link20/0、diagnostic15/0、**test_sla full 1728/0/0、defcache 774/0**。这些只证明第一批，不覆盖随后修改。
+- cli.rt:94 缩减为 `which(&copy("hello"), "hello")`。`&str` 规范化为只借用的 `(ptr,len)` 参数，不是 pref slot，原入口误按 plain 参数拒绝显式 `&String`。
+- `lower_arg` 只在 Rattle compat 且参数标记 `pstr` 时解开只读 Ref，复用字符串借用 ABI；不解开 Ref_mut，不影响 native、不放宽按值 String 和非字符串参数，更不改变 `&mut` 返回冻结。
+- 两个新回归 epoch80 **1/1**，epoch82 默认及 `SLA_MOVE=0` 均 **2/0**；正例覆盖临时返回 String、重复借用后仍可读；负例按值 String 仍拒绝。新增两组成对门后 diagnostic 为 **19/0**；views **59/0/0**、slabob **281/0/0**。缓存升 epoch82 防旧失败/放行缓存干扰。
+- 未修改 bob 继续复测越过 cli.rt:94，目前首错 **`cli.rt:99:5: type '__SlaIoError' has no method 'put_to' in sla unit 7`**，exit1。当前不是整程序成功。原文上方 cli.rt:94 为第一批时点，以上更新优先。
+- GHA native runner 增至71例，moves-disabled45例；本增量单独提交/push 后仍需本分支 GHA，不把第一批绿灯冒充 epoch82 验收。

@@ -76,6 +76,8 @@ CASES = {
     "bob_strict_u128": (42, None),
     "u128_expression_home": (42, None),
     "u128_typed_argument": (None, "expected a struct/enum value"),
+    "bob_str_borrow": (42, None),
+    "str_borrow_owned_reject": (None, "ref argument passed to plain parameter"),
 }
 
 

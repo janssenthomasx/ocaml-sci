@@ -80,3 +80,9 @@
 - bob 基线 `689603988d84789473f795b675bbe93106859ee0` 的真实 conv.rt:278 strict 宏墙已越过，当前首错 `cli.rt:94:43 ref argument passed to plain parameter 'w'`，exit1；bob git status 干净。`rig.rt:168 -> &mut Bone` 为冻结＋零改动真冲突，不能偷偷放宽。
 - 详细证据与逐项未闭合清单 `docs/gpt-sla-rattle-review-20261229.md`；原审核文档仅纠正过强结论和错位引用。全量仍仅本分支 GHA `sla-full-test`，绿灯前不宣称本批全量验收。
 - 未闭合：完整 dyn/alias/drop/macro、cli 墙及 bob 编译运行、274执行/1042sweep、真实原子/线程与 framed。SA 小堆和 cold38 禁改阻塞；OCOC暂停，不查 proofs，不动主线、不强推。
+
+## GPT 后续批 epoch82（最新）
+- 第一批 `3ad4932` 已推送，远程 SHA 一致，GHA52510712443 completed/success：native69/0、moves-disabled43/0、link20/0、diagnostic15/0、test_sla全量1728/0/0、defcache774/0。全量仅GHA，未本地运行。
+- cli.rt:94 缩减并修复：Rattle compat 显式 `&String` 传入 `&str`，只在 pstr 的只读 Ref 解包走已有借用pair ABI。native/按值String拒绝门和 &mut 冻结不放宽；cache epoch82。
+- 新2例默认/move0各2/0（epoch80 1/1），诊断成对门19/0，views59/0、slabob281/0；未修改bob已推进到 `cli.rt:99:5 __SlaIoError has no method 'put_to'`，仍exit1。
+- 本后续提交/push以git为准，不能使用第一批GHA绿灯替代epoch82验收。下一步查后续GHA，并小规模缩减io Error的Piece宏组合，SA与bob不改、proofs不查。

@@ -27,6 +27,12 @@ def main():
         # Same bodies, only the directive differs. Test gates in both
         # directions, plus boundaries that compatibility must not relax.
         pairs = [
+            ("str-borrow", "fn take(w: &str) -> i32 { if str_eq(w, \"hello\") { 42 } else { 1 } } "
+             "fn main() -> i32 { let s = \"hello\"; return take(&s); }",
+             "ref argument passed to plain parameter", None),
+            ("str-owned-borrow", "fn take(w: String) -> i32 { return 42; } "
+             "fn main() -> i32 { let s = \"hello\"; return take(&s); }",
+             "ref argument passed to plain parameter", "ref argument passed to plain parameter"),
             ("smoke", "fn main() -> i32 { let x = 42; return x; }", None, None),
             ("clear", "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); "
              "v.push(1); v.clear(); if v.len() != 0 { return 1; } "

@@ -19069,6 +19069,16 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
      | Some place -> check_place_read ctx arg.espan place
      | None -> ());
   let p = norm_param p in
+  let arg =
+    match arg.edesc with
+    | Ref inner when Sla_error.is_rattle_compat () && p.pstr ->
+        (* [&str] is normalised to a borrowed (ptr,len) ABI, not a
+           pref slot. Rattle's explicit [&String] spelling borrows
+           those bytes too; it must not hit the plain-value ref veto.
+           Owned String and all non-string parameters keep that veto. *)
+        inner
+    | _ -> arg
+  in
   (* Ref arguments | Ref_mut arguments (unit 21 slice S2): a [&] parameter takes a
      [&place] argument, or a [&] parameter of the current
      function passed onward (its slot pointer travels
