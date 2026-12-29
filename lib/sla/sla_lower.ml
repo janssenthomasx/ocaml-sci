@@ -36895,13 +36895,14 @@ let slabob_self_assoc_rewrite (prog : program) : program =
      same test [Sla_async.validate_supertraits] uses for
      required methods (an empty-bodied [fn b(&self) {}]
      default stays indistinguishable from a prototype and
-     remains a loud missing-method error).  Generic-trait
-     defaults whose signature carries the trait parameters
-     are not inherited: the impl's trait arguments are not
-     recorded on [impl_decl], so the parameters cannot be
-     substituted here and a free parameter could silently
-     misbind in mono; those stay loud as before. *)
+     remains a loud missing-method error).  Work-a 60/66: generic-trait defaults are inherited
+     too -- the parser records trait parameter names
+     ([__slabob_trait_params] marker) and each impl's trait
+     arguments ([__slabob_trait_<T>____args] marker), and
+     inheritance substitutes parameters with arguments
+     (arity mismatch is loud, never a silent misbind). *)
   let trait_method_defaults = Hashtbl.create 8 in
+  let trait_params_tbl = Hashtbl.create 8 in
   let assoc_bindings = Hashtbl.create 8 in
   let trait_names = ref [] in
   List.iter
@@ -36909,9 +36910,11 @@ let slabob_self_assoc_rewrite (prog : program) : program =
       | Impl im when is_trait_marker im.itype ->
           let tname = trait_name_of_marker im.itype in
           trait_names := tname :: !trait_names;
-          let generic_trait =
-            starts_with im.itype "__SlabobTrait_"
-          in
+          List.iter
+            (fun ((m : func_decl), _) ->
+               if m.fname = "__slabob_trait_params" then
+                 Hashtbl.replace trait_params_tbl tname m.ftparams)
+            im.imethods;
           List.iter
             (fun ((m : func_decl), has_self) ->
                match assoc_kind m.fname with
@@ -36929,7 +36932,6 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                    if
                      (not (starts_with m.fname "__"))
                      && (m.body.stmts <> [] || m.body.tail <> None)
-                     && not (generic_trait && m.ftparams <> [])
                    then
                      Hashtbl.replace trait_method_defaults
                        (tname, m.fname) (m, has_self))
@@ -37164,7 +37166,12 @@ let slabob_self_assoc_rewrite (prog : program) : program =
     | Impl im ->
         List.exists
           (fun ((m : func_decl), has_self) ->
-             assoc_kind m.fname <> None || func_needs m
+             m.fname = "__slabob_trait_params"
+             || (starts_with m.fname "__slabob_trait_"
+                 && String.length m.fname > 7
+                 && String.sub m.fname
+                      (String.length m.fname - 7) 7 = "___args")
+             || assoc_kind m.fname <> None || func_needs m
              || (slabob_prim_of_name im.itype <> None
                  && has_self <> Self_copy && has_self <> No_self))
           im.imethods
@@ -37197,6 +37204,10 @@ let slabob_self_assoc_rewrite (prog : program) : program =
   else begin
     (* Substitution context: the impl target (name + type)
        and the associated bindings in scope for this impl. *)
+    (* work-a 60/66: trait-parameter substitution for an
+       inherited generic-trait default body, set only while
+       that body is rewritten below. *)
+    let var_subst = ref [] in
     let rec subst_ty ~span ~self_name ~self_ty ~assoc fuel ty =
       if fuel <= 0 then
         err span
@@ -37259,7 +37270,13 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                         impl binds [type %s = T;] for %s)"
                        target aname aname target)
                 else ty)
-      | Ty_var _ | Prim _ | Raw_ptr | Struct_ty _ | Enum_ty _
+      | Ty_var n -> (
+          match List.assoc_opt n !var_subst with
+          | Some bound ->
+              subst_ty ~span ~self_name ~self_ty ~assoc
+                (fuel - 1) bound
+          | None -> ty)
+      | Prim _ | Raw_ptr | Struct_ty _ | Enum_ty _
       | Map_ty _ | Set_ty _ -> ty
       | Array_ty (t, n) ->
           Array_ty
@@ -37607,7 +37624,8 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                      imethods =
                        List.filter
                          (fun ((m : func_decl), _) ->
-                            assoc_kind m.fname = None)
+                            assoc_kind m.fname = None
+                            && m.fname <> "__slabob_trait_params")
                          im.imethods }
              | Impl im ->
                  let self_name = Some im.itype in
@@ -37676,6 +37694,47 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                     applied like a written impl method; the
                     primitive-target receiver rule matches
                     the written-method path below. *)
+                 let (impl_tparams, trait_args) =
+                   match
+                     List.find_opt
+                       (fun ((m : func_decl), _) ->
+                          starts_with m.fname "__slabob_trait_"
+                          && String.length m.fname > 7
+                          && String.sub m.fname
+                               (String.length m.fname - 7) 7
+                             = "___args")
+                       im.imethods
+                   with
+                   | Some (m, _) ->
+                       ( m.ftparams,
+                         List.map (fun (pp : param) -> pp.pty)
+                           m.params )
+                   | None -> ([], [])
+                 in
+                 let trait_params =
+                   match tname with
+                   | Some t -> (
+                       match
+                         Hashtbl.find_opt trait_params_tbl t
+                       with
+                       | Some ps -> ps
+                       | None -> [])
+                   | None -> []
+                 in
+                 if
+                   trait_params <> []
+                   && trait_args <> []
+                   && List.length trait_params
+                      <> List.length trait_args
+                 then
+                   err im.ispan
+                     (Printf.sprintf
+                        "impl of trait '%s' supplies %d trait \
+                         argument(s) for %d trait parameter(s) \
+                         in the slabob subset"
+                        (Option.value tname ~default:"?")
+                        (List.length trait_args)
+                        (List.length trait_params));
                  let inherited_methods =
                    List.map
                      (fun (encoded, (m : func_decl), has_self) ->
@@ -37697,14 +37756,47 @@ let slabob_self_assoc_rewrite (prog : program) : program =
                             | other -> other
                           else has_self
                         in
-                        ( func ~self_name ~self_ty ~assoc
-                            { m with fname = encoded },
-                          has_self ))
+                        var_subst :=
+                          if List.length trait_params
+                             = List.length trait_args
+                          then
+                            List.filter
+                              (fun (n, bound) ->
+                                 bound <> Ty_var n)
+                              (List.combine trait_params
+                                 trait_args)
+                          else [];
+                        let inherited =
+                          func ~self_name ~self_ty ~assoc
+                            { m with
+                              fname = encoded;
+                              ftparams =
+                                impl_tparams
+                                @ List.filter
+                                    (fun tp ->
+                                       not
+                                         (List.mem tp
+                                            trait_params)
+                                       && not
+                                            (List.mem tp
+                                               impl_tparams))
+                                    m.ftparams }
+                        in
+                        var_subst := [];
+                        (inherited, has_self))
                      (missing_default_methods im)
                  in
                  let methods =
                    List.filter_map
                      (fun ((m : func_decl), has_self) ->
+                        if
+                          starts_with m.fname "__slabob_trait_"
+                          && String.length m.fname > 7
+                          && String.sub m.fname
+                               (String.length m.fname - 7) 7
+                             = "___args"
+                        then None
+                        else
                         match assoc_kind m.fname with
                         | Some (`Type, _) -> None
                         | Some (`Const, aname) ->

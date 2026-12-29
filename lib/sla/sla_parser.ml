@@ -7038,6 +7038,34 @@ let parse_impl_decl st =
   ignore (accept_sym st Sla_lexer.Semicolon);
   let methods =
     match trait_name with
+    | Some t when generic_trait_impl ->
+        (* work-a 60/66: record the impl's trait arguments
+           ([impl Wrap<i32> for W]) on a marker method, params
+           carrying the argument types and [ftparams] the
+           impl parameters.  [impl_decl] has no trait-args
+           field, and the lowering needs the arguments to
+           substitute the trait parameters into inherited
+           default method bodies; the marker also registers
+           an empty generic impl ([impl B<i32> for S {}]).
+           [Sla_lower.slabob_self_assoc_rewrite] strips it. *)
+        ( { fname = "__slabob_trait_" ^ t ^ "____args";
+            ftparams = impl_tparams;
+            params =
+              List.mapi
+                (fun i ty ->
+                   { pname = Printf.sprintf "__a%d" i; pty = ty;
+                     pborrow = false; pref = false; pmut = false;
+                     pstr = false })
+                trait_args;
+            ret_ty = Prim Sa_types.Void;
+            ret_borrow_origin = None;
+            body = { stmts = []; tail = None };
+            is_extern = false; is_proto = true; is_variadic = false;
+            va_name = None; fcaps = None; ffails = None;
+            is_async = false; fpub = false; fno_mangle = false;
+            fspan = sp },
+          No_self )
+        :: List.rev !methods
     | Some t when not generic_trait_impl ->
         (* Marker so an empty trait impl still registers
            (and is rejected when the trait is undeclared). *)
@@ -7172,7 +7200,23 @@ let parse_trait_decl st =
   st.tparams <- saved_tparams;
   ignore (accept_sym st Sla_lexer.Semicolon);
   let super_markers =
-    List.map
+    (* work-a 60/66: a generic trait records its parameter
+       names on a marker method ([ftparams]), so the lowering
+       can zip them with an impl's trait arguments when
+       inheriting default bodies.  Stripped by
+       [Sla_lower.slabob_self_assoc_rewrite]. *)
+    (if tparams = [] then []
+     else
+       [ ( { fname = "__slabob_trait_params"; ftparams = tparams;
+             params = []; ret_ty = Prim Sa_types.Void;
+             ret_borrow_origin = None;
+             body = { stmts = []; tail = None };
+             is_extern = false; is_proto = true;
+             is_variadic = false; va_name = None; fcaps = None;
+             ffails = None; is_async = false; fpub = false;
+             fno_mangle = false; fspan = sp },
+           No_self ) ])
+    @ List.map
       (fun super_name ->
          ( { fname = "__bt_super_" ^ super_name; ftparams = [];
              params = []; ret_ty = Prim Sa_types.Void;
