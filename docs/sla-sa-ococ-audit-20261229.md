@@ -36,6 +36,16 @@ OCaml 实现的 SLA 语言前端：解析 SLA/Rattle 兼容语法 → 所有权/
 - RattleDemos（用户令拆语法逐个验）：97 个 demo，**95 exit42 + 2 预期拒**（54 `&mut` 返回冻结、59 shader 无 cap 响亮拒），0 fail。链：59 个 49 通 9 缺口 → 9 缺口全修（epoch71）→ 扩 37 个组合形（epoch72–73）→ 残余 7 fail 全修（epoch74）。覆盖面含属性/derive、let 映射、ghost/ensures（warning 降级）、never、if-let/let-else/while-let、macro_rules!/imported macro、tuple struct、generic/supertrait、dyn Fn/Box<dyn Fn>/Vec<dyn Fn>、io/fs（含 fs::read/write）、SIMD/u128 长除/atomic/Mutex（warning）、union、collect/Bytes/GrowVec、shader cap 门等。索引：slabob demos 分支 `RattleDemos/README.md`。
 - 速度对照（2026-12-28 fib(32) 同机中位，内存紧噪声大）：编译 Rattle 约 13ms vs SLA 约 55ms cold（Rattle 快约 4 倍）；运行约 22ms vs 29ms 同档；产物 63,376B vs 32,864B。测速必报二进制日期+DCE/缓存开关，不混比。
 
+### 1.2b bob / Rattle 说明与问题（给审核者）
+- **Rattle 是什么**：Rust 形语法、带形式证明面（ensures/requires/ghost/total 等）的语言；bob 是其真实工程样本（3D 建模/渲染引擎，35,667 行 .rt、304 个 .pipe、27 模块，fn 1550、let 7168 其中 let mut 2119、pub 912、use 207、Vec 1133、Option/Result/? 145+）。与 SLA 骨架基本一样（用户判断，相似度报告 slabob `docs/SIMILARITY.md`），差异主要在：bob let 默认不可变（SLA 默认可变，兼容映射内建）、属性密度高（inline(never) 976、derive(Drop) 约 76）、证明标记遍布、&mut 返回仅约 10 处。
+- **为什么拿 bob 做验证场**：真实大工程压语法/语义面，比自造 demo 更能暴露组合形缺口；验收只到编译+运行，不查证明（用户令「禁止查证明」），证明面只解析+warning 降级、绝不静默吞。
+- **bob/Rattle 侧问题清单**：
+  - B-1 证明面降级风险：ensures/ghost/total 降级后运行时无保证，warning 852 条（整程序时点口径）是否足以让使用者知情、会不会淹没真警告，待审。
+  - B-2 oracle 可信度：Rattle 预编译为 research preview 未安全审计，只喂可信输入隔离运行；oracle 无 std（Vec/Option/String 小 demo 无法差分），差分覆盖有盲区。
+  - B-3 语义映射风险：let mut/let 映射、生命周期省略、dyn Fn (fn,env) pair、atomic 标量降级、thread 串行降级均为兼容降级，与 Rattle 原语义不等价处靠 warning 明示，待审清单是否完整。
+  - B-4 整程序未通：demo 全通≠bob 通，首错链与 warning 数见 1.2；.pipe 文件（304 个）未纳入编译面，渲染管线语义未验。
+  - B-5 速度差距：编译约慢 Rattle 4 倍（fib32 口径），大工程冷编差距待 bob 整程序通后实测，勿用小 demo 外推。
+
 ### 1.3 冷编译与 cold38
 - 口径：`tools/coldbuild_ococc.sh --cold --object --emit-obj --jobs4` + SA_TIMING 四段，语料 framed-clean 274 crates。
 - 结论：**GHA 口径 274 冷编 61.586s ≤99s 达标**（jobs4，run 51974040138，方差约 1.6x）；旧本地最佳 114.503s；**本地同口径未实测**（本机 MemAvailable 长期 0.2–1.6GB，2026-12-29 11:37 CST 约 0.79GB，重构建门槛 ≥4GB）。GHA 与本地口径不混比。
