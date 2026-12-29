@@ -6758,6 +6758,18 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                    args ))
       | "String", "from", [ x ] ->
           rewrite_expr ctx subst env ~expected:(Some (Prim Sa_types.Ptr)) x
+      | ("std::fs" | "fs"), ("read" | "read_to_string" as member),
+        [ path ]
+        when Sla_error.is_rattle_compat () ->
+          (* work-a 61/65: [std::fs::read]/[read_to_string]
+             over the generated io runtime (see sla_async
+             [rw_assoc], which normally rewrites it first;
+             this arm covers programs that reach mono with
+             the qualified form intact). *)
+          mk
+            (Call
+               ( "__sla_fs_" ^ member,
+                 [ rewrite_expr ctx subst env ~expected:None path ] ))
       | ("std::fs" | "fs"), "write", [ path; contents ]
         when Sla_error.is_rattle_compat () ->
           (* gapfix-a: [std::fs::write] free function over

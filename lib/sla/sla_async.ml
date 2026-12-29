@@ -3521,10 +3521,8 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
          [OpenOptions::open]).  [contents] is Rust
          [AsRef<[u8]>]: a string value goes through
          [.as_bytes()], byte buffers pass as written.
-         [fs::read] is deliberately not modelled here: the
-         native read path returns empty today (pre-existing,
-         [OpenOptions] read included), so it stays a loud
-         compile error instead of a silent empty read. *)
+         [fs::read]/[read_to_string] are modelled below
+         (work-a 61/65) over the same runtime. *)
       match args with
       | [ path; contents ] ->
           let contents =
@@ -3551,6 +3549,33 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
           err span
             "std::fs::write takes a path and contents in \
              the slabob subset")
+  | (("std::fs" | "fs"), ("read" | "read_to_string" as member))
+    when Sla_error.is_rattle_compat () -> (
+      (* work-a 61/65: [std::fs::read] / [read_to_string]
+         free functions over the generated io runtime
+         (real open-read + read_to_end via sa_fd_read;
+         errors carry errno/kind, a missing file is
+         Err(NotFound), never a silent empty read;
+         invalid UTF-8 in read_to_string is
+         Err(InvalidData)). *)
+      match args with
+      | [ path ] ->
+          let (pre, path', _) = rw path in
+          ( pre,
+            expr ~span
+              (Call ("__sla_fs_" ^ member, [ path' ])),
+            VOther
+              (Generic_ty
+                 ( "Result",
+                   [ (if member = "read" then
+                        Vec_ty (Prim Sa_types.U8)
+                      else Prim Sa_types.Ptr);
+                     Struct_ty "__SlaIoError" ] )) )
+      | _ ->
+          err span
+            (Printf.sprintf
+               "std::fs::%s takes a path in the slabob subset"
+               member))
   | (("std::env" | "env"), "args")
     when Sla_error.is_rattle_compat () -> (
       (* slabob r8c-b: [std::env::args()] materialises the
@@ -8069,7 +8094,15 @@ fn __sla_io_read_to_end(fd: i64, buf: &mut Vec<u8>) -> Result<u64, __SlaIoError>
             sa_fd_read(fd as i32, chunk.as_ptr(), 8192)
         };
         if n > 0 {
-            buf.extend_from_slice(&chunk[..n as usize]);
+            // work-a 61: byte-push loop, not the slice
+            // form of extend_from_slice, which silently
+            // reads garbage today (recorded residual);
+            // that made read_to_end return empty.
+            let j: u64 = 0;
+            while j < n as u64 {
+                buf.push(chunk[j as usize]);
+                j = j + 1;
+            }
         } else if n == 0 {
             done = true;
         } else {
@@ -8275,6 +8308,32 @@ fn __sla_fs_write(path: &str, contents: &[u8])
         Err(e) => return Err(e),
     };
     return f.write_all(contents);
+}
+fn __sla_fs_read(path: &str)
+    -> Result<Vec<u8>, __SlaIoError> {
+    let f = match __SlaIoOpenOptions::new().read(true)
+        .open(path) {
+        Ok(f) => f,
+        Err(e) => return Err(e),
+    };
+    let buf: Vec<u8> = Vec::new();
+    match f.read_to_end(&mut buf) {
+        Ok(_) => {},
+        Err(e) => return Err(e),
+    };
+    return Ok(buf);
+}
+fn __sla_fs_read_to_string(path: &str)
+    -> Result<String, __SlaIoError> {
+    let bytes = match __sla_fs_read(path) {
+        Ok(b) => b,
+        Err(e) => return Err(e),
+    };
+    match __sla_from_utf8(&bytes) {
+        Ok(s) => return Ok(s),
+        Err(_) => return Err(__SlaIoError { code: 0, kind: 21 }),
+    };
+    return Err(__SlaIoError { code: 0, kind: 21 });
 }
 struct __SlaNonZeroUsize { v: u64 }
 impl __SlaNonZeroUsize {
