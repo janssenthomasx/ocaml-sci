@@ -36,6 +36,13 @@
 - 未闭合：4MiB堆pressure捕获数组循环，旧版OOM235，新版3/5/15秒timeout；不能宣称heap churn通过。临时探针/tmp/opencode/slafix-dyn-churn.sla、slafix-churn-medium-new等，不将压力探针加正常回归。
 - 下一步先查本批GHA并修失败，再小规模二分pressure超时；随后深释放/别名/宏/weak/struct-update扩展及bob首墙。SA后端禁改、OCOC暂停、bob源码只读，全量只跑GHA。
 
+## 小堆压力定位更新
+- 第四批5721258已提交并gcp1推送，GHA52450438672 pending；第三批52447891743仍in_progress（apt）。
+- 压力512次通过1024超时；GDB定位direct对象sa_heap_mt读取+1，误取freelist字节进入heap锁；GNU as消除锁但依然OOM235和core_live下溢。
+- 新增test/slafix/sa_heap_pressure_probe.sa（17指令无dyn）、tools/slafix_heap_probe.py（预期当前exit1的诊断器）、docs/slafix-heap-pressure-20261229.md（完整证据）。epoch77/78该SA对象字节完全一致。
+- 禁改SA约束下本问题阻塞，未修改任何SA后端文件。不能以扩大堆/删测试/静默换后端冒充修复；需SA负责方修direct RIP-relative位移和独立runtime reuse/count缺陷，再原生验收。
+- 下一步查两批GHA，不将当前诊断失败算作通过；其余SLA深释放/宏/weak/bob事项仍待修。
+
 ## 4. 未完成事项与下一步第一条指令
 1. 阅读本文件及docs/cloudshell-sla-fix-20261229.md，git status/log确认第二批已提交推送；重建epoch76，跑14个native小回归；用GitHub公开API查cloudshell-sla-fix最新GHA，等全量结果并修真实失败。gh未登录但公开API可读，SSH gcp1已认证。
 2. 优先修dyn逃逸残余：block内把借用dyn赋给外层变量、借用经嵌套pair/函数参数转发、heap env每coercion泄漏。当前$dyn:标记在call摘要/参数传递可能丢失，不能认定完整生命周期系统已闭合。正确性优先、不能以warning替代安全。

@@ -37,6 +37,9 @@
 
 ## 尚未闭合，禁止宣称全部修复
 
+- 小堆压力已定位为独立SA后端问题：17指令无dyn原生反例direct超时（sa_heap_mt偏移+1锁循环）、GNU as exit235（free约4MiB却16字节分配失败，core_live下溢）；epoch77/78该对象字节一致。详见`docs/slafix-heap-pressure-20261229.md`；禁改SA，未修后端。
+- 第四批5721258已gcp1推送，GHA https://github.com/layola13/ocaml-sci/actions/runs/52450438672 pending。
+
 - 第二批复现并封锁借用捕获 block-result 逃逸，epoch升至76；14个原生回归与slabob 281/0通过。dyn env 仍按现有实现每次带捕获 coercion 泄漏；写入外层变量、经参数转发/未知调用传播仍需反例与完整 provenance 检查。
 - 第一批 `07cfbf4` GHA run https://github.com/layola13/ocaml-sci/actions/runs/52446175011 success。
 - 第二批 `df04c2f` GHA run https://github.com/layola13/ocaml-sci/actions/runs/52446830867 success；native/test_sla full/defcache full均success。

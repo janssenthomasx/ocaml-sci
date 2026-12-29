@@ -1,0 +1,22 @@
+// Read-only backend reproduction: no SLA, dyn pair or capture involved.
+// Intentionally outside the passing regression runner until SA is repaired.
+@extern sa_mem_free(ptr: ptr) -> void
+
+@main() -> i32:
+L_ENTRY:
+    i = 0 as i64
+L_COND:
+    more = slt i, 1024
+    br more -> L_BODY, L_DONE
+L_BODY:
+    small = alloc 16
+    large = alloc 4104
+    call @sa_mem_free(large)
+    ^large
+    call @sa_mem_free(small)
+    ^small
+    i = add i, 1
+    jmp L_COND
+L_DONE:
+    answer = 42 as i32
+    return answer
