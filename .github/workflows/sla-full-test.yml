@@ -37,6 +37,15 @@ jobs:
         timeout-minutes: 5
         run: python3 tools/slafix_regressions.py
 
+      - name: Dyn ownership with optional moves disabled
+        timeout-minutes: 5
+        env:
+          SLA_MOVE: "0"
+        run: >-
+          python3 tools/slafix_regressions.py
+          dyn_drop_rc dyn_drop_nested dyn_drop_vec dyn_drop_fresh_arg
+          dyn_drop_return dyn_drop_borrow_param
+
       - name: test_sla (full)
         if: ${{ !cancelled() }}
         timeout-minutes: 15

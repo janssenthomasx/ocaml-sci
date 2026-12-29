@@ -7749,7 +7749,7 @@ and release_helper_name prefix name =
    conservative keeps the loop. *)
 and has_releasable_interior ctx ty =
   let rec go seen = function
-    | Struct_ty "Str" -> true
+    | Struct_ty ("Str" | "__SlaDynFn") -> true
     | Box_ty _ | Refcell_ty _ | Rc_ty _ | Vec_ty _ | Map_ty _
     | Set_ty _ | Prim Sa_types.Ptr -> true
     | Array_ty (elem, n) -> n > 0 && go seen elem
@@ -7783,6 +7783,7 @@ and has_releasable_interior ctx ty =
    and the copied-from slot's dup release frees its own. *)
 and has_dup_releasable_interior ctx ty =
   let rec go seen = function
+    | Struct_ty "__SlaDynFn" -> true
     | Rc_ty _ | Box_ty _ | Refcell_ty _ -> true
     | Struct_ty "Str" -> true
     | Enum_ty name ->
@@ -7832,6 +7833,8 @@ and release_at ctx addr ty =
 
 and release_at_raw ctx addr ty =
   match ty with
+  | Struct_ty "__SlaDynFn" ->
+      emit ctx ("call @__sla_dyn_release(" ^ addr ^ ")")
   | Box_ty elem | Refcell_ty elem ->
       let base = fresh_reg ctx in
       emit ctx ((base) ^ " = load " ^ (addr) ^ "+0 as ptr");
@@ -8138,6 +8141,7 @@ and release_dup_at ctx addr ty =
 
 and release_dup_at_raw ctx addr ty =
   match ty with
+  | Struct_ty "__SlaDynFn" -> release_at ctx addr ty
   | Struct_ty "Str" ->
       (* Refcount batch: the entry/element copy retained the
          descriptor, so the duplicated slot decrements. *)
@@ -8318,6 +8322,10 @@ and release_owned_locals ctx env ~except =
             | Map_ty _ | Set_ty _
               when Hashtbl.mem owned_homes reg ->
                 release_dup_at ctx reg ty
+            | Box_ty (Struct_ty "__SlaDynFn" as elem)
+            | Refcell_ty (Struct_ty "__SlaDynFn" as elem)
+              when not (Hashtbl.mem ctx.borrow_params name) ->
+                release_box_base ctx reg elem
             | Box_ty (Rc_ty _ as elem) | Refcell_ty (Rc_ty _ as elem) ->
                 (* Face3: a by-value Box/RefCell parameter is a
                    clone-transfer whose handle payload was
@@ -17387,6 +17395,9 @@ and fresh_value_kind (e : expr) =
   | If_expr _ | Match_expr _ -> true
   | _ -> false
 
+(* Dyn pair construction must transfer its fresh owning handle even
+   when optional move optimisations are disabled; there is no named
+   temporary whose scope-exit drop could balance an extra retain. *)
 (* [aggregate_home] plus whether the home is a fresh
    temporary: a fresh-value form whose home register was
    allocated while lowering [e] itself. *)
@@ -17394,7 +17405,7 @@ and aggregate_home_mv ctx env (e : expr) : string * ty * bool =
   let c0 = !fresh_home_ctr in
   let (src, ty) = aggregate_home ctx env e in
   let fresh =
-    move_on && fresh_value_kind e
+    (move_on || ty = Struct_ty "__SlaDynFn") && fresh_value_kind e
     && (match Hashtbl.find_opt fresh_home_seq src with
         | Some n -> n > c0
         | None -> false)
@@ -17884,6 +17895,9 @@ and deep_fixup ctx span dst src ty =
     List.exists (fun (_, fty, _) -> ty_needs_fixup fty) fields
   in
   match ty with
+  | Struct_ty "__SlaDynFn" ->
+      if dst <> src then
+        emit ctx ("call @__sla_dyn_retain(" ^ dst ^ ")")
   | Struct_ty name ->
       let sl = struct_layout ctx span name in
       (* Z1: union copy is the plain byte copy already
@@ -19206,7 +19220,9 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
       if ty <> p.pty then
         err arg.espan
           ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name ty)) ^ ", expected " ^ ((ty_name p.pty)));
-      if p.pborrow then [ operand_text opnd ]
+      if p.pborrow
+         || (elem = Struct_ty "__SlaDynFn" && fresh_value_kind arg)
+      then [ operand_text opnd ]
       else [ box_clone ctx arg.espan opnd elem ]
   | Rc_ty (kind, _) ->
       (* BC: by-value Rc/Arc/Weak moves a whole handle,
@@ -27197,15 +27213,15 @@ and lower_call ctx env ~expected (e : expr) name args =
        literal, so a pair that escapes its coercion frame
        (returned [Box<dyn Fn>], stored in a Vec/struct)
        keeps live captures -- the stack home dangled and
-       a captured [Vec] read freed memory.  The heap env
-       is not freed when the pair drops (the pair type
-       carries no drop glue for it): one leaked env block
-       per coercion with captures, warned at the site. *)
+       a captured [Vec] read freed memory.  A reference count
+       precedes the payload; copies retain it and the last
+       pair releases captures through its vtable. *)
     let helper = String.sub name 15 (String.length name - 15) in
     if not (List.mem helper ctx.dyn_vt_entries) then
       ctx.dyn_vt_entries <- helper :: ctx.dyn_vt_entries;
     let home = fresh_reg ctx in
     emit ctx (home ^ " = stack_alloc 16");
+    note_fresh_home home;
     emit ctx
       ("store " ^ home ^ "+0, &__SLA_DYN_VT_" ^ helper
        ^ " as ptr");
@@ -27218,20 +27234,18 @@ and lower_call ctx env ~expected (e : expr) name args =
          in
          (match env_arg.edesc with
           | Struct_lit (env_name, _fields, _) ->
-              Sla_error.warn e.espan
-                "dyn Fn environment is heap-allocated so \
-                 the closure can escape its scope; the env \
-                 block is not freed when the dyn Fn value \
-                 drops (leak per coercion, downgrade)";
               let heap = fresh_reg ctx in
               emit ctx
                 (Printf.sprintf "%s = alloc %d" heap
-                   (aggregate_size ctx e.espan
+                   (8 + aggregate_size ctx e.espan
                       (Struct_ty env_name)));
-              clone_heap_payload ctx e.espan heap
+              emit ctx ("store " ^ heap ^ "+0, 1 as i64");
+              let payload = addr_of ctx heap 8 in
+              move_aggregate ctx e.espan "dyn_env" payload
                 (operand_text opnd) (Struct_ty env_name);
               emit ctx
-                ("store " ^ home ^ "+8, " ^ heap ^ " as ptr");
+                ("store " ^ home ^ "+8, " ^ payload ^ " as ptr");
+              emit ctx ("^" ^ payload);
               emit ctx ("^" ^ heap)
           | _ ->
               emit ctx
@@ -39481,6 +39495,7 @@ let lower_program (prog : program) : string =
        | Import _ | Struct _ | Enum _ | Const _ | Macro _
        | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ | Type_alias _ -> ())
     prog.decls;
+  (* Typed dyn destructors may register deep-release helpers. *)
   (* Unit 19 fix4: emit the generated deep-copy helpers for
      recursive aggregate types.  Each body is the same byte copy
      plus deep fixup the inline expansion performs, with the
@@ -39488,6 +39503,62 @@ let lower_program (prog : program) : string =
      inner copies are calls back into the helper.  Emitting one
      helper can register another (mutually recursive types), so
      walk the order list by index until it stops growing. *)
+  List.iter
+    (fun helper ->
+       let f = Hashtbl.find ctx.sigs helper in
+       let env_ty = (List.hd f.params).pty in
+       Buffer.add_string ctx.out
+         ("@__sla_dyn_drop_" ^ helper ^ "(sla_dyn_env: ptr) -> void:\n");
+       emit_label ctx "L_ENTRY";
+       ctx.release_expanding <- [];
+       release_at ctx "sla_dyn_env" env_ty;
+       emit_terminator ctx "return";
+       Buffer.add_char ctx.out '\n')
+    (List.rev ctx.dyn_vt_entries);
+  if Hashtbl.mem ctx.structs "__SlaDynFn" then begin
+    ctx.need_mem_free_extern <- true;
+    Buffer.add_string ctx.out
+      "@__sla_dyn_retain(sla_dyn_pair: ptr) -> void:\n\
+       L_ENTRY:\n\
+       \    env = load sla_dyn_pair+8 as ptr\n\
+       \    empty = eq env, 0\n\
+       \    br empty -> L_DONE, L_RETAIN\n\
+       L_RETAIN:\n\
+       \    base = ptr_add env, -8\n\
+       \    count = load base+0 as i64\n\
+       \    next = add count, 1\n\
+       \    store base+0, next as i64\n\
+       \    ^base\n\
+       L_DONE:\n\
+       \    ^env\n\
+       \    return\n\n\
+       @__sla_dyn_release(sla_dyn_pair: ptr) -> void:\n\
+       L_ENTRY:\n\
+       \    env = load sla_dyn_pair+8 as ptr\n\
+       \    empty = eq env, 0\n\
+       \    br empty -> L_DONE, L_RELEASE\n\
+       L_RELEASE:\n\
+       \    base = ptr_add env, -8\n\
+       \    count = load base+0 as i64\n\
+       \    next = sub count, 1\n\
+       \    store base+0, next as i64\n\
+       \    last = eq next, 0\n\
+       \    br last -> L_DROP, L_KEEP\n\
+       L_DROP:\n\
+       \    vt = load sla_dyn_pair+0 as ptr\n\
+       \    drop = load vt+8 as ptr\n\
+       \    call_indirect drop(env) : (ptr) -> void\n\
+       \    ^drop\n\
+       \    ^vt\n\
+       \    call @sa_mem_free(base)\n\
+       \    ^base\n\
+       \    jmp L_DONE\n\
+       L_KEEP:\n\
+       \    ^base\n\
+       L_DONE:\n\
+       \    ^env\n\
+       \    return\n\n"
+  end;
   let rec emit_copy_helpers idx =
     if idx < List.length ctx.copy_helper_order then begin
       let name = List.nth ctx.copy_helper_order idx in
@@ -39675,8 +39746,8 @@ let lower_program (prog : program) : string =
     (fun helper ->
        Buffer.add_string head
          (Printf.sprintf
-            "@const __SLA_DYN_VT_%s = vtable { call = @%s }\n"
-            helper helper))
+            "@const __SLA_DYN_VT_%s = vtable { call = @%s, drop = @__sla_dyn_drop_%s }\n"
+            helper helper helper))
     (List.rev ctx.dyn_vt_entries);
   if ctx.dyn_vt_entries <> [] then
     Buffer.add_char head '\n';

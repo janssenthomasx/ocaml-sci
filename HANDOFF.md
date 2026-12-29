@@ -28,6 +28,14 @@
 - 第三批epoch77：lower_stmts_gen检查内层借用dyn逃逸至外层Box/Vec/if/for；ensure_ret_view传播生成pair捕获参数，阻止forward绕过。21原生回归、slabob281/0通过。准备提交推送，以git log为准。
 - dyn env泄漏仍未修复，是下一正确性优先事项。
 
+## 第四批最新状态（优先于上文历史快照）
+- 第三批84f6dd5已提交推送；GHA52447891743仍in_progress，apt步骤未结束。前两批GHA均success。
+- 第四批epoch78：引用计数dyn env，pair copy retain/last-drop释放captures与env；invoke wrapper借用pair；fresh Box dyn参数转移，参数副本callee释放且^借用不释放；SLA_MOVE=0也转移fresh pair以平衡引用数。
+- 文件：lib/sla/sla_lower.ml、lib/sla/sla_mono.ml、lib/compiler_version.ml、tools/slafix_regressions.py、test/slafix/dyn_drop_*.sla（11例）、.github/workflows/sla-full-test.yml、本报告和docs/cloudshell-sla-fix-20261229.md。第四批提交SHA以git log为准。
+- epoch77对照7例exit3；修复后全部Rc计数恢复1并exit42。epoch78最终native32/0、SLA_MOVE=0六例6/0、slabob281/0/0 exit0（/tmp/opencode/slafix-slabob-epoch78.log），Dune三目标构建和git diff --check成功。生成SA检查OK(292 instructions, gas291)。
+- 未闭合：4MiB堆pressure捕获数组循环，旧版OOM235，新版3/5/15秒timeout；不能宣称heap churn通过。临时探针/tmp/opencode/slafix-dyn-churn.sla、slafix-churn-medium-new等，不将压力探针加正常回归。
+- 下一步先查本批GHA并修失败，再小规模二分pressure超时；随后深释放/别名/宏/weak/struct-update扩展及bob首墙。SA后端禁改、OCOC暂停、bob源码只读，全量只跑GHA。
+
 ## 4. 未完成事项与下一步第一条指令
 1. 阅读本文件及docs/cloudshell-sla-fix-20261229.md，git status/log确认第二批已提交推送；重建epoch76，跑14个native小回归；用GitHub公开API查cloudshell-sla-fix最新GHA，等全量结果并修真实失败。gh未登录但公开API可读，SSH gcp1已认证。
 2. 优先修dyn逃逸残余：block内把借用dyn赋给外层变量、借用经嵌套pair/函数参数转发、heap env每coercion泄漏。当前$dyn:标记在call摘要/参数传递可能丢失，不能认定完整生命周期系统已闭合。正确性优先、不能以warning替代安全。

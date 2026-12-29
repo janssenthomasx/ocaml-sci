@@ -1,0 +1,8 @@
+@rattle_compat;
+fn add(n: i32) -> i32 { return n + 40; }
+fn invoke(f: Box<dyn Fn(i32) -> i32>) -> i32 { return f(2); }
+fn main() -> i32 {
+    let f: Box<dyn Fn(i32) -> i32> = Box::new(add);
+    if invoke(f) != 42 { return 1; }
+    return f(2);
+}

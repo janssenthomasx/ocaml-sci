@@ -18,19 +18,29 @@
 
 工具链 OCaml 4.14.1，Dune 3.14.2（临时 bootstrap），`dune build -j2 bin/main.exe test/test_sla.exe test/sla_def_cache_test.exe` 成功。
 
-`python3 tools/slafix_regressions.py`：**21 passed; 0 failed**。
+`python3 tools/slafix_regressions.py`：epoch78 **32 passed; 0 failed**。
 正例原生 exit42、stdout空；负例必须编译失败且包含 `borrowed capture`，不是仅看非零退出。
 
 `test_sla.exe --only-slabob` 初次修复后 **281 passed; 0 failed**。最终重跑日志在 `/tmp/opencode/slafix-slabob-final.log`，以实际尾部结果为准。
 
-`git diff --check` 成功。未在本地跑全量测试，未声称 GHA 全绿。
+`git diff --check` 成功。未在本地跑全量测试；第一、二批 GHA 已成功，第三、四批须分别确认。
+
+## 第四批：dyn 捕获环境所有权（epoch78）
+
+- epoch77 对照：`dyn_drop_rc/nested/vec/overwrite/forward/fresh_arg/loop` 七个原生反例均 exit3，闭包死亡后捕获 Rc strong_count=3，而预期1。fn-item空环境正例exit42。
+- `sla_lower.ml` 为环境分配8字节引用计数头，临时env字段直接转移，不重复深复制；pair深复制retain，销毁release，最后引用通过vtable第二槽调用类型化capture destructor，释放内部Rc/Box/Vec/嵌套pair后调用sa_mem_free释放环境基址。
+- `sla_mono.ml` 的invoke wrapper借用pair，不在每次调用中建立拥有副本；Box dyn参数拥有复制在callee退出时销毁，^借用参数不销毁；新鲜Box dyn参数直接转移，避免遗留调用端临时。`SLA_MOVE=0`仍强制转移生成的新鲜dyn pair（所有权必需，不是可选优化）。
+- 新增11例：重复调用、嵌套、Vec复制、覆盖、forward、fresh参数、循环、fn-item、返回、struct-update、^借用参数。epoch78最终native **32 passed; 0 failed**；slabob **281 passed; 0 failed; 0 skipped**、exit0，日志`/tmp/opencode/slafix-slabob-epoch78.log`。Dune三目标构建和git diff --check成功。
+- `SLA_MOVE=0`的6例native子集已通过；GHA新增该独立步骤。
+- 已生成SA的`check`：`OK (292 instructions, gas 291)`；可见drop vtable槽及sa_mem_free(base)。所有后端文件零改动。
+- 4MiB堆压力实验：epoch77捕获数组循环确实exit235（arena exhausted）；本修复版3/5/15秒内未完成，不能记为通过或证明所有heap churn闭合。该探针仅留在/tmp/opencode，不加入正常回归；需后续二分定位，禁止据此声称整体目标完成。
 
 ## 尚未闭合，禁止宣称全部修复
 
 - 第二批复现并封锁借用捕获 block-result 逃逸，epoch升至76；14个原生回归与slabob 281/0通过。dyn env 仍按现有实现每次带捕获 coercion 泄漏；写入外层变量、经参数转发/未知调用传播仍需反例与完整 provenance 检查。
 - 第一批 `07cfbf4` GHA run https://github.com/layola13/ocaml-sci/actions/runs/52446175011 success。
 - 第二批 `df04c2f` GHA run https://github.com/layola13/ocaml-sci/actions/runs/52446830867 success；native/test_sla full/defcache full均success。
-- 第三批epoch77：普通block/if/for内局部借用dyn写入外层Box/Vec响亮拒绝；生成dyn pair的return-view摘要传播捕获参数，阻止经forward函数绕过；21原生回归通过，自有捕获外层赋值与forward仍exit42。dyn env泄漏尚未修复。
+- 第三批`84f6dd5`已推送：普通block/if/for内局部借用dyn写入外层Box/Vec响亮拒绝；生成dyn pair的return-view摘要传播捕获参数，阻止经forward函数绕过；21原生回归通过，自有捕获外层赋值与forward仍exit42。GHA https://github.com/layola13/ocaml-sci/actions/runs/52447891743 记录时仍in_progress（apt步骤）。
 - struct-update 数组/集合/String 新分支需进一步覆盖，深释放/双释/imported macro/weak 同名仍需系统性原生验证。
 - 两个 `extend_from_slice`（range与借用参数）反例 epoch74 和75 均 exit42，不能据旧文档推断仍有同一 bug，也不能据这两例宣称全部正确。
 - bob 整程序 compile+run、274 crates 执行证据、1042 tests sweep、framed字节等价、cap后端契约、cold38均未验收。

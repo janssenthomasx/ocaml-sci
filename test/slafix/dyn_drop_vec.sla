@@ -1,0 +1,13 @@
+@rattle_compat;
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let capture = probe.clone();
+        let mut v: Vec<Box<dyn Fn(i32) -> i32>> = Vec::new();
+        v.push(Box::new(|n| *capture + n));
+        { let copy = v; if copy[0](2) != 42 { return 1; } }
+        if v[0](2) != 42 { return 2; }
+    }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

@@ -1,0 +1,9 @@
+@rattle_compat;
+fn invoke(f: Box<dyn Fn(i32) -> i32>) -> i32 { return f(2); }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    let capture = probe.clone();
+    if invoke(Box::new(|n| *capture + n)) != 42 { return 1; }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

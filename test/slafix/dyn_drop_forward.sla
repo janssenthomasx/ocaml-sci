@@ -1,0 +1,15 @@
+@rattle_compat;
+fn forward(f: Box<dyn Fn(i32) -> i32>) -> Box<dyn Fn(i32) -> i32> {
+    return Box::new(|n| f(n));
+}
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let capture = probe.clone();
+        let f: Box<dyn Fn(i32) -> i32> = Box::new(|n| *capture + n);
+        { let g = forward(f); if g(2) != 42 { return 1; } }
+        if f(2) != 42 { return 2; }
+    }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

@@ -28,6 +28,17 @@ CASES = {
     "dyn_borrow_loop_assign": (None, "borrowed capture"),
     "dyn_borrow_forward": (None, "borrowed capture"),
     "dyn_owned_forward": (42, None),
+    "dyn_drop_rc": (42, None),
+    "dyn_drop_nested": (42, None),
+    "dyn_drop_vec": (42, None),
+    "dyn_drop_overwrite": (42, None),
+    "dyn_drop_forward": (42, None),
+    "dyn_drop_fresh_arg": (42, None),
+    "dyn_drop_loop": (42, None),
+    "dyn_drop_fn_item": (42, None),
+    "dyn_drop_return": (42, None),
+    "dyn_drop_struct_update": (42, None),
+    "dyn_drop_borrow_param": (42, None),
 }
 
 

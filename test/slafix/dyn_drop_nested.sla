@@ -1,0 +1,12 @@
+@rattle_compat;
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let capture = probe.clone();
+        let inner = |n: i32| *capture + n;
+        let f: Box<dyn Fn(i32) -> i32> = Box::new(|n| inner(n));
+        if f(2) != 42 { return 1; }
+    }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

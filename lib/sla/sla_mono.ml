@@ -4869,8 +4869,8 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
        | _ -> ())
     captures;
   let env_param =
-    (* The environment home stays owned by the coercion
-       site's frame; the helper only reads captures through
+    (* The environment home is owned by the dyn pair;
+       the helper only reads captures through
        it (a by-value aggregate parameter would copy the
        home, and a fn item's null environment would be
        copied from). *)
@@ -4964,7 +4964,7 @@ and dyn_invoke_name ctx span (sig_ps, sig_ret) =
       register_dyn_pair ctx span;
       let pair_param =
         { pname = "__dyn_pair"; pty = dyn_pair_ty;
-          pborrow = false; pref = false; pmut = false; pstr = false }
+          pborrow = false; pref = true; pmut = false; pstr = false }
       in
       let sig_params =
         List.mapi

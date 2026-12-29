@@ -1,0 +1,14 @@
+@rattle_compat;
+struct Holder { f: Box<dyn Fn(i32) -> i32>, keep: i32 }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let capture = probe.clone();
+        let base = Holder { f: Box::new(|n| *capture + n), keep: 2 };
+        { let next = Holder { f: Box::new(|n| n + 40), ..base };
+          let g = next.f; if g(2) != 42 { return 1; } }
+        let f = base.f; if f(2) != 42 { return 2; }
+    }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}
