@@ -541,7 +541,16 @@ let emit_rm st ~legacy ~w ~reg_idx ~opcode ~rm ~imm_n ~imm_v ~force_rex =
     st.relocs <-
       { rsec = st.cur; roff = plan_off + st.rm_reloc_off;
         rtype = st.rm_reloc_ty; rlabel = st.rm_reloc_label;
-        radd = st.rm_reloc_add } :: st.relocs
+        (* PC32 addend is relative to the disp32 field, but the
+           CPU displacement is relative to the end of the whole
+           instruction: a trailing immediate (cmp [rip+sym],0,
+           mov [rip+sym],imm32) must come off the addend too,
+           else the operand reads imm_n bytes past the symbol
+           (sa_heap_mt+1 misjudged the heap as multithreaded) *)
+        radd =
+          (if st.rm_reloc_ty = 2
+           then Int64.sub st.rm_reloc_add (Int64.of_int imm_n)
+           else st.rm_reloc_add) } :: st.relocs
   end
 
 let emit_packed st p =

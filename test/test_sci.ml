@@ -22501,7 +22501,7 @@ let test_alloc_bump_inline () =
      let basm = Emit_asm.emit_asm bm in
      report "alloc inline 128 asm text"
        (Util.contains basm "movaps [rax+112], xmm0"
-        && Util.contains basm "sa_heap_freelist+16")
+        && Util.contains basm "sa_heap_freelist+32")
        "class-128 inline not emitted";
      let bdir =
        let base = Filename.temp_file "ocaml_sci_big128_" "" in
@@ -22561,7 +22561,7 @@ let test_alloc_bump_inline () =
      report "clear outline asm text"
        (Util.contains casm "call .Lsa_clear_outline128"
         && Util.contains casm ".Lsa_clear_outline_dyn:"
-        && Util.contains casm "sa_heap_freelist+16"
+        && Util.contains casm "sa_heap_freelist+32"
         && not (Util.contains casm "movaps [rax+112], xmm0"))
        "clear helper/call not emitted or fast path lost";
      let csp = Filename.concat bdir "clear.s" in
@@ -22661,7 +22661,83 @@ let test_alloc_bump_inline () =
        with _ -> ""
      in
      report "alloc bump inline asm" (code = 0 && out = "ok\n")
-       (Printf.sprintf "code=%d out=[%s]" code out)
+       (Printf.sprintf "code=%d out=[%s]" code out);
+     (* small-heap churn (xiaomao heap probe 2026-12-29): 4MiB
+        arena, alloc/free 64+128+dyn100 x200k.  Inline idx must
+        be the real class index or free_root rejects the block
+        and churn OOMs 235; direct .o must read sa_heap_mt
+        exactly (PC32 addend minus trailing imm) or it
+        misjudges mt=1 and can leave the heap lock held. *)
+     let churn_src =
+       prog
+         "@ffi_wrapper main() -> i32:\n\
+          L_ENTRY:\n\
+          \    i = 0 as i64\n\
+          \    jmp L_LOOP\n\
+          L_LOOP:\n\
+          \    p = alloc 64\n\
+          \    store p+0, i as i64\n\
+          \    !p\n\
+          \    q = alloc 128\n\
+          \    store q+120, i as i64\n\
+          \    !q\n\
+          \    sz = 100 as i64\n\
+          \    r = alloc sz\n\
+          \    store r+0, i as i64\n\
+          \    !r\n\
+          \    !sz\n\
+          \    i = add i, 1\n\
+          \    done = sge i, 200000\n\
+          \    br done -> L_DONE, L_LOOP\n\
+          L_DONE:\n\
+          \    !done\n\
+          \    !i\n\
+          \    call @sa_print_bytes(&OK_MSG, 3)\n\
+          \    return 0\n"
+     in
+     let cm = Compile.load_source ~filename:"<test>" churn_src in
+     ignore (Compile.verify cm);
+     Unix.putenv "SA_HEAP_MB" "4";
+     let casm2 = Emit_asm.emit_asm cm in
+     Unix.putenv "SA_HEAP_MB" "256";
+     let cdir2 =
+       let base = Filename.temp_file "ocaml_sci_heapchurn_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let run_churn tag obj_bytes =
+       let op = Filename.concat cdir2 (tag ^ ".o") in
+       let bp = Filename.concat cdir2 tag in
+       let oc = open_out_bin op in
+       output_string oc obj_bytes; close_out oc;
+       let code = Sys.command
+         (Printf.sprintf "ld -o %s %s && timeout 20 %s > %s.out"
+            bp op bp bp) in
+       let out =
+         try let ic = open_in (bp ^ ".out") in
+           let s = really_input_string ic (in_channel_length ic) in
+           close_in ic; s
+         with _ -> ""
+       in
+       report ("small heap churn " ^ tag) (code = 0 && out = "ok\n")
+         (Printf.sprintf "code=%d out=[%s]" code out)
+     in
+     let csp2 = Filename.concat cdir2 "churn.s" in
+     let oc = open_out csp2 in output_string oc casm2; close_out oc;
+     let gnu_code = Sys.command
+       (Printf.sprintf "as -o %s %s" (Filename.concat cdir2 "gnu.o") csp2) in
+     if gnu_code <> 0 then
+       report "small heap churn gnu" false "as failed"
+     else begin
+       let ic = open_in_bin (Filename.concat cdir2 "gnu.o") in
+       let gnu_obj = really_input_string ic (in_channel_length ic) in
+       close_in ic;
+       run_churn "gnu" gnu_obj
+     end;
+     (match Obj_encode.encode_string casm2 with
+      | Ok direct_obj -> run_churn "direct" direct_obj
+      | Error why ->
+          report "small heap churn direct" false ("encode: " ^ why))
    with e ->
      Unix.putenv "SA_NO_ALLOC_INLINE" "0";
      report "alloc bump inline asm" false (Printexc.to_string e))

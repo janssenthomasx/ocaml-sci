@@ -4245,7 +4245,13 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
                   && n > 0L && n <= 128L ->
                let n = Int64.to_int n in
                let cls = if n <= 32 then 32 else if n <= 64 then 64 else 128 in
-               Some (`Fixed (n, cls, if cls = 32 then 0 else if cls = 64 then 1 else 2))
+               (* idx is the real size-class index (32/48/64/96/128
+                  -> 0/1/2/3/4), matching heap_alloc/free_root
+                  meta bytes and freelist slots; a compact
+                  0/1/2 here made free_root reject every
+                  64/128 inline block as meta-mismatched, so
+                  churn never recycled and small heaps OOMed *)
+               Some (`Fixed (n, cls, if cls = 32 then 0 else if cls = 64 then 2 else 4))
            | Reg _
              when ctx.alloc_inline && outline_inline_ok && not ctx.dynamic ->
                (* dynamic size: runtime check <=128 picks class
@@ -4315,11 +4321,11 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
               emit ctx "    cmp r10, 32";
               emit_fresh ctx "    jbe " "alloc_cls" l_cls "";
               emit ctx "    mov r11d, 64";
-              emit ctx "    mov esi, 1";
+              emit ctx "    mov esi, 2";
               emit ctx "    cmp r10, 64";
               emit_fresh ctx "    jbe " "alloc_cls64" l_cls64 "";
               emit ctx "    mov r11d, 128";
-              emit ctx "    mov esi, 2";
+              emit ctx "    mov esi, 4";
               emit_fresh ctx "" "alloc_cls64" l_cls64 ":";
               emit_fresh ctx "" "alloc_cls" l_cls ":";
               if not arena then begin
@@ -144642,7 +144648,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace ?dce m =
                 e "    jmp .Lsa_ao_fixed")
              [ ("", "", 0); ("", "_nozero", 2); ("_arena", "", 1);
                ("_arena", "_nozero", 3) ])
-        [ (32, 0); (64, 1); (128, 2) ];
+        [ (32, 0); (64, 2); (128, 4) ];
       e {|.Lsa_alloc_outline_die:
     xor esi, esi
     jmp .Lsa_ao_go
