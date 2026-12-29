@@ -11254,6 +11254,39 @@ let test_slabob_rattle () =
            { 42 } else { 1 }, \
          _ => 2 }; }"
     42;
+  (* gapfix-a: inline [mod] + [crate::] path calls and the
+     [std::fs::write] free function (RattleDemos 21/24). *)
+  expect_run "gapfix-a mod inline crate path exit42"
+    "@rattle_compat; \
+     mod inner { pub fn v() -> i32 { 42 } } \
+     fn main() -> i32 { crate::inner::v() }"
+    42;
+  expect_run "gapfix-a mod nested struct assoc exit42"
+    "@rattle_compat; \
+     mod a { pub mod b { pub fn v() -> i32 { 40 } } \
+       pub struct S { pub x: i32 } \
+       impl S { pub fn two() -> i32 { 2 } } } \
+     fn main() -> i32 { crate::a::b::v() + a::S::two() }"
+    42;
+  expect_sla_error "gapfix-a mod crate path native rejected"
+    "mod inner { pub fn v() -> i32 { 42 } } \
+     fn main() -> i32 { crate::inner::v() }"
+    "cannot be resolved";
+  expect_run "gapfix-a fs write free fn exit42"
+    "@rattle_compat; \
+     fn main() -> i32 { \
+       std::fs::write(\"/tmp/gapfix_a_fs_write_test.txt\", \"42\") \
+         .unwrap(); \
+       let mut data: Vec<u8> = Vec::new(); \
+       data.push(52); data.push(50); \
+       match std::fs::write(\"/tmp/gapfix_a_fs_write_test.txt\", \
+           &data) { Ok(_) => 42, Err(_) => 1 } }"
+    42;
+  expect_sla_error "gapfix-a fs write native rejected"
+    "fn main() -> i32 { \
+       std::fs::write(\"/tmp/gapfix_a_fs_write_test.txt\", \"42\") \
+         .unwrap(); 42 }"
+    "qualified trait call";
   expect_run "slabob r8a io open enoent raw_os_error exit42"
     "@rattle_compat; use std::io::Write; \
      fn main() -> i32 { \

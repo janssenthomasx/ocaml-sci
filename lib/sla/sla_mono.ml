@@ -6465,6 +6465,37 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
           in
           mk (Assoc_call (tname, mname, args'))
       | None -> (
+      (* gapfix-a: inline-[mod] path call
+         ([crate::inner::v()] / [inner::v()] / nested
+         [crate::a::b::v()]): the parser mangles inline
+         module declarations to [inner__v] / [a__b__v], so a
+         qualified path whose joined name is a declared
+         plain/generic function is that function.  Rattle
+         only; [std]/[core]/[alloc] heads keep their
+         modelled-std meaning, and [super::] is not resolved
+         here (mono does not know the caller's module). *)
+      let mod_fn =
+        if not (Sla_error.is_rattle_compat ()) then None
+        else
+          let segs =
+            match segments with
+            | ("crate" | "self") :: rest -> rest
+            | s -> s
+          in
+          match segs with
+          | [] | ("std" | "core" | "alloc" | "super") :: _ ->
+              None
+          | _ ->
+              let cand =
+                String.concat "__" (segs @ [ mname ])
+              in
+              if
+                Hashtbl.mem ctx.fn_sigs cand
+                || Hashtbl.mem ctx.gfns cand
+                || Hashtbl.mem ctx.ov_sets cand
+              then Some cand
+              else None
+      in
       match (tname, mname, args) with
       | ( ("Cell" | "RefCell" | "Box" | "Rc" | "Arc"),
           "new",
@@ -6660,6 +6691,38 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                    args ))
       | "String", "from", [ x ] ->
           rewrite_expr ctx subst env ~expected:(Some (Prim Sa_types.Ptr)) x
+      | ("std::fs" | "fs"), "write", [ path; contents ]
+        when Sla_error.is_rattle_compat () ->
+          (* gapfix-a: [std::fs::write] free function over
+             the generated io runtime (see sla_async
+             [rw_assoc], which normally rewrites it first;
+             this arm covers programs that reach mono with
+             the qualified form intact).  String contents go
+             through [.as_bytes()] (Rust [AsRef<[u8]>]). *)
+          let contents =
+            match contents.edesc with
+            | Method_call (_, "as_bytes", []) -> contents
+            | _ -> (
+                match infer_ty ctx subst env contents with
+                | Some (Prim Sa_types.Ptr) ->
+                    { edesc =
+                        Method_call (contents, "as_bytes", []);
+                      espan = contents.espan }
+                | _ -> contents)
+          in
+          mk
+            (Call
+               ( "__sla_fs_write",
+                 [ rewrite_expr ctx subst env ~expected:None path;
+                   rewrite_expr ctx subst env ~expected:None
+                     contents ] ))
+      | _ when mod_fn <> None ->
+          (* gapfix-a: inline-[mod] path call (see [mod_fn]
+             above); plain/generic/overload handling is the
+             ordinary [Call] rewrite. *)
+          let cand = Option.get mod_fn in
+          rewrite_expr ctx subst env ~expected
+            (mk (Call (cand, args)))
       | _ -> (
       match (qualified, args) with
       | Some (("Display" | "Debug") as trait, _), _ ->
@@ -6709,9 +6772,30 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                   when not (Hashtbl.mem ctx.methods (tname, mname)) ->
                     Sa_types.prim_type_name t
                 | _ -> (
-                    match List.rev segments with
-                    | last :: _ -> last
-                    | [] -> tname)))
+                    (* gapfix-a: a type declared inside an
+                       inline [mod] is mangled [inner__S];
+                       [crate::inner::S::new()] names it by
+                       the joined path when that joined name
+                       is a declared type (rattle only). *)
+                    let joined =
+                      let segs =
+                        match segments with
+                        | ("crate" | "self") :: rest -> rest
+                        | s -> s
+                      in
+                      String.concat "__" segs
+                    in
+                    if
+                      Sla_error.is_rattle_compat ()
+                      && (Hashtbl.mem ctx.plain_structs joined
+                          || Hashtbl.mem ctx.plain_enums joined
+                          || Hashtbl.mem ctx.gstructs joined
+                          || Hashtbl.mem ctx.genums joined)
+                    then joined
+                    else
+                      match List.rev segments with
+                      | last :: _ -> last
+                      | [] -> tname)))
       in
       let gmethod =
         match

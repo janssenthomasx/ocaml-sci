@@ -3512,6 +3512,45 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
           err span
             (Printf.sprintf
                "std::io trait call %s needs a receiver" member))
+  | (("std::fs" | "fs"), "write")
+    when Sla_error.is_rattle_compat () -> (
+      (* gapfix-a: [std::fs::write(path, contents)] free
+         function over the generated io runtime helper
+         (real open with write/create/truncate +
+         write_all; errors carry errno/kind like
+         [OpenOptions::open]).  [contents] is Rust
+         [AsRef<[u8]>]: a string value goes through
+         [.as_bytes()], byte buffers pass as written.
+         [fs::read] is deliberately not modelled here: the
+         native read path returns empty today (pre-existing,
+         [OpenOptions] read included), so it stays a loud
+         compile error instead of a silent empty read. *)
+      match args with
+      | [ path; contents ] ->
+          let contents =
+            match contents.edesc with
+            | Method_call (_, "as_bytes", []) -> contents
+            | _ -> (
+                match infer_ty ctx env contents with
+                | Some (Prim Sa_types.Ptr) ->
+                    expr ~span
+                      (Method_call (contents, "as_bytes", []))
+                | _ -> contents)
+          in
+          let (pre, path', _) = rw path in
+          let (pre2, contents', _) = rw contents in
+          ( pre @ pre2,
+            expr ~span
+              (Call ("__sla_fs_write", [ path'; contents' ])),
+            VOther
+              (Generic_ty
+                 ( "Result",
+                   [ Prim Sa_types.Void;
+                     Struct_ty "__SlaIoError" ] )) )
+      | _ ->
+          err span
+            "std::fs::write takes a path and contents in \
+             the slabob subset")
   | (("std::env" | "env"), "args")
     when Sla_error.is_rattle_compat () -> (
       (* slabob r8c-b: [std::env::args()] materialises the
@@ -6992,6 +7031,7 @@ let program_uses_io (prog : program) =
             | "std::io::Read" | "io::Read" | "std::io::ErrorKind"
             | "io::ErrorKind" | "std::fs::OpenOptions"
             | "fs::OpenOptions" | "std::fs::File" | "fs::File"
+            | "std::fs" | "fs"
             | "std::thread" | "thread" | "std::time::Instant"
             | "time::Instant" | "Instant" | "std::time::Duration"
             | "time::Duration" | "Duration" | "std::process"
@@ -8227,6 +8267,15 @@ impl __SlaIoOpenOptions {
     }
 }
 
+fn __sla_fs_write(path: &str, contents: &[u8])
+    -> Result<(), __SlaIoError> {
+    let f = match __SlaIoOpenOptions::new().write(true)
+        .create(true).truncate(true).open(path) {
+        Ok(f) => f,
+        Err(e) => return Err(e),
+    };
+    return f.write_all(contents);
+}
 struct __SlaNonZeroUsize { v: u64 }
 impl __SlaNonZeroUsize {
     fn get(self) -> u64 { return self.v; }
