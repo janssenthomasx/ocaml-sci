@@ -1,0 +1,11 @@
+struct Holder { r: Rc<i32> }
+fn take_box(b: Box<Holder>) -> i32 { return *b.r; }
+fn take_cell(b: RefCell<Holder>) -> i32 { return 40; }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    if take_box(Box::new(Holder { r: probe.clone() })) != 40 { return 7; }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    if take_cell(RefCell::new(Holder { r: probe.clone() })) != 40 { return 8; }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

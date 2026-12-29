@@ -1,0 +1,14 @@
+struct Holder { a: i32, r: Rc<i32>, b: i32 }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let source = Box::new(Holder { a: 19, r: probe.clone(), b: 23 });
+        let mut target = Box::new(Holder { a: 0, r: probe.clone(), b: 0 });
+        target = source;
+        if target.a + target.b != 42 { return 7; }
+        if *target.r != 40 { return 8; }
+        if probe.strong_count() != 3 { return probe.strong_count(); }
+    }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

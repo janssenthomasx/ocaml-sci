@@ -1,0 +1,12 @@
+struct Holder { r: Rc<i32> }
+fn take(b: RefCell<Holder>) -> i32 { return 40; }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let b = RefCell::new(Holder { r: probe.clone() });
+        if take(b) != 40 { return 7; }
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+    }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

@@ -1,0 +1,21 @@
+enum Payload { Empty, Item(Rc<i32>) }
+fn take_array(b: Box<[Rc<i32>; 2]>) -> i32 { return 40; }
+fn take_enum(b: Box<Payload>) -> i32 { return 40; }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let b: Box<[Rc<i32>; 2]> = Box::new([probe.clone(), probe.clone()]);
+        if take_array(b) != 40 { return 7; }
+        if probe.strong_count() != 3 { return probe.strong_count(); }
+    }
+    if probe.strong_count() != 1 { return 8; }
+    {
+        let b = Box::new(Payload::Item(probe.clone()));
+        if take_enum(b) != 40 { return 9; }
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+    }
+    if probe.strong_count() != 1 { return 10; }
+    if take_enum(Box::new(Payload::Item(probe.clone()))) != 40 { return 11; }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

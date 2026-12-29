@@ -1,0 +1,21 @@
+fn take_box(^b: Box<Rc<i32>>) -> i32 { return (*b).strong_count(); }
+fn forward_box(^b: Box<Rc<i32>>) -> i32 { return take_box(^b); }
+fn take_cell(^b: RefCell<Rc<i32>>) -> i32 { return 40; }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let b = Box::new(probe.clone());
+        if forward_box(^b) != 2 { return 7; }
+        if take_box(^b) != 2 { return 8; }
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+    }
+    if probe.strong_count() != 1 { return 9; }
+    {
+        let c = RefCell::new(probe.clone());
+        if take_cell(^c) != 40 { return 10; }
+        if take_cell(^c) != 40 { return 11; }
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+    }
+    if probe.strong_count() != 1 { return 12; }
+    return 42;
+}

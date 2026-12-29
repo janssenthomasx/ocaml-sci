@@ -1,0 +1,15 @@
+struct Holder { r: Rc<i32> }
+fn identity(b: RefCell<Holder>) -> RefCell<Holder> { return b; }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let b = RefCell::new(Holder { r: probe.clone() });
+        {
+            let c = identity(b);
+            if probe.strong_count() != 3 { return probe.strong_count(); }
+        }
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+    }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

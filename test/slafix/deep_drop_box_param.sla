@@ -1,0 +1,13 @@
+struct Holder { r: Rc<i32> }
+fn take(b: Box<Holder>) -> i32 { return *b.r; }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let b = Box::new(Holder { r: probe.clone() });
+        if take(b) != 40 { return 7; }
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+        if *b.r != 40 { return 8; }
+    }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

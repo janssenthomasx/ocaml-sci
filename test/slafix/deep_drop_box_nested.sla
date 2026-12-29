@@ -1,0 +1,11 @@
+fn take(b: Box<Box<Rc<i32>>>) -> i32 { return 40; }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let b = Box::new(Box::new(probe.clone()));
+        if take(b) != 40 { return 7; }
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+    }
+    if probe.strong_count() != 1 { return probe.strong_count(); }
+    return 42;
+}

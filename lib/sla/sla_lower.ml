@@ -8322,20 +8322,11 @@ and release_owned_locals ctx env ~except =
             | Map_ty _ | Set_ty _
               when Hashtbl.mem owned_homes reg ->
                 release_dup_at ctx reg ty
-            | Box_ty (Struct_ty "__SlaDynFn" as elem)
-            | Refcell_ty (Struct_ty "__SlaDynFn" as elem)
+            | Box_ty elem | Refcell_ty elem
               when not (Hashtbl.mem ctx.borrow_params name) ->
-                release_box_base ctx reg elem
-            | Box_ty (Rc_ty _ as elem) | Refcell_ty (Rc_ty _ as elem) ->
-                (* Face3: a by-value Box/RefCell parameter is a
-                   clone-transfer whose handle payload was
-                   bumped at the call site; the callee owns
-                   that duplicate and drops it here (a returned
-                   or stored parameter is exempt via
-                   [place_moved] / the return except-list).
-                   Other payloads keep the pre-existing
-                   no-drop policy: their interiors are byte
-                   copies shared with the caller. *)
+                (* Every plain argument owns a deep-cloned block or a
+                   transferred fresh block, not just Rc/dyn payloads.
+                   Borrow parameters still alias the caller's block. *)
                 release_box_base ctx reg elem
             | _ -> ())
          else
@@ -8502,6 +8493,10 @@ and release_overwritten ctx name old_reg ty =
      | Map_ty _ | Set_ty _
        when Hashtbl.mem owned_homes old_reg ->
          release_dup_at ctx old_reg ty
+     | Box_ty elem | Refcell_ty elem
+       when not (Hashtbl.mem ctx.borrow_params name)
+            && not (Hashtbl.mem ctx.ref_params name) ->
+         release_box_base ctx old_reg elem
      | _ -> ())
   else if Hashtbl.mem ctx.ref_params name then ()
   else
@@ -17395,17 +17390,15 @@ and fresh_value_kind (e : expr) =
   | If_expr _ | Match_expr _ -> true
   | _ -> false
 
-(* Dyn pair construction must transfer its fresh owning handle even
-   when optional move optimisations are disabled; there is no named
-   temporary whose scope-exit drop could balance an extra retain. *)
 (* [aggregate_home] plus whether the home is a fresh
    temporary: a fresh-value form whose home register was
-   allocated while lowering [e] itself. *)
+   allocated while lowering [e] itself. Fresh ownership is independent
+   of optional move optimisation: a copied temporary must also drop. *)
 and aggregate_home_mv ctx env (e : expr) : string * ty * bool =
   let c0 = !fresh_home_ctr in
   let (src, ty) = aggregate_home ctx env e in
   let fresh =
-    (move_on || ty = Struct_ty "__SlaDynFn") && fresh_value_kind e
+    fresh_value_kind e
     && (match Hashtbl.find_opt fresh_home_seq src with
         | Some n -> n > c0
         | None -> false)
@@ -17416,8 +17409,7 @@ and lower_vec_value_mv ctx env ?expected (e : expr) : string * ty * bool =
   let c0 = !fresh_home_ctr in
   let (src, elem) = lower_vec_value ctx env ?expected e in
   let fresh =
-    move_on
-    && (fresh_value_kind e
+    (fresh_value_kind e
         || (match e.edesc with
             | Assoc_call (("Vec" | "GrowVec" | "Bytes"), "new", _) ->
                 true
@@ -17466,12 +17458,19 @@ and move_aggregate ctx span kind dst src ty =
   move_home ctx kind dst src (aggregate_size ctx span ty)
 
 and copy_or_move_aggregate ctx span kind dst src ty fresh =
-  if fresh then move_aggregate ctx span kind dst src ty
-  else copy_aggregate ctx span dst src ty
+  if fresh && (move_on || ty = Struct_ty "__SlaDynFn") then
+    move_aggregate ctx span kind dst src ty
+  else begin
+    copy_aggregate ctx span dst src ty;
+    if fresh && dst <> src then release_at ctx src ty
+  end
 
 and copy_or_move_vec ctx span kind dst src elem fresh =
-  if fresh then move_home ctx kind dst src 32
-  else vec_copy_into ctx span dst src elem
+  if fresh && move_on then move_home ctx kind dst src 32
+  else begin
+    vec_copy_into ctx span dst src elem;
+    if fresh && dst <> src then release_at ctx src (Vec_ty elem)
+  end
 
 and addr_of ctx home off =
   if off = 0 then home
@@ -19220,8 +19219,9 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
       if ty <> p.pty then
         err arg.espan
           ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name ty)) ^ ", expected " ^ ((ty_name p.pty)));
-      if p.pborrow
-         || (elem = Struct_ty "__SlaDynFn" && fresh_value_kind arg)
+      (* A fresh block has no named owner left to drop it. Transfer
+         it even when optional moves are disabled. *)
+      if p.pborrow || fresh_value_kind arg
       then [ operand_text opnd ]
       else [ box_clone ctx arg.espan opnd elem ]
   | Rc_ty (kind, _) ->
@@ -19254,7 +19254,7 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
       if ty <> p.pty then
         err arg.espan
           ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name ty)) ^ ", expected " ^ ((ty_name p.pty)));
-      if p.pborrow then [ operand_text opnd ]
+      if p.pborrow || fresh_value_kind arg then [ operand_text opnd ]
       else [ refcell_clone ctx arg.espan opnd elem ]
   | Map_ty _ | Set_ty _ ->
       (* Map/set parameter (unit 21 S4d): the home pointer
@@ -34895,16 +34895,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                            (* Clone on assignment, like a Vec
                               deep-copy assignment: the source
                               place stays live. *)
-                           let (base, mat) = ptr_reg_of ctx opnd in
-                           let nb = fresh_reg ctx in
-                           emit ctx ((nb) ^ " = alloc 8");
-                           let w = fresh_reg ctx in
-                           emit ctx
-                             ((w) ^ " = load " ^ (base) ^ "+0 as u64");
-                           emit ctx
-                             ("store " ^ (nb) ^ "+0, " ^ (w) ^ " as u64");
-                           if mat then emit ctx ("!" ^ (base));
-                           nb
+                           box_clone ctx s.sspan opnd elem
                        | _ -> operand_text opnd
                      in
                      if text <> old_reg then
@@ -36609,7 +36600,7 @@ let lower_func_body ctx (f : func_decl) =
     match f.ret_ty with
     | Prim Sa_types.Ptr -> "void"
     | Raw_ptr -> "ptr"
-    | Box_ty _ -> "ptr"
+    | Box_ty _ | Refcell_ty _ -> "ptr"
     | Rc_ty _ -> "ptr"
     | Ref_ty _ -> "ptr"
     | Prim t -> prim_name t

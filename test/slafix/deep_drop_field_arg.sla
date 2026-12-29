@@ -1,0 +1,15 @@
+struct Holder { r: Rc<i32> }
+struct Outer { b: Box<Holder> }
+fn take(b: Box<Holder>) -> i32 { return *b.r; }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let outer = Outer { b: Box::new(Holder { r: probe.clone() }) };
+        if take(outer.b) != 40 { return 7; }
+        // Further field reads are forbidden; the source slot is still
+        // cleaned up with its owner, while the callee copy is gone now.
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+    }
+    if probe.strong_count() != 1 { return 10; }
+    return 42;
+}

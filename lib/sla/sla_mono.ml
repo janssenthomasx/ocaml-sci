@@ -6246,10 +6246,10 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                   name (List.length sig_ps)
                   (List.length args));
            let invoke = dyn_invoke_name ctx e.espan sig_ in
-           (* gapfix-c: a [Box<dyn Fn>] binding holds the
-              pair inline in its heap block, so the invoke
-              wrapper takes [*name]; an unboxed binding is
-              the pair itself. *)
+           (* The invoke wrapper borrows the pair: invoking it
+              must neither retain nor drop an owning copy.
+              A [Box<dyn Fn>] holds the pair in its payload,
+              so borrow [*name]; otherwise borrow [name]. *)
            let pair_arg =
              match List.assoc_opt name env with
              | Some (Box_ty _) ->

@@ -1,0 +1,7 @@
+@rattle_compat;
+struct Holder { f: Box<dyn Fn(i32) -> i32> }
+fn main() -> i32 {
+    let h = Holder { f: Box::new(|n: i32| n + 40) };
+    if (h.f)(1) != 41 { return 1; }
+    return (h.f)(2);
+}

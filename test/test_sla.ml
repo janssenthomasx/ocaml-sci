@@ -12970,6 +12970,12 @@ let () =
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
         !passed !failed 0;
       if !failed > 0 then exit 1
+  | _ :: "--only-face3" :: _ ->
+      (* Focused existing ownership tests; full suite stays in GHA. *)
+      test_face3_ownership ();
+      Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
+        !passed !failed 0;
+      if !failed > 0 then exit 1
   | _ ->
       test_lexer ();
       test_frontend ();
