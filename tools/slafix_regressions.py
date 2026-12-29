@@ -20,6 +20,7 @@ CASES = {
     "dyn_borrow_nested": (None, "borrowed capture"),
     "dyn_mut_escape": (None, "borrowed capture"),
     "update_refcell_rc": (42, None),
+    "dyn_borrow_block": (None, "borrowed capture"),
 }
 
 

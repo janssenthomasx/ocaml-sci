@@ -30965,7 +30965,18 @@ and lower_block_into ctx env (b : block) result =
      [span_mut] value itself -- escapes to the enclosing
      scope where its binder lives. *)
   let saved_packed = ctx.packed_mut_views in
-  let (env', _ret) = lower_stmts ctx env b.stmts in
+  let saved_views = ctx.view_origins in
+  let (env', _ret) = lower_stmts_gen ctx env b.stmts true in
+  (match b.tail with
+   | Some tail when result <> `Void ->
+       if List.exists
+            (fun (_, origin) -> String.starts_with ~prefix:"$dyn:" origin)
+            (aggregate_view_origins ctx env' "" tail)
+       then err tail.espan
+         "dyn Fn borrowed capture escapes through a block result; \
+          the capture lifetime is not proved (use an owned capture)"
+   | _ -> ());
+  ctx.view_origins <- saved_views;
   let packed_after_stmts = ctx.packed_mut_views in
   (match b.tail with
    | Some tail -> check_inline_refcell_borrows ctx env' [ tail ]

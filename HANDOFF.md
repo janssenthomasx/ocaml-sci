@@ -1,0 +1,38 @@
+# SLA修复交接（2026-12-29）
+
+## 1. 当前总目标与验收标准
+修复用户审核文档中的所有可复现问题，正确性优先；每个完成批次提交并用gcp1 SSH推送到layola13/ocaml-sci的cloudshell-sla-fix；原生回归通过且GHA全量绿才宣称该批验收。全部目标尚未完成。
+
+## 2. 已完成改动清单
+- 新建/home/sonygodx/slafix/，下载ocaml-sci（xiaomao-sla=eef282b）、slabob（demos分支=e3b26d1）、ocaml-sa（main=cb08d6c）、ococ（cat-sla-overwrite=740a0c5）。后三仓只读，无改动。
+- ocaml-sci当前分支cloudshell-sla-fix，第一批07cfbf483ccd42e50d70021d69903993eb91261f已提交推送。
+- lib/sla/sla_lower.ml：ty_can_carry_view把__SlaDynFn标为可携带借用；aggregate_view_origins为生成的__sla_dyn_pair_捕获Ref/Mut_ref/Slice记$dyn: provenance；check_aggregate_return_escape保守拒绝借用捕获返回，覆盖Box/RefCell/Rc，保持不逃逸借用/自有捕获允许。
+- lower_struct_lit修复struct-update覆盖Box/RefCell/数组/集合/String槽时遗漏释放；Box<Rc>与RefCell<Rc>计数回归为2，基线为3。
+- 第二批lower_block_into保留内层view registry到tail检查，保守拒借用dyn block-result；14个原生回归、slabob281/0通过。版本epoch76，准备提交推送（本文件与第二批一起提交，以git log确认实际SHA）。
+- test/slafix/*.sla共14例；tools/slafix_regressions.py原生编译执行/精确负例诊断脚本。
+- .github/workflows/sla-full-test.yml添加cloudshell-sla-fix push触发、原生回归、完整test_sla与defcache（独立运行）。
+- docs/cloudshell-sla-fix-20261229.md：本次结果与未闭合清单；旧审核快照不覆盖。
+
+## 3. 已运行验证与真实结果
+- OCaml4.14.1，Dune3.14.2临时bootstrap：/tmp/opencode/slafix-tools/dune-3.14.2/dune.exe。
+- dune build -j2 bin/main.exe test/test_sla.exe test/sla_def_cache_test.exe成功。最后epoch75构建通过，epoch76只变版本常量，接手需重建。
+- python3 tools/slafix_regressions.py：14 passed; 0 failed；正例真实native exit42/空stdout，负例编译拒且含borrowed capture。
+- ./_build/default/test/test_sla.exe --only-slabob：281 passed; 0 failed; 0 skipped，/tmp/opencode/slafix-slabob-block.log，rc文件=0。
+- git diff --check通过；三只读仓git status --short均空。
+- epoch74原生反例：dyn借用返回compile=0（不安全但一次native exit42不能证明安全）；update_box_rc native exit3（预期42，计数3 vs2）；extend_slice/extend_slice_param均42，未复现旧文档垃圾值。
+- 07cfbf4已SSH推送，git ls-remote远程头一致。GHA https://github.com/layola13/ocaml-sci/actions/runs/52446175011 最后in_progress（apt步骤），尚无全量结果。未在本地跑全量。
+
+## 4. 未完成事项与下一步第一条指令
+1. 阅读本文件及docs/cloudshell-sla-fix-20261229.md，git status/log确认第二批已提交推送；重建epoch76，跑14个native小回归；用GitHub公开API查cloudshell-sla-fix最新GHA，等全量结果并修真实失败。gh未登录但公开API可读，SSH gcp1已认证。
+2. 优先修dyn逃逸残余：block内把借用dyn赋给外层变量、借用经嵌套pair/函数参数转发、heap env每coercion泄漏。当前$dyn:标记在call摘要/参数传递可能丢失，不能认定完整生命周期系统已闭合。正确性优先、不能以warning替代安全。
+3. 扩大struct-update数组/集合/String与深释放/别名/宏双释/weak同名原生回归；小批bob整程序复测首墙。274执行证据、1042sweep、framed/cap/cold38、分支收敛均未完成。SA/OCOC受禁改/暂停约束，问题只能只读复现和移交，不能擅自恢复或删除分支。
+
+## 5. 关键约束与已排雷结论
+- 用户定版：不动SA编译器，SLA生成SA文本自由；&mut直接/间接返回冻结；bob src零改动；不查Rattle证明；全量GHA，本地小批/子集/二分；正确性优先。
+- 用户最新要求：每次完成提交，最终cloudshell-sla-fix分支，gcp SSH key提交推送。不强推、不动主线、不创建PR或删远程分支。
+- 推送命令：GIT_SSH_COMMAND='ssh -o BatchMode=yes -o IdentitiesOnly=yes -i /home/sonygodx/.ssh/gcp1' git push git@github.com:layola13/ocaml-sci.git HEAD:refs/heads/cloudshell-sla-fix。
+- /home/sonygodx旧目录有用户工作，不碰；本次主仓路径/home/sonygodx/slafix/ocaml-sci。
+- 临时epoch74对照二进制/tmp/opencode/slafix-epoch74.exe，仅native对照；禁--run-file。工具临时文件可能重启丢失。
+- mem2reg疑点只能前端避开/只读SA探针，禁止修改emit_asm等SA文件。cold38也是SA后端优化，当前不能实施。OCOC不推进。
+- 已知限制：dyn env仍泄漏、只封返回/block-result，不是完整所有权；95/97 demos不能推出bob通过；GHA61.586s不能推出本地或新树达标；md5相同不能替代执行差分。
+- 工具工具调用约78~80轮安全交接点，继续前请新会话。
