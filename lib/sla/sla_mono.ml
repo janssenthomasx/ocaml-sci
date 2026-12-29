@@ -6272,10 +6272,19 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
          [dyn_subst] (a [pop]/match/iter element binder)
          still dispatches through the invoke wrapper when
          its environment type carries the signature and no
-         plain closure literal shadows it. *)
+         plain closure literal shadows it.  A let-bound
+         plain fn value ([let f = pick__ov_i32]) registers
+         in [closure_env] without entering [dyn_subst] and
+         is NOT a pair: it calls plainly below (overload
+         member symbol regression, GHA epoch72).  Genuine
+         pop/match/iter binders never register there. *)
       let binder_sig =
-        match List.assoc_opt name !(ctx.closure_env) with
-        | Some (Some _) -> None
+        match
+          ( List.assoc_opt name !(ctx.closure_env),
+            List.assoc_opt name env )
+        with
+        | Some (Some _), _ -> None
+        | Some None, Some (Closure_ty _) -> None
         | _ -> (
             match List.assoc_opt name env with
             | Some ty -> (
@@ -7978,6 +7987,14 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       let dyn_callee =
         match callee.edesc with
         | Closure _ -> None
+        | Ident name
+          when List.mem_assoc name !(ctx.closure_env)
+               && not (List.mem_assoc name !(ctx.dyn_subst))
+               && (match List.assoc_opt name env with
+                   | Some (Closure_ty _) -> true
+                   | _ -> false) ->
+            (* let-bound plain fn value, not a dyn pair *)
+            None
         | _ -> (
             match
               try infer_ty ctx subst env callee with _ -> None
