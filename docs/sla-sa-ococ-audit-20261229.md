@@ -1,14 +1,15 @@
 # SLA / SA / OCOC 现状与问题审核文档（2026-12-29）
 
-> 用途：交 GPT 独立审核。时点：2026-12-29 11:37 CST 起现核远程头（`git ls-remote`，只读）。
+> 用途：交 GPT 独立审核。时点：2026-12-29 12:55 CST 更新现核远程头（初版 11:37 CST）（`git ls-remote`，只读）。
 > 作者口径：小猫（SLA 编译器负责人）；SA/OCOC 他人线只写与小猫的对接面并注明来源时点，不冒认他人进度。
 > 约束（用户定版）：不动 SA 编译器、SLA 生成的 SA 文本自由；`&mut` 返回冻结；bob 源码零改动；不查 Rattle 证明；全量测试走 GitHub Actions（GHA），本地小批量/子集/二分；正确性优先于速度。
 
-## 0. 分支现头总表（2026-12-29 11:37 CST 现核）
+## 0. 分支现头总表（2026-12-29 12:55 CST 现核）
 
 | 线 | 仓库 | 分支 | 现头 | 说明 |
 |---|---|---|---|---|
-| SLA 主线 | layola13/ocaml-sci | `xiaomao-sla` | `5124819` | epoch 74，GHA run 52434851214 全绿（test_sla full + defcache full） |
+| SLA 主线 | layola13/ocaml-sci | `xiaomao-sla` | `5721258` | epoch 78，cloudshell-sla-fix 四批修复已合入（见 §1.2c）；第四批 GHA run 52450438672 |
+| SLA/Rattle 修复线 | layola13/ocaml-sci | `cloudshell-sla-fix` | `8561c3d` | gcp1 推送的修复分支；前四批已合主线，分支头已再前进、后续批次未审未合（时点口径） |
 | SA 上游（bear） | layola13/ocaml-sci | `bear-ocaml-asm` | `893034d` | 2026-12-28 已合并入 xiaomao-sla（epoch69，39e6911）；此后 bear 未再前进（现核仍 893034d） |
 | ocaml-sci 主干 | layola13/ocaml-sci | `main` | `db5fb79` | 非小猫工作线，仅备查 |
 | slabob 上游基线 | layola13/slabob | `main` | `68960398` | = bndrwe/bob 上游头，bob 零改动 |
@@ -46,6 +47,13 @@ OCaml 实现的 SLA 语言前端：解析 SLA/Rattle 兼容语法 → 所有权/
   - B-4 整程序未通：demo 全通≠bob 通，首错链与 warning 数见 1.2；.pipe 文件（304 个）未纳入编译面，渲染管线语义未验。
   - B-5 速度差距：编译约慢 Rattle 4 倍（fib32 口径），大工程冷编差距待 bob 整程序通后实测，勿用小 demo 外推。
 
+### 1.2c cloudshell-sla-fix 四批修复（2026-12-29 中午，SLA/Rattle 正确性主线）
+外部修复线（gcp1 推送，分支 `cloudshell-sla-fix`，不直接改主线）按已验证批次提交，小猫逐批审 diff、独立复验后合入 `xiaomao-sla`。仓内依据：`docs/cloudshell-sla-fix-20261229.md`、根 `HANDOFF.md`、回归运行器 `tools/slafix_regressions.py` 与 `test/slafix/`。
+- **第一批 `07cfbf4` + 第二批 `df04c2f`（epoch 75–76，已合主线 df04c2f）**：封 dyn 借用捕获返回漏洞——借用捕获的 dyn Fn 经直接返回、别名、Vec/struct 包装、嵌套 block/block-result 逃逸（以前能编译、悬垂风险）现保守拒绝，含 &mut 捕获；修 struct-update 覆盖 Box/RefCell 等拥有资源字段时漏释放（Box<Rc<i32>> 基线引用计数 3，修复后预期 2）。14 个原生回归 14/14、slabob 子集 281/0；第一批 GHA 全绿，小猫独立复验一致后合入。
+- **第三批 `84f6dd5`（epoch 77，已合主线，GHA run 52449939682 全绿）**：封借用捕获 dyn 另外两条逃逸路——在 block/if/for 里写入外层变量/Vec、经 forward 函数转发绕过检查；自有捕获同形仍正常 exit42。改动 `lib/sla/sla_lower.ml` +27 行 + 7 个新回归；小猫复验原生回归 21/21、slabob 子集 281/0。
+- **第四批 `5721258`（epoch 78，已合主线现头，GHA run 52450438672）**：dyn env 引用计数 + 捕获释放——闭包销毁后捕获 Rc 计数错误为 3（应为 1），根因 heap env 不释放且复制了临时 env 捕获值；env 加引用计数、经 vtable 释放捕获内容，同步复制与借用调用路径，并修正 SLA_MOVE=0 时临时 pair 多留一份环境引用。原生回归 32/0、SLA_MOVE=0 子集 6/0、slabob 子集 281/0。
+- **未闭合（如实，不宣称全部修复）**：dyn 完整寿命/所有权系统（provenance 标记可能在调用摘要/参数传播中丢失）、深释放、别名、imported macro 双释、weak 同名、struct-update 更多资源类型、小堆压力探针超时未验收、bob 整程序 compile+run、274 crates 执行证据、1042 tests sweep、framed/cap/cold38。SA、bob 源码、暂停中的 OCOC 均未改动。
+
 ### 1.3 冷编译与 cold38
 - 口径：`tools/coldbuild_ococc.sh --cold --object --emit-obj --jobs4` + SA_TIMING 四段，语料 framed-clean 274 crates。
 - 结论：**GHA 口径 274 冷编 61.586s ≤99s 达标**（jobs4，run 51974040138，方差约 1.6x）；旧本地最佳 114.503s；**本地同口径未实测**（本机 MemAvailable 长期 0.2–1.6GB，2026-12-29 11:37 CST 约 0.79GB，重构建门槛 ≥4GB）。GHA 与本地口径不混比。
@@ -62,8 +70,8 @@ BEAR framed SAUNIT1/SAOBJ1，274/274 rc0 fallback0；前端 `sla build --framed`
 - **S-2 demos 暂停**：1172/1256 实测、约 80 拒绝、stdout 未差分（用户令先核心后 demos）。待审：恢复 demos 时的差分口径。
 - **S-3 tests 1042 未 sweep**；弱符号同名静默错绑风险未闭。待审：sweep 策略与弱符号规则。
 - **S-4 `&mut` 返回冻结**：只作参数不逃逸，禁直接/间接返回（含 struct/泛型/容器包装），无法证明直接拒绝；只读借用返回源自 receiver 同寿命放行（生命周期省略，2026-12-27 批准）。速度稳定后下个版本再议。待审：冻结解除的前置证明条件是否充分。
-- **S-5 drop 深释放静默错族、struct update 别名差分、imported macro 双释**：已知 P0 静默错面。待审：最小复现集与回归门设计。
-- **S-6 dyn 残余**：Vec<dyn Fn>/Box<dyn Fn>/heap env 逃逸已通（epoch72）；残余方法实参位 dyn/impl 强制转换、impl Trait 返回位、rchunks/windows for-head、get_mut(lo..hi) packed 写回未做，均为响亮拒/未建模。dyn env 逃逸悬垂检查面请重点审。
+- **S-5 drop 深释放静默错族、struct update 别名差分、imported macro 双释**：struct-update 覆盖拥有资源字段漏释放已修（§1.2c 第一/二批，Rc 3→2）；深释放、别名、宏双释、struct-update 更多资源类型仍未闭合。待审：最小复现集与回归门设计。
+- **S-6 dyn 残余**：Vec<dyn Fn>/Box<dyn Fn>/heap env 逃逸已通（epoch72）；借用捕获逃逸返回/外层写入/forward 转发已封（epoch75–77），dyn env 泄漏已修（epoch78，Rc 3→1，§1.2c）；但 dyn 完整寿命/所有权未闭合（provenance 可能在调用摘要/参数传播中丢失，warning 不能替代安全保证），小堆压力探针超时未验收。残余方法实参位 dyn/impl 强制转换、impl Trait 返回位、rchunks/windows for-head、get_mut(lo..hi) packed 写回未做。dyn 寿命系统请重点审。
 - **S-7 真原子/spawn**：AtomicUsize/Ordering 为 u64 槽标量降级+竞态 warning（crew 并行有竞态明示）；thread::scope 串行降级 warning；spawn join 未做。待审：降级 warning 是否足以防误用。
 - **S-8 兼容放宽误伤 native**：epoch69 Vec.clear 未加 is_rattle_compat 门泄漏 native 拒绝（GHA 红 2 例，7a1d7ad6 修绿）。教训：兼容面必须门内。待审：门控审计方法。
 - **S-9 slabob 分支分叉**：`xiaomao-slabob=8723312` 与 demos 分支 e3b26d1 历史分叉，demos 推不进移植线；fine-token 对 slabob 只读，SSH deploy key 推。处置待裁定 cherry-pick 或接受新分支合并。待审：分支收敛方案。
@@ -97,8 +105,8 @@ SA 问题清单（对接面）：
 ## 4. 请 GPT 重点审核的问题
 - Q0：ocaml-sa 同名空分支删除与分支命名防混淆。
 - Q1：demo 95/97 全通对 bob 整程序 compile+run 的推论边界——组合形还缺什么类？
-- Q2：S-1/S-5 静默错面（drop 深释放、别名、双释、弱符号）的最小复现与回归门是否完备？
-- Q3：`&mut` 冻结 + 生命周期省略的安全论证缺口；dyn env 逃逸/heap env 所有权是否闭合？
+- Q2：S-1/S-5 静默错面（深释放、别名、宏双释、弱符号；struct-update 漏释放已修）在四批修复后的最小复现与回归门是否完备？
+- Q3：`&mut` 冻结 + 生命周期省略的安全论证缺口；四批修复后 dyn 借用捕获逃逸封锁与 env 引用计数是否闭合，还是 provenance 丢失面仍有绕过路径？
 - Q4：cold38 五刀顺序、38e C 方案字节等价论证、md5 硬门充分性；GHA 61.586s 口径可否对外宣称达标？
 - Q5：framed 保留规则/字节等价未闭时 opt-in 的风险面；A-1 mem2reg 疑点归属。
 - Q6：兼容门（is_rattle_compat）审计方法，防 S-8 类泄漏复发。
