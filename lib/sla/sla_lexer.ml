@@ -565,6 +565,67 @@ let next_raw st =
            (* slabob P0-G: byte literals [b'x'] / [b"..."] (the
               [b] prefix is never a valid juxtaposition after an
               identifier, so this cannot steal a variable). *)
+           (* demo-96: raw strings [r"..."] / [r#"..."#] (and
+              byte-raw [br#"..."#]); the prefix is never a
+              valid juxtaposition after an identifier, so this
+              cannot steal a variable.  Content is re-quoted
+              with escapes as an ordinary string literal. *)
+           let raw_prefix =
+             if stop = start + 1 && c = 'r' then Some stop
+             else if stop = start + 2 && c = 'b' && src.[start + 1] = 'r'
+             then Some stop
+             else None
+           in
+           let raw_scan () =
+             match raw_prefix with
+             | None -> None
+             | Some q0 ->
+                 let rec hashes i =
+                   if i < len && src.[i] = '#' then hashes (i + 1)
+                   else i
+                 in
+                 let q = hashes q0 in
+                 if q >= len || src.[q] <> '"' then None
+                 else
+                   let nh = q - q0 in
+                   let rec find i =
+                     if i >= len then None
+                     else if src.[i] = '"' then
+                       let rec ok j k =
+                         k = 0 || (j < len && src.[j] = '#'
+                                   && ok (j + 1) (k - 1))
+                       in
+                       if ok (i + 1) nh then Some (i, i + 1 + nh)
+                       else find (i + 1)
+                     else find (i + 1)
+                   in
+                   (match find (q + 1) with
+                    | None -> None
+                    | Some (content_end, stop') ->
+                        let content =
+                          String.sub src (q + 1) (content_end - q - 1)
+                        in
+                        let buf = Buffer.create (String.length content + 2) in
+                        Buffer.add_char buf '"';
+                        String.iter
+                          (fun ch ->
+                            match ch with
+                            | '"' -> Buffer.add_string buf "\\\""
+                            | '\\' -> Buffer.add_string buf "\\\\"
+                            | '\n' -> Buffer.add_string buf "\\n"
+                            | '\r' -> Buffer.add_string buf "\\r"
+                            | '\t' -> Buffer.add_string buf "\\t"
+                            | _ -> Buffer.add_char buf ch)
+                          content;
+                        Buffer.add_char buf '"';
+                        Some (Buffer.contents buf, stop'))
+           in
+           (match raw_scan () with
+            | Some (text, stop') ->
+                st.i <- stop';
+                make_lexeme st (String_lit text)
+                  (String.sub src start (stop' - start)) start
+            | None ->
            if stop = start + 1 && c = 'b' && stop < len
               && src.[stop] = '\''
            then
@@ -597,7 +658,7 @@ let next_raw st =
              if is_keyword text then
                make_lexeme st (Keyword text) text start
              else make_lexeme st (Ident text) text start
-           end
+           end)
        | c when is_digit c -> scan_number st start
        | _ -> make st Invalid start)
     end

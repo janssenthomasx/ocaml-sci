@@ -1344,6 +1344,21 @@ and parse_ty_args ?(sugar_ok = true) st =
     if accept_lifetime st then
       if accept_sym st Sla_lexer.Comma then one ()
       else None
+    else if st.rattle_compat
+            && (match kind st with
+                | Sla_lexer.Ident _ ->
+                    st.toks.(min (st.pos + 1)
+                               (Array.length st.toks - 1))
+                      .Sla_lexer.kind
+                    = Sla_lexer.Symbol Sla_lexer.Equal
+                | _ -> false)
+    then begin
+      (* demo-89: associated-type binding [Trait<Out = i32>]
+         in bound/type position; the binding is recorded by
+         dropping it (bounds are not checked downstream). *)
+      advance st; advance st;
+      Some (parse_ty ~sugar_ok st)
+    end
     else Some (parse_ty ~sugar_ok st)
   in
   let rec rest acc =
@@ -1494,6 +1509,18 @@ let rec parse_binder st =
      is accepted and dropped. *)
   if accept_sym st Sla_lexer.Ampersand then
     ignore (accept_kw st "mut");
+  (* demo-87: [ref x] / [ref mut x] binder: the value is
+     handed over by value in this frontend, so [ref] is
+     accepted and dropped (downgrade; writes through the
+     binder do not reach the place). *)
+  if st.rattle_compat
+     && (match kind st with
+         | Sla_lexer.Ident "ref" -> advance st; true | _ -> false)
+  then begin
+    ignore (accept_kw st "mut");
+    Sla_error.warn (span st)
+      "ref binder is downgraded to a by-value binding        (writes through it do not reach the place)"
+  end;
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
       advance st;
@@ -1837,10 +1864,14 @@ and parse_nullish st =
   | Sla_lexer.Symbol Sla_lexer.Range when not st.no_range_expr ->
       let sp = span st in
       advance st;
-      (match kind st with
-       | Sla_lexer.Symbol Sla_lexer.Equal ->
-           unsupported st "inclusive ranges (..=)"
-       | _ -> ());
+      let inclusive =
+        match kind st with
+        | Sla_lexer.Symbol Sla_lexer.Equal ->
+            if not st.rattle_compat then
+              unsupported st "inclusive ranges (..=)";
+            advance st; true
+        | _ -> false
+      in
       let hi =
         match kind st with
         | Sla_lexer.Symbol
@@ -1849,6 +1880,16 @@ and parse_nullish st =
             | Sla_lexer.R_brace) ->
             { edesc = Call ("__sla_range_end", []); espan = sp }
         | _ -> parse_binary st 0
+      in
+      (* demo-85: [lo..=hi] value range desugars to the
+         half-open [lo..hi+1] placeholder (integer bounds). *)
+      let hi =
+        if inclusive then
+          { edesc =
+              Binary (Add, hi,
+                      { edesc = Int_lit ("1", None); espan = sp });
+            espan = sp }
+        else hi
       in
       { edesc = Call ("__sla_range", [ lhs; hi ]); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Question_question ->
@@ -5206,6 +5247,12 @@ and parse_let st =
             loop ()
         | _ ->
             ignore (accept_kw st "mut");
+            (* demo-87: shorthand [ref x] field binder *)
+            if st.rattle_compat
+               && (match kind st with
+                   | Sla_lexer.Ident "ref" -> advance st; true
+                   | _ -> false)
+            then ignore (accept_kw st "mut");
             let field = expect_ident st "a struct pattern field" in
             let binder =
               if accept_sym st Sla_lexer.Colon then parse_binder st
@@ -5603,11 +5650,23 @@ and parse_for st =
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.Range ->
       advance st;
-      (match kind st with
-       | Sla_lexer.Symbol Sla_lexer.Equal ->
-           unsupported st "inclusive ranges (..=)"
-       | _ -> ());
+      let inclusive =
+        match kind st with
+        | Sla_lexer.Symbol Sla_lexer.Equal ->
+            if not st.rattle_compat then
+              unsupported st "inclusive ranges (..=)";
+            advance st; true
+        | _ -> false
+      in
       let hi = parse_expr st in
+      let hi =
+        if inclusive then
+          { edesc =
+              Binary (Add, hi,
+                      { edesc = Int_lit ("1", None); espan = sp });
+            espan = sp }
+        else hi
+      in
       let body = parse_block st in
       ignore (accept_sym st Sla_lexer.Semicolon);
       { sdesc = For (plain_name (), lo, hi, body); sspan = sp }
@@ -6194,6 +6253,34 @@ let parse_func ?(fcaps = None) ?(ffails = None) ?(is_pub = false) ?(fno_mangle =
         skip_contracts ()
     | _ -> ()
   in
+  (* demo-88: [where T: Bound, ...] clause (bob uses 0;
+     SLA document surface): bounds are dropped like
+     [<T: Bound>] bounds, which downstream never checks. *)
+  (match kind st with
+   | Sla_lexer.Ident "where" when st.rattle_compat ->
+       advance st;
+       let angle = ref 0 and paren = ref 0 in
+       let rec skip () =
+         match kind st with
+         | Sla_lexer.Eof -> err st "unterminated where clause"
+         | Sla_lexer.Symbol Sla_lexer.L_brace
+           when !angle = 0 && !paren = 0 -> ()
+         | Sla_lexer.Symbol Sla_lexer.Semicolon
+           when !angle = 0 && !paren = 0 -> ()
+         | Sla_lexer.Symbol Sla_lexer.Less_than ->
+             incr angle; advance st; skip ()
+         | Sla_lexer.Symbol Sla_lexer.Greater_than ->
+             if !angle > 0 then decr angle; advance st; skip ()
+         | Sla_lexer.Symbol Sla_lexer.Greater_greater ->
+             angle := max 0 (!angle - 2); advance st; skip ()
+         | Sla_lexer.Symbol Sla_lexer.L_paren ->
+             incr paren; advance st; skip ()
+         | Sla_lexer.Symbol Sla_lexer.R_paren ->
+             if !paren > 0 then decr paren; advance st; skip ()
+         | _ -> advance st; skip ()
+       in
+       skip ()
+   | _ -> ());
   skip_contracts ();
   let result =
     match kind st with
@@ -6269,6 +6356,8 @@ let parse_aggregate_decl st is_union =
       advance st;
       let saved_tparams = st.tparams in
       st.tparams <- stparams;
+      let saved_const_tparams = st.const_tparams in
+      st.const_tparams <- st.last_const_tparams;
       let fields = ref [] in
       let idx = ref 0 in
       let rec loop () =
@@ -6284,6 +6373,7 @@ let parse_aggregate_decl st is_union =
       in
       loop ();
       st.tparams <- saved_tparams;
+      st.const_tparams <- saved_const_tparams;
       ignore (accept_sym st Sla_lexer.Semicolon);
       Struct
         { sname; stparams; sfields = List.rev !fields;
@@ -6292,6 +6382,8 @@ let parse_aggregate_decl st is_union =
   expect_sym st Sla_lexer.L_brace "'{' after struct name";
   let saved_tparams = st.tparams in
   st.tparams <- stparams;
+  let saved_const_tparams = st.const_tparams in
+  st.const_tparams <- st.last_const_tparams;
   let fields = ref [] in
   let rec loop () =
     match kind st with
@@ -6307,6 +6399,7 @@ let parse_aggregate_decl st is_union =
   in
   loop ();
   st.tparams <- saved_tparams;
+  st.const_tparams <- saved_const_tparams;
   ignore (accept_sym st Sla_lexer.Semicolon);
   Struct
     { sname; stparams; sfields = List.rev !fields;
@@ -6475,6 +6568,7 @@ let accept_hint_attrs st =
         in
         (match aname with
          | "inline" | "cold" | "unconfined" | "total" | "allow"
+         | "must_use"
          | "global_allocator" | "targets" ->
              if accept_sym st Sla_lexer.L_paren then begin
                let depth = ref 1 in
@@ -6595,6 +6689,31 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
   in
   let ret_borrow_origin = st.slice_origin in
   st.slice_origin <- None;
+  (* demo-88: method [where ...] clause, dropped like
+     [<T: Bound>] bounds. *)
+  (match kind st with
+   | Sla_lexer.Ident "where" when st.rattle_compat ->
+       advance st;
+       let angle = ref 0 and paren = ref 0 in
+       let rec skip () =
+         match kind st with
+         | Sla_lexer.Eof -> err st "unterminated where clause"
+         | Sla_lexer.Symbol (Sla_lexer.L_brace | Sla_lexer.Semicolon)
+           when !angle = 0 && !paren = 0 -> ()
+         | Sla_lexer.Symbol Sla_lexer.Less_than ->
+             incr angle; advance st; skip ()
+         | Sla_lexer.Symbol Sla_lexer.Greater_than ->
+             if !angle > 0 then decr angle; advance st; skip ()
+         | Sla_lexer.Symbol Sla_lexer.Greater_greater ->
+             angle := max 0 (!angle - 2); advance st; skip ()
+         | Sla_lexer.Symbol Sla_lexer.L_paren ->
+             incr paren; advance st; skip ()
+         | Sla_lexer.Symbol Sla_lexer.R_paren ->
+             if !paren > 0 then decr paren; advance st; skip ()
+         | _ -> advance st; skip ()
+       in
+       skip ()
+   | _ -> ());
   (* slabob R6: proof-only [ensures { ... }] / [requires
      { ... }] clauses (math.rt Put::put) are skipped;
      proofs are out of scope for this frontend. *)
@@ -7997,6 +8116,7 @@ let rec parse_mod_decl st prefix : decl list =
              add (parse_derive_decl st);
              st.mod_prefix <- saved_prefix
          | "inline" | "cold" | "unconfined" | "total" | "allow"
+         | "must_use"
          | "global_allocator" | "targets" ->
              if accept_sym st Sla_lexer.L_paren then begin
                let depth = ref 1 in
@@ -8509,7 +8629,80 @@ let rec parse_decl st : decl list =
       (match aname with
        | "derive" ->
            parse_derive_decl st
+       | "cfg" ->
+           (* demo-93: #[cfg(...)] at declaration level:
+              any/all/not over unix/target_os="linux"/
+              target_arch="x86_64" (true here); unknown cfg
+              names are false, warned.  A false cfg parses
+              and drops the following declaration. *)
+           let toks = ref [] in
+           if accept_sym st Sla_lexer.L_paren then begin
+             let depth = ref 1 in
+             while !depth > 0 do
+               (match kind st with
+                | Sla_lexer.Eof ->
+                    err st "unterminated cfg arguments"
+                | Sla_lexer.Symbol Sla_lexer.L_paren ->
+                    incr depth; toks := "(" :: !toks
+                | Sla_lexer.Symbol Sla_lexer.R_paren ->
+                    decr depth;
+                    if !depth > 0 then toks := ")" :: !toks
+                | Sla_lexer.Ident n | Sla_lexer.Keyword n ->
+                    toks := n :: !toks
+                | Sla_lexer.String_lit lit -> toks := lit :: !toks
+                | Sla_lexer.Symbol Sla_lexer.Equal ->
+                    toks := "=" :: !toks
+                | Sla_lexer.Symbol Sla_lexer.Comma ->
+                    toks := "," :: !toks
+                | _ -> ());
+               advance st
+             done
+           end;
+           expect_sym st Sla_lexer.R_bracket "']' after cfg";
+           let toks = List.rev !toks in
+           let rec eval = function
+             | "any" :: "(" :: rest -> eval_list true rest
+             | "all" :: "(" :: rest -> eval_list false rest
+             | "not" :: "(" :: rest ->
+                 let v, _ = eval_one rest in not v
+             | "unix" :: _ -> true
+             | "target_os" :: "=" :: "\"linux\"" :: _ -> true
+             | "target_arch" :: "=" :: "\"x86_64\"" :: _ -> true
+             | _ -> false
+           and eval_one toks =
+             (* returns value and tokens past this cfg expr *)
+             match toks with
+             | ("any" | "all" | "not") :: "(" :: rest ->
+                 let rec skip depth = function
+                   | [] -> []
+                   | "(" :: r -> skip (depth + 1) r
+                   | ")" :: r ->
+                       if depth = 1 then r else skip (depth - 1) r
+                   | _ :: r -> skip depth r
+                 in
+                 (eval toks, skip 1 rest)
+             | _ :: "=" :: _ :: rest -> (eval toks, rest)
+             | _ :: rest -> (eval toks, rest)
+             | [] -> (false, [])
+           and eval_list is_any toks =
+             let rec go acc = function
+               | ")" :: _ | [] -> acc
+               | "," :: rest -> go acc rest
+               | rest ->
+                   let v, rest' = eval_one rest in
+                   go (if is_any then acc || v else acc && v) rest'
+             in
+             go (not is_any) toks
+           in
+           Sla_error.warn sp
+             "cfg attribute evaluated for unix/x86_64-linux;               unknown cfg names are false (downgrade)";
+           if eval toks then parse_decl st
+           else begin
+             ignore (parse_decl st);
+             if kind st = Sla_lexer.Eof then [] else parse_decl st
+           end
        | "inline" | "cold" | "unconfined" | "total" | "allow"
+         | "must_use"
        | "global_allocator" | "targets" ->
            (* optional (args) token soup, balanced parens *)
            if accept_sym st Sla_lexer.L_paren then begin
@@ -10008,9 +10201,9 @@ let mr_panic_expand span inner =
    keep their literal as a string.  Only previously-rejected
    invocations are newly accepted, so no cache-epoch bump. *)
 let mr_builtin_names =
-  [ "panic"; "assert"; "matches"; "vec"; "free"; "put"; "cat";
-    "words"; "w"; "t"; "m"; "println"; "print"; "eprintln";
-    "eprint"; "format" ]
+  [ "panic"; "assert"; "debug_assert"; "matches"; "vec"; "free";
+    "put"; "cat"; "words"; "w"; "t"; "m"; "println"; "print";
+    "eprintln"; "eprint"; "format"; "cfg"; "concat"; "env" ]
 
 let mr_split_top (sep : Sla_lexer.symbol) toks =
   let rec go depth acc_rev cur_rev = function
@@ -10058,7 +10251,7 @@ let mr_builtin_expand ~mname span inner =
       in
       id mname :: sym Sla_lexer.L_paren "(" :: inner
       @ [ sym Sla_lexer.R_paren ")" ]
-  | "assert" -> (
+  | "assert" | "debug_assert" -> (
       match mr_split_top Sla_lexer.Comma inner with
       | cond :: rest when cond <> [] ->
           let msg =
@@ -10198,6 +10391,82 @@ let mr_builtin_expand ~mname span inner =
       | _ ->
           mr_err span
             "simd_swizzle! needs a value and lane indices")
+  | "cfg" -> (
+      (* demo-93: cfg! evaluates any()/all()/not() over
+         unknown cfg names as false (no target cfg set is
+         modelled), warned as a downgrade. *)
+      let rec eval toks =
+        match toks with
+        | [ { Sla_lexer.kind = Sla_lexer.Ident "any"; _ };
+            { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.L_paren; _ };
+            { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.R_paren; _ } ] ->
+            false
+        | [ { Sla_lexer.kind = Sla_lexer.Ident "all"; _ };
+            { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.L_paren; _ };
+            { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.R_paren; _ } ] ->
+            true
+        | { Sla_lexer.kind = Sla_lexer.Ident ("any" | "all" as op); _ }
+          :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.L_paren; _ }
+          :: rest -> (
+            match List.rev rest with
+            | { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.R_paren; _ }
+              :: rev_inner ->
+                let parts =
+                  mr_split_top Sla_lexer.Comma (List.rev rev_inner)
+                in
+                if op = "any" then List.exists eval parts
+                else List.for_all eval parts
+            | _ -> false)
+        | { Sla_lexer.kind = Sla_lexer.Ident "not"; _ }
+          :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.L_paren; _ }
+          :: rest -> (
+            match List.rev rest with
+            | { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.R_paren; _ }
+              :: rev_inner ->
+                not (eval (List.rev rev_inner))
+            | _ -> false)
+        | _ -> false
+      in
+      Sla_error.warn span
+        "cfg! evaluated with no modelled target cfg set          (unknown cfg names are false; downgrade)";
+      [ id (if eval inner then "true" else "false") ])
+  | "concat" -> (
+      (* demo-99: concat! joins string literal arguments. *)
+      let parts =
+        List.filter_map
+          (function
+            | [ { Sla_lexer.kind = Sla_lexer.String_lit lit; _ } ]
+              when String.length lit >= 2 ->
+                Some (String.sub lit 1 (String.length lit - 2))
+            | _ -> None)
+          (mr_split_top Sla_lexer.Comma inner)
+      in
+      if List.length parts
+         <> List.length (mr_split_top Sla_lexer.Comma inner)
+      then
+        mr_err span "concat! needs string literal arguments"
+      else
+        [ mr_make
+            (Sla_lexer.String_lit
+               ("\"" ^ String.concat "" parts ^ "\""))
+            ("\"" ^ String.concat "" parts ^ "\"") span ])
+  | "env" -> (
+      (* demo-99: env! reads the build environment; a
+         missing variable is the empty string, warned. *)
+      match inner with
+      | [ { Sla_lexer.kind = Sla_lexer.String_lit lit; _ } ]
+        when String.length lit >= 2 -> (
+          let name = String.sub lit 1 (String.length lit - 2) in
+          match Sys.getenv_opt name with
+          | Some v when not (String.contains v '"') ->
+              [ mr_make (Sla_lexer.String_lit ("\"" ^ v ^ "\""))
+                  ("\"" ^ v ^ "\"") span ]
+          | _ ->
+              Sla_error.warn span
+                (Printf.sprintf
+                   "env!(%S) not set (or unquotable) at build                     time; empty string (downgrade)" name);
+              empty_string)
+      | _ -> mr_err span "env! needs one string literal argument")
   | "free" | "put" -> unit_block
   | "cat" | "words" -> empty_string
   | "w" -> [ mr_make (Sla_lexer.Int_lit "0") "0" span ]
@@ -10211,7 +10480,7 @@ let mr_builtin_expand ~mname span inner =
         (Printf.sprintf
            "unknown macro %s!: no macro_rules! %s is defined \
             before this use in this file, and it is not a slabob \
-            builtin (panic!/assert!/matches!/vec! and the \
+            builtin (panic!/assert!/debug_assert!/matches!/vec!/cfg!/concat!/env! and the \
             single-module stubs free!/put!/cat!/words!/w!/t!/m!)"
            mname mname)
 

@@ -8826,6 +8826,16 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
                 err e.espan
                   "unary '-' requires an integer or float operand"))
   | Unary (Not, inner)
+    when Sla_error.is_rattle_compat ()
+         && (match static_ty ctx env inner with
+             | Some (Prim t) -> is_integer_ty t
+             | _ -> (match inner.edesc with
+                     | Int_lit _ -> true | _ -> false)) ->
+      (* demo-85: Rust [!x] on an integer is bitwise not
+         (bool keeps logical not below). *)
+      lower_expr ctx env ~expected
+        { edesc = Unary (Bit_not, inner); espan = e.espan }
+  | Unary (Not, inner)
     when simd_info_of_ty (static_ty ctx env inner) <> None
          || mask_info_of_ty (static_ty ctx env inner) <> None
          || is_u128_ty (static_ty ctx env inner) ->
