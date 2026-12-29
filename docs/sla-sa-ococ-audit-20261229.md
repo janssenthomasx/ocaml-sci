@@ -8,7 +8,7 @@
 
 | 线 | 仓库 | 分支 | 现头 | 说明 |
 |---|---|---|---|---|
-| SLA 主线 | layola13/ocaml-sci | `xiaomao-sla` | `5721258` | epoch 78，cloudshell-sla-fix 四批修复已合入（见 §1.2c）；第四批 GHA run 52450438672 |
+| SLA 主线 | layola13/ocaml-sci | `xiaomao-sla` | `5721258` | epoch 78 起，cloudshell-sla-fix 四批修复已合入（见 §1.2c）；第四批 GHA run 52450438672；本文档提交时主线已再前进至 32b4527（fix(sla): pass dyn pair by ref at invoke sites，父 5721258，后续批次不在四批口径内） |
 | SLA/Rattle 修复线 | layola13/ocaml-sci | `cloudshell-sla-fix` | `8561c3d` | gcp1 推送的修复分支；前四批已合主线，分支头已再前进、后续批次未审未合（时点口径） |
 | SA 上游（bear） | layola13/ocaml-sci | `bear-ocaml-asm` | `893034d` | 2026-12-28 已合并入 xiaomao-sla（epoch69，39e6911）；此后 bear 未再前进（现核仍 893034d） |
 | ocaml-sci 主干 | layola13/ocaml-sci | `main` | `db5fb79` | 非小猫工作线，仅备查 |
