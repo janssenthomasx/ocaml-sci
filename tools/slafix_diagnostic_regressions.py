@@ -57,6 +57,21 @@ def main():
             ("trait-ref-mut-return", "struct Item { v: i32 } trait Piece { fn borrow(self) -> &mut Item; } "
              "impl Piece for &mut Item { fn borrow(self) -> &mut Item { self } } "
              "fn main() -> i32 { return 42; }", "&mut return values are frozen", "&mut return values are frozen"),
+            ("box-str-borrow", "fn take(s: &str) -> i32 { if str_eq(s, \"hello\") { 42 } else { 1 } } "
+             "fn main() -> i32 { let s = Box::new(String::from(\"hello\")); return take(&s); }",
+             "ref argument passed to plain parameter", None),
+            ("box-str-owned", "fn take(s: String) -> i32 { 42 } "
+             "fn main() -> i32 { let s = Box::new(String::from(\"hello\")); return take(&s); }",
+             "ref argument passed to plain parameter", "ref argument passed to plain parameter"),
+            ("box-str-mut", "fn take(s: &str) -> i32 { 42 } "
+             "fn main() -> i32 { let mut s = Box::new(String::from(\"hello\")); return take(&mut s); }",
+             "ref argument passed to plain parameter", "ref argument passed to plain parameter"),
+            ("box-nonstr", "fn take(s: &str) -> i32 { 42 } "
+             "fn main() -> i32 { let s = Box::new(42); return take(&s); }",
+             "ref argument passed to plain parameter", "expected a string"),
+            ("rc-str-borrow", "fn take(s: &str) -> i32 { 42 } "
+             "fn main() -> i32 { let s = Rc::new(String::from(\"hello\")); return take(&s); }",
+             "ref argument passed to plain parameter", "expected a string"),
         ]
         for case, body, native_error, compat_error in pairs:
             for mode, prefix, diagnostic in (("native", "", native_error),

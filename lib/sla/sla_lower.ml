@@ -19075,8 +19075,20 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
         (* [&str] is normalised to a borrowed (ptr,len) ABI, not a
            pref slot. Rattle's explicit [&String] spelling borrows
            those bytes too; it must not hit the plain-value ref veto.
+           A Box chain borrows the same pair through its pointee homes.
            Owned String and all non-string parameters keep that veto. *)
-        inner
+        let rec is_string = function
+          | Prim Sa_types.Ptr -> true
+          | Box_ty t -> is_string t
+          | _ -> false
+        in
+        let rec string_place place =
+          match static_ty ctx env place with
+          | Some (Box_ty t) when is_string t ->
+              string_place { edesc = Deref place; espan = place.espan }
+          | _ -> place
+        in
+        string_place inner
     | _ -> arg
   in
   (* Ref arguments | Ref_mut arguments (unit 21 slice S2): a [&] parameter takes a

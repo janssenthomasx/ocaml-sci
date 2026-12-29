@@ -115,3 +115,14 @@ fork 元数据使用权限受限的临时文件，避免父进程 wait、子进�
 - 成对 native/compat 门及跨模块 mangled 类型执行增至 **diagnostic26/0**；views59/0/0、slabob281/0/0、既有新增20例20/0、link20/0。全量仍只 GHA，native runner80例、moves-disabled54例。
 - 未修改 bob 再编译已经越过 cli.rt:99，目前首错 **`src/cli.rt:124:10: expected a string, but 's' has type Box<ptr>`**，exit1。最终epoch83编译器复测日志 `/tmp/opencode/sla-review-bob-epoch83.log`；`rig.rt:168 -> &mut Bone` 冻结冲突和其他未闭合项不变；SA、bob源码、proofs 均未动。
 - 本批单独提交/push 后需核对 epoch83 GHA；不能将 epoch82 绿灯替代本批验收。
+
+### epoch83 最终验收
+
+`1fcf939833e73b231b1ec7bdeb83e1e33779b490` 的 [GHA52514497074](https://github.com/layola13/ocaml-sci/actions/runs/52514497074) **completed/success**，已核对head与完整日志：native80/0、moves-disabled54/0、link20/0、diagnostic26/0、test_sla全量1728/0/0、defcache774/0。以下 epoch84 不在该绿灯覆盖内。
+
+## 后续批：Box 字符串只读借用（epoch84）
+
+- cli.rt:124 缩减为 `take(&Box<String>)`。只在 Rattle compat 的 `pstr` 参数和显式只读 Ref 内，对终点为 String 的 Box 链构造 Deref，复用现有字符串 `(ptr,len)` 借用；不修改 SA，不把 Box 传入按值 String，不放行 Ref_mut、不接受非字符串 Box，native不变。
+- 两个原生执行正例覆盖单层/嵌套Box、重复借用和借用后显式读；三个拒绝例覆盖按值String、可变Ref和Box<i32>。默认和move0各 **5/0**，epoch80对照 **2/3**（其中Box<i32>旧入口也拒绝，但诊断不同）。成对native/compat门加Rc拒绝门后 **diagnostic36/0**；views59/0/0、slabob281/0/0、上一批9例和String2例合计11/0、link20/0。GHA native85/move0 59；全量只GHA。
+- 没有扩展到Rc：重复Rc<String>字符串借用探针在现有显式 `&*rc` 路径也产生 `MemoryLeak`，不能仅凭一次exit42放宽。临时 `&Box::new(String)` 与原显式 `&*Box::new(String)` 都被现有资源检查拒绝；本批不冒认临时所有权修复，不删除或压制该门。
+- 未改bob复测越过cli.rt:124，最新首错 **`src/cli.rt:132:21: expected a struct/enum value ... in sla unit 8`**，exit1，日志 `/tmp/opencode/sla-review-bob-epoch84.log`。冻结冲突及其它未闭合项保持。下一步缩减 `words!(s, '\n')`，本批提交后独立GHA验收。

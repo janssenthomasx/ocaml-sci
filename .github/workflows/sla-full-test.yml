@@ -56,6 +56,8 @@ jobs:
           trait_ref_readonly_reject trait_ref_shadow_reject
           trait_ref_match_shadow_reject trait_ref_ambiguous_reject
           trait_ref_mut_return_reject
+          bob_box_str_borrow box_str_borrow_nested box_str_owned_reject
+          box_str_mut_borrow_reject box_nonstr_borrow_reject
           dyn_drop_rc dyn_drop_nested dyn_drop_vec dyn_drop_fresh_arg
           dyn_drop_return dyn_drop_borrow_param
           deep_drop_box_param deep_drop_refcell_param deep_drop_box_vec

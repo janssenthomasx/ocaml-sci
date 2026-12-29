@@ -92,3 +92,9 @@
 - 修复命名引用 builtin trait 模板名含 `__` 的目标解析，借用参数派发恢复 Ref/Mut_ref 形状；只读不升级可变，let/match shadow 元数据隔离及块退出恢复。无bob/SA改动，无冻结放宽。
 - 新9例默认/move0各9/0（epoch80 4/5），四正例实际执行，其余拒绝；跨模块与成对门diagnostic26/0、views59/0、slabob281/0、前批20例20/0、link20/0。cache83，GHA配置native80/move0 54。
 - bob越过cli.rt:99，最新首错cli.rt:124:10 `expected a string, but 's' has type Box<ptr>`，仍exit1。下一步小规模缩减Box<String>只读借用，并查本批GHA；全量仅GHA，其他未闭合清单保持。
+
+## GPT 后续批 epoch84（最新）
+- epoch83 `1fcf939` GHA52514497074 completed/success，head核对：native80/0、move0 54/0、link20/0、diagnostic26/0、test_sla全量1728/0/0、defcache774/0；不覆盖epoch84。
+- cli.rt:124的compat显式只读 `&Box<String>`（含Box链）通过Deref复用str借用pair；native、Ref_mut、按值String、非字符串Box门保留，Rc不扩展。新5例默认/move0各5/0，epoch80 2/3；诊断36/0、views59/0、slabob281/0、前批11/0、link20/0。cache84，GHA native85/move0 59。
+- 临时Box和重复Rc<String>探针已有MemoryLeak门失败，不纳入安全验收、不压制；未修改SA/bob、不查proofs，&mut返回冻结保持。
+- bob首错推进到cli.rt:132:21 expected struct/enum value in sla unit8（words!(s, '\n')），仍exit1。本批提交后查对应GHA，再小规模缩减该宏；全部文档问题仍未闭合。
