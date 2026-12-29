@@ -98,3 +98,8 @@
 - cli.rt:124的compat显式只读 `&Box<String>`（含Box链）通过Deref复用str借用pair；native、Ref_mut、按值String、非字符串Box门保留，Rc不扩展。新5例默认/move0各5/0，epoch80 2/3；诊断36/0、views59/0、slabob281/0、前批11/0、link20/0。cache84，GHA native85/move0 59。
 - 临时Box和重复Rc<String>探针已有MemoryLeak门失败，不纳入安全验收、不压制；未修改SA/bob、不查proofs，&mut返回冻结保持。
 - bob首错推进到cli.rt:132:21 expected struct/enum value in sla unit8（words!(s, '\n')），仍exit1。本批提交后查对应GHA，再小规模缩减该宏；全部文档问题仍未闭合。
+
+## GPT epoch84 最终验收（当前最新）
+- `bf913ac433144f215e2a80ea240714c823d0a4c6` 已提交推送，GHA52515857364 completed/success，head及全日志核对：native85/0、move0 59/0、link20/0、diagnostic36/0、test_sla全量1728/0/0、defcache774/0。epoch83 GHA52514497074也全绿；完整证据在独立报告。
+- cli.rt:132缩减为char trait method：字面量先报aggregate，cast/binding报u32无方法。lexer char→无后缀Int_lit，parser char→U32，identity已丢；bob有u32和char两个Piece impl，不能仅加char alias导致canonical u32静默抢派发。下一步需字符身份设计与并存执行差分，本轮未修。
+- 所有修复均在独立分支；不改主线、不强推、不合并分叉、不创建PR；SA/bob不改、proofs不查、&mut返回冻结不放宽、全量只GHA。bob仍未编译成功，全部文档问题不宣称闭合。

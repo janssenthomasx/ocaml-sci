@@ -126,3 +126,10 @@ fork 元数据使用权限受限的临时文件，避免父进程 wait、子进�
 - 两个原生执行正例覆盖单层/嵌套Box、重复借用和借用后显式读；三个拒绝例覆盖按值String、可变Ref和Box<i32>。默认和move0各 **5/0**，epoch80对照 **2/3**（其中Box<i32>旧入口也拒绝，但诊断不同）。成对native/compat门加Rc拒绝门后 **diagnostic36/0**；views59/0/0、slabob281/0/0、上一批9例和String2例合计11/0、link20/0。GHA native85/move0 59；全量只GHA。
 - 没有扩展到Rc：重复Rc<String>字符串借用探针在现有显式 `&*rc` 路径也产生 `MemoryLeak`，不能仅凭一次exit42放宽。临时 `&Box::new(String)` 与原显式 `&*Box::new(String)` 都被现有资源检查拒绝；本批不冒认临时所有权修复，不删除或压制该门。
 - 未改bob复测越过cli.rt:124，最新首错 **`src/cli.rt:132:21: expected a struct/enum value ... in sla unit 8`**，exit1，日志 `/tmp/opencode/sla-review-bob-epoch84.log`。冻结冲突及其它未闭合项保持。下一步缩减 `words!(s, '\n')`，本批提交后独立GHA验收。
+
+### epoch84 最终验收与当前未闭合点
+
+- `bf913ac433144f215e2a80ea240714c823d0a4c6` 的 [GHA52515857364](https://github.com/layola13/ocaml-sci/actions/runs/52515857364) **completed/success**，已核对head与完整日志：native85/0、moves-disabled59/0、link20/0、diagnostic36/0、test_sla全量1728/0/0、defcache774/0。全量仅GHA，SA与bob源码均零改动。
+- cli.rt:132已缩减为 `impl Piece for char` 的 `'\n'.put_to(&mut s)`：literal路径先报struct/enum value；显式cast为u32或`let c: char`则报u32无put_to。lexer将char转换为无后缀整数，parser的char类型又直接映射U32，原始类型身份丢失；mono/lower的primitive alias表也没有char。
+- bob同时有`impl Piece for u32`与`impl Piece for char`。不能简单添加char为u32的后备别名：有canonical u32 impl时会把字符格式化为数字、缺失原始类型身份时无法安全选择。此项需要保持字符身份的前端设计及字符/u32并存执行差分；本批未实施、不宣称已修。
+- 上述GHA证明各批已修路径，不证明bob整程序、全部dyn/alias/drop/macro、真实并行原子/framed或SA小堆问题闭合。禁止放宽`rig.rt:168 -> &mut Bone`冻结、禁止修改bob/SA的边界保持。
