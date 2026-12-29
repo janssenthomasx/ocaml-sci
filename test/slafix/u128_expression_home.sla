@@ -1,0 +1,13 @@
+@rattle_compat;
+fn add(x: u128) -> u128 { x + 1u128 }
+fn negate(x: i128) -> i128 { return -x; }
+fn cast(x: i32) -> u128 { x as u128 }
+fn take(x: u128) -> i32 { return (x % 100u128) as i32; }
+fn main() -> i32 {
+    let x = (1u128 << 100) + 40u128;
+    if add(x) - x != 1u128 { return 11; }
+    if negate(42i128) != -42i128 { return 12; }
+    if cast(42) != 42u128 { return 13; }
+    if take(40u128 + 2u128) != 42 { return 14; }
+    return 42;
+}

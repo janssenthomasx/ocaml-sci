@@ -1,0 +1,16 @@
+@rattle_compat;
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let mut v: Vec<Rc<i32>> = Vec::new();
+        v.push(probe.clone()); v.push(probe.clone());
+        if probe.strong_count() != 3 { return 11; }
+        v.clear();
+        if v.len() != 0 { return 12; }
+        if probe.strong_count() != 1 { return probe.strong_count(); }
+        v.push(probe.clone());
+        if probe.strong_count() != 2 { return 13; }
+    }
+    if probe.strong_count() != 1 { return 14; }
+    return 42;
+}

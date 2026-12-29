@@ -71,3 +71,12 @@
 - 初步宏探针：Box/RefCell重复按值调用exit42；重复push Rc/Box明确UseAfterMove拒绝，尚需持久化回归。同名普通helper三个SLA object命名空间链接exit42。
 - 新复现：两个SLA object显式extern定义same，ld成功且仅交换对象顺序就native exit10/32；nm显示same和sa_f_same均weak。禁改SA后端，下一步检查SLA生成SA或前端链接校验能否响亮拒绝真实重复导出，不把全部weak符号一刀切，也不冒称已修。
 - 下一步：先提交推送第六批并查询新GHA；期间独立推进宏/weak回归与可修改SLA问题，仍不本地全量、不动三只读仓和bob src。
+
+## GPT 独立审核批（2026-12-29，优先于历史快照）
+- 当前隔离仓库 `/tmp/opencode/sla-review-20261229`，基线 `22f8640e85c3405d9729b8e44c94f4fadea51fe3`，独立分支 `gpt-sla-rattle-audit-fix-20261229`；本批提交/推送以 git 与 GitHub 记录为准，不覆盖历史 cloudshell 分支。
+- epoch81：dyn 返回来源作用域/循环摘要修复；SLA Exe 多 unit 重复公开定义拒绝（普通 helper 不受影响）；Rattle 模块 span 来源诊断；Vec.clear/truncate 释放 Rc/aggregate interior；u128 运算 aggregate home 与无后缀参数字面量。
+- 对照：dyn 新11例 epoch80 6/5→11/0；Vec 新4例 0/4→4/0；u128 新3例 1/2→3/0。新增18例默认与 SLA_MOVE=0 均18/0，link20/0，diagnostic+compat pairs15/0；既有 dyn27/0、deep/call24/0、views59/0、slabob281/0、face3 5/0。仅子集，本地未跑全量。
+- fork 元数据改权限受限临时文件，避免长导出列表 pipe wait 死锁，缺失/不完整报告失败关闭；SA/asm 仍内存。framed 协议夹具不是实际 BEAR 后端验收。
+- bob 基线 `689603988d84789473f795b675bbe93106859ee0` 的真实 conv.rt:278 strict 宏墙已越过，当前首错 `cli.rt:94:43 ref argument passed to plain parameter 'w'`，exit1；bob git status 干净。`rig.rt:168 -> &mut Bone` 为冻结＋零改动真冲突，不能偷偷放宽。
+- 详细证据与逐项未闭合清单 `docs/gpt-sla-rattle-review-20261229.md`；原审核文档仅纠正过强结论和错位引用。全量仍仅本分支 GHA `sla-full-test`，绿灯前不宣称本批全量验收。
+- 未闭合：完整 dyn/alias/drop/macro、cli 墙及 bob 编译运行、274执行/1042sweep、真实原子/线程与 framed。SA 小堆和 cold38 禁改阻塞；OCOC暂停，不查 proofs，不动主线、不强推。

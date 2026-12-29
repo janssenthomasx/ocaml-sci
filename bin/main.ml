@@ -2757,7 +2757,7 @@ let do_build opts flags pos =
       let single = List.length units = 1 in
       let mode = if single then Emit_asm.Whole else Emit_asm.Object in
       (* Compile + assemble one unit; SA and asm in memory,
-         asm piped to as.  Returns (code, sa_b, asm_b, undef). *)
+         asm piped to as. Reports sizes, builtins and public definitions. *)
       let unit_to_obj idx path =
         let obj =
           Filename.concat tmp_dir (Printf.sprintf "unit%d.o" idx)
@@ -2765,7 +2765,7 @@ let do_build opts flags pos =
         let (code, sa, asm) =
           build_compile_unit ~debug_sa_dir mode path
         in
-        if code <> 0 then (code, obj, 0, 0, [], 0)
+        if code <> 0 then (code, obj, 0, 0, [], 0, [])
         else begin
           write_kept path sa asm;
           let (acode, fb) =
@@ -2773,7 +2773,7 @@ let do_build opts flags pos =
           in
           (acode, obj, String.length sa, String.length asm,
            (if single then [] else build_undefined_builtins asm),
-           if fb then 1 else 0)
+           (if fb then 1 else 0), Sla_link.exported_definitions sa)
         end
       in
       let jobs = batch_jobs opts units in
@@ -2795,7 +2795,7 @@ let do_build opts flags pos =
                    (code,
                     Filename.concat tmp_dir
                       (Printf.sprintf "unit%d.o" i),
-                    0, 0, [], 0))
+                    0, 0, [], 0, []))
                 units
             else
               List.mapi
@@ -2807,15 +2807,17 @@ let do_build opts flags pos =
                    write_kept path sa "";
                    write_file dest obj;
                    (0, dest, String.length sa, 0,
-                    build_undefined_builtins sa, fb))
+                    build_undefined_builtins sa, fb,
+                    Sla_link.exported_definitions sa))
                 framed
         | None ->
         if single || jobs <= 1 then
           List.mapi (fun i p -> unit_to_obj i p) units
         else begin
-          (* Fork pool: child compiles its unit (SA/asm stay in
-             the child's memory) and reports sizes + undefined
-             builtin names over a pipe. *)
+          (* Fork pool: SA/asm stay in the child's memory. Small metadata
+             reports use private temp files: waiting before draining a
+             pipe can deadlock when an export list exceeds pipe capacity.
+             These files contain no SA/asm and are removed on reap. *)
           let indexed =
             sort_indexed_largest_first flags
               (List.mapi (fun i p -> (i, p)) units)
@@ -2825,80 +2827,61 @@ let do_build opts flags pos =
           let done_results = ref [] in
           let reap () =
             let (pid, status) = Unix.wait () in
-            let (idx, fd) =
+            let (idx, report_path) =
               match List.assoc_opt pid !running with
               | Some v -> v
-              | None -> (-1, Unix.stdin)
+              | None -> failwith "build: unexpected worker process"
             in
             running := List.remove_assoc pid !running;
-            let buf = Buffer.create 1024 in
-            let chunk = Bytes.create 4096 in
-            (try
-               while true do
-                 let n = Unix.read fd chunk 0 4096 in
-                 if n = 0 then raise Exit;
-                 Buffer.add_subbytes buf chunk 0 n
-               done
-             with Exit | Unix.Unix_error _ -> ());
-            (try Unix.close fd with _ -> ());
             let exit_code =
               match status with Unix.WEXITED n -> n | _ -> 1
             in
-            let lines =
-              String.split_on_char '\n' (Buffer.contents buf)
-              |> List.filter (fun s -> s <> "")
+            let (exit_code, (sa_b, asm_b, fb, undef, exports)) =
+              try
+                let report = read_file report_path in
+                if Marshal.total_size (Bytes.of_string report) 0 <> String.length report
+                then failwith "build: incomplete worker metadata";
+                let metadata : int * int * int * string list * string list =
+                  Marshal.from_string report 0
+                in
+                (exit_code, metadata)
+              with _ ->
+                Printf.eprintf "error: build: missing/invalid worker metadata for %s\n%!"
+                  (List.nth units idx);
+                (1, (0, 0, 0, [], []))
             in
-            let (sa_b, asm_b, fb, undef) =
-              match lines with
-              | head :: rest ->
-                  (match String.split_on_char ' ' head with
-                   | [ a; b; c ] ->
-                       ( (match int_of_string_opt a with
-                          | Some v -> v | None -> 0),
-                         (match int_of_string_opt b with
-                          | Some v -> v | None -> 0),
-                         (match int_of_string_opt c with
-                          | Some v -> v | None -> 0),
-                         rest )
-                   | _ -> (0, 0, 0, []))
-              | [] -> (0, 0, 0, [])
-            in
+            (try Sys.remove report_path with _ -> ());
             done_results :=
               (idx,
                (exit_code,
                 Filename.concat tmp_dir
                   (Printf.sprintf "unit%d.o" idx),
-                sa_b, asm_b, undef, fb))
+                sa_b, asm_b, undef, fb, exports))
               :: !done_results
           in
           while !pending <> [] || !running <> [] do
             while !pending <> [] && List.length !running < jobs do
               let (idx, path) = List.hd !pending in
               pending := List.tl !pending;
-              let (rd, wr) = Unix.pipe () in
-              Unix.set_close_on_exec rd;
+              let report_path = Filename.temp_file ~temp_dir:tmp_dir "metadata-" ".bin" in
               (match Unix.fork () with
                | 0 ->
-                   Unix.close rd;
-                   let (code, _obj, sa_b, asm_b, undef, fb) =
+                   let (code, _obj, sa_b, asm_b, undef, fb, exports) =
                      try unit_to_obj idx path
-                     with _ -> (1, "", 0, 0, [], 0)
+                     with _ -> (1, "", 0, 0, [], 0, [])
                    in
-                   let report =
-                     Printf.sprintf "%d %d %d\n%s" sa_b asm_b fb
-                       (String.concat "\n" undef)
+                   let code =
+                     try
+                       write_file report_path
+                         (Marshal.to_string (sa_b, asm_b, fb, undef, exports)
+                            [Marshal.No_sharing]);
+                       code
+                     with _ -> 1
                    in
-                   (try
-                      ignore
-                        (Unix.write wr (Bytes.of_string report) 0
-                           (String.length report))
-                    with _ -> ());
-                   Unix.close wr;
                    flush stdout; flush stderr;
                    Unix._exit code
                | pid ->
-                   Unix.close wr;
-                   running := (pid, (idx, rd)) :: !running)
+                   running := (pid, (idx, report_path)) :: !running)
             done;
             if !running <> [] then reap ()
           done;
@@ -2906,10 +2889,10 @@ let do_build opts flags pos =
           |> List.map snd
         end
       in
-      let objs = List.map (fun (_, obj, _, _, _, _) -> obj) results in
+      let objs = List.map (fun (_, obj, _, _, _, _, _) -> obj) results in
       let failures =
         List.fold_left
-          (fun acc (code, _, _, _, _, _) ->
+          (fun acc (code, _, _, _, _, _, _) ->
              if code <> 0 then acc + 1 else acc)
           0 results
       in
@@ -2918,13 +2901,24 @@ let do_build opts flags pos =
         Printf.eprintf "[build] failed: %d unit(s)\n%!" failures;
         1
       end
+      else if
+        (match Sla_link.duplicate_definition
+                 (List.map2
+                    (fun path (_, _, _, _, _, _, exports) -> (path, exports))
+                    units results) with
+         | None -> false
+         | Some msg -> Printf.eprintf "error: build: %s\n%!" msg; true)
+      then begin
+        cleanup objs;
+        1
+      end
       else begin
         let runtime_fb = ref 0 in
-      let link_objs =
+        let link_objs =
           if single then objs
           else begin
             let undef =
-              List.concat_map (fun (_, _, _, _, u, _) -> u) results
+              List.concat_map (fun (_, _, _, _, u, _, _) -> u) results
               |> List.sort_uniq String.compare
             in
             let runtime_obj = Filename.concat tmp_dir "runtime.o" in
@@ -2962,13 +2956,13 @@ let do_build opts flags pos =
           if List.mem "strip" flags then
             ignore (build_run [| "strip"; out |]);
           let sa_total =
-            List.fold_left (fun a (_, _, s, _, _, _) -> a + s) 0 results
+            List.fold_left (fun a (_, _, s, _, _, _, _) -> a + s) 0 results
           in
           let asm_total =
-            List.fold_left (fun a (_, _, _, s, _, _) -> a + s) 0 results
+            List.fold_left (fun a (_, _, _, s, _, _, _) -> a + s) 0 results
           in
           let fb_total =
-            List.fold_left (fun a (_, _, _, _, _, f) -> a + f) 0 results
+            List.fold_left (fun a (_, _, _, _, _, f, _) -> a + f) 0 results
             + !runtime_fb
           in
           Printf.eprintf

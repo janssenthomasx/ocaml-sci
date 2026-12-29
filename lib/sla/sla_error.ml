@@ -13,7 +13,24 @@ let dummy_span = { start = 0; stop = 0; line = 1; col = 1 }
 
 let error span msg = raise (Error (span, msg))
 
+(* Tokens from different Rattle modules have overlapping byte offsets and
+   line numbers. Keep their original span objects distinct rather than
+   pretending a module-local line belongs to the crate entry file. *)
+module Span_sources = Hashtbl.Make (struct
+  type t = span
+  let equal a b = a == b
+  let hash = Hashtbl.hash
+end)
+
+let span_sources = Span_sources.create 1024
+let register_span_source ~filename span = Span_sources.replace span_sources span filename
+let filename_of_span ~fallback span =
+  match Span_sources.find_opt span_sources span with
+  | Some filename -> filename
+  | None -> fallback
+
 let format ~filename (span, msg) =
+  let filename = filename_of_span ~fallback:filename span in
   Printf.sprintf "%s:%d:%d: %s" filename span.line span.col msg
 
 (* Explicit warnings for compatibility downgrades and
@@ -25,10 +42,10 @@ let format ~filename (span, msg) =
    per (span, message) within one compilation and recorded
    so a driver can count/list them.  The filename is set
    per module file while parsing (Sla_rattle_mod), so
-   parse-time warnings name their real file; spans do not
-   carry their module file, so post-parse (async/lower)
-   warnings still name the entry file with a module-local
-   line, the same limitation errors have. *)
+   parse-time warnings name their real file; original Rattle token
+   spans also retain their module filename through [span_sources].
+   Synthesized/copied spans without a registered origin still use the
+   current file: this is not a complete macro expansion backtrace. *)
 let quiet = ref false
 (* Whether the current compilation is [@rattle_compat;]
    (set by the frontend entry and by the parser directive);
@@ -48,7 +65,8 @@ let set_filename f = current_filename := f
 
 let reset_warnings () =
   recorded := [];
-  Hashtbl.clear seen
+  Hashtbl.clear seen;
+  Span_sources.clear span_sources
 
 let warning_count () = List.length !recorded
 let warnings () = List.rev !recorded
@@ -72,11 +90,12 @@ let warn span msg =
     Buffer.contents buf
   in
   if not !quiet then begin
-    let key = (!current_filename, span.line, span.col, msg) in
+    let filename = filename_of_span ~fallback:!current_filename span in
+    let key = (filename, span.line, span.col, msg) in
     if not (Hashtbl.mem seen key) then begin
       Hashtbl.add seen key ();
       recorded := (span, msg) :: !recorded;
       Printf.eprintf "warning: %s:%d:%d: %s\n%!"
-        !current_filename span.line span.col msg
+        filename span.line span.col msg
     end
   end

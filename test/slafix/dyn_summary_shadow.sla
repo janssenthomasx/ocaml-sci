@@ -1,0 +1,13 @@
+@rattle_compat;
+fn forward(f: Box<dyn Fn(i32) -> i32>) -> Box<dyn Fn(i32) -> i32> {
+    let mut out: Box<dyn Fn(i32) -> i32> = Box::new(|n| n);
+    {
+        out = f;
+        let out: Box<dyn Fn(i32) -> i32> = Box::new(|n| n);
+    }
+    return out;
+}
+fn make(x: &i32) -> Box<dyn Fn(i32) -> i32> {
+    return forward(Box::new(|n| *x + n));
+}
+fn main() -> i32 { return 42; }

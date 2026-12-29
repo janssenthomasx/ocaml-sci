@@ -1790,6 +1790,10 @@ let expand ~dir ~filename src : program option =
              name the module file they occur in *)
           Sla_error.set_filename (mf : mfile).file;
           let src_toks = L.tokenize mf.src in
+          List.iter
+            (fun (token : L.token) ->
+               Sla_error.register_span_source ~filename:mf.file token.span)
+            src_toks;
           let (macro_seed, rewrite) = macro_seed_for mf src_toks in
           let toks =
             rewrite

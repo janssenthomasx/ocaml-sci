@@ -16631,6 +16631,15 @@ and ensure_ret_view ctx : unit =
       let bind env name idxs =
         (name, idxs) :: List.remove_assoc name env
       in
+      let merge_env env other =
+        let rec go other = function
+          | [] -> []
+          | (name, idxs) :: rest ->
+              (name, union idxs (lookup other name))
+              :: go (List.remove_assoc name other) rest
+        in
+        go other env
+      in
       let root_of (e : expr) : string option =
         let rec go (e : expr) =
           match e.edesc with
@@ -16826,11 +16835,37 @@ and ensure_ret_view ctx : unit =
         | None -> []
       and scan_block env (b : block) =
         List.fold_left scan_stmt env b.stmts
+      and scan_scoped_block env (b : block) =
+        let inner = scan_block env b in
+        let inner =
+          match b.tail with
+          | Some e -> mutate_receiver inner e
+          | None -> inner
+        in
+        (* Let bindings shadow rather than replace outer bindings. Pop
+           only this block's declarations, retaining writes made to an
+           outer binding before a same-name local declaration. *)
+        List.fold_left
+          (fun env (st : stmt) ->
+             match st.sdesc with
+             | Let (name, _, _) | Let_const (name, _, _) ->
+                 List.remove_assoc name env
+             | _ -> env)
+          inner (List.rev b.stmts)
+      and scan_loop env (b : block) =
+        (* Zero or more iterations: origins only grow over the finite
+           parameter-index domain. Two scans are not a fixpoint for
+           loop-carried aliases. *)
+        let rec go env =
+          let next = merge_env env (scan_scoped_block env b) in
+          if next = env then env else go next
+        in
+        go env
       and scan_stmt env (st : stmt) =
         match st.sdesc with
         | Let (name, _, value) | Let_const (name, _, value) ->
             let env = mutate_receiver env value in
-            bind env name (expr_origins env value)
+            (name, expr_origins env value) :: env
         | Place_assign (target, op, value) -> (
             let env = mutate_receiver env value in
             match (op, target.edesc) with
@@ -16848,22 +16883,15 @@ and ensure_ret_view ctx : unit =
         | Return None -> env
         | Expr_stmt e -> mutate_receiver env e
         | Block_stmt b | Arena_block b ->
-            let _ = scan_block env b in
-            env
+            scan_scoped_block env b
         | While (cond, b) ->
-            ignore (expr_origins env cond);
-            let env1 = scan_block env b in
-            let _ = scan_block env1 b in
-            env1
+            scan_loop (mutate_receiver env cond) b
         | For (vname, lo, hi, b) ->
-            ignore (expr_origins env lo);
-            ignore (expr_origins env hi);
-            let _ = scan_block (bind env vname []) b in
-            env
+            let env = mutate_receiver (mutate_receiver env lo) hi in
+            List.remove_assoc vname (scan_loop ((vname, []) :: env) b)
         | For_keys (vname, recv, b) ->
-            ignore (expr_origins env recv);
-            let _ = scan_block (bind env vname []) b in
-            env
+            let env = mutate_receiver env recv in
+            List.remove_assoc vname (scan_loop ((vname, []) :: env) b)
         | Nullish_assign (target, value) -> (
             let env = mutate_receiver env value in
             match root_of target with
@@ -16876,6 +16904,13 @@ and ensure_ret_view ctx : unit =
          root binding accumulates their origins. *)
       and mutate_receiver env (e : expr) =
         match e.edesc with
+        | If_expr (cond, then_b, else_b) ->
+            let env = mutate_receiver env cond in
+            let joined = merge_env env (scan_scoped_block env then_b) in
+            (match else_b with
+             | Some b -> merge_env joined (scan_scoped_block env b)
+             | None -> joined)
+        | Unsafe_expr b -> scan_scoped_block env b
         | Method_call (recv, _, args) -> (
             match root_of recv with
             | Some n ->
@@ -16916,7 +16951,16 @@ and ensure_ret_view ctx : unit =
              end
            end)
         funcs
-    done
+    done;
+    (* The inter-function iteration cap is a resource limit, not a
+       proof that an unfinished summary carries no borrowed origins. *)
+    if !changed then
+      List.iter
+        (fun f ->
+           if ty_can_carry_view ctx f.ret_ty then
+             Hashtbl.replace ctx.ret_view f.fname
+               (List.mapi (fun i _ -> i) f.params))
+        funcs
   end
 
 and dedupe_view_origins entries =
@@ -17966,6 +18010,13 @@ and deep_fixup ctx span dst src ty =
    yield fresh homes. *)
 and aggregate_home ctx env (e : expr) : string * ty =
   match e.edesc with
+  | Binary _ | Unary _ | Cast _
+    when is_u128_ty (static_ty ctx env e) ->
+      (* u128/i128 use an injected pair struct, but their arithmetic
+         expressions are not struct-literal AST nodes. Materialise the
+         existing scalar lowering result for returns and arguments. *)
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      (operand_text opnd, ty)
   | Ident name ->
       (* A Str/slice view binding read through its home
          (field access, by-value argument, return) is a
@@ -19192,7 +19243,18 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
         str_coerced := true;
         [ str_view_home ctx env arg ]
       end else begin
-        let (home, ty) = aggregate_home ctx env arg in
+        let (home, ty) =
+          match p.pty, arg.edesc with
+          | Struct_ty ("u128" | "i128" as name), Int_lit (_, None) ->
+              (* The primitive is represented by a pair struct. An
+                 unsuffixed integer adopts the declared argument type,
+                 as in bob Strict::up's [self.plus(1)]. Explicitly typed
+                 scalar/aggregate mismatches still use the normal gate. *)
+              let lo, hi = lower_u128_parts ctx env arg in
+              let opnd, ty = make_u128 ctx name lo hi in
+              (operand_text opnd, ty)
+          | _ -> aggregate_home ctx env arg
+        in
         if ty <> p.pty then
           err arg.espan
             ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name ty)) ^ ", expected " ^ ((ty_name p.pty)));
@@ -23725,13 +23787,10 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
                 Printf.sprintf
                   "Vec.%s takes exactly one argument" mname)
        | "truncate", [ arg ] ->
-           (* slabob P0-C: [v.truncate(n)] drops the tail
-              (scalar/aggregate elements alike; dropped
-              aggregate homes leak like [clear]).
-              slabob r9q: dropped Box/RefCell elements
-              release pointee + block first, so a truncated
-              [Vec<Box<T>>] neither leaks nor double-frees
-              at the container drop (length already cut). *)
+           (* Drop every releasable tail interior before cutting the
+              length, using the same ownership traversal as Vec drop.
+              This includes Rc and resource-carrying aggregates, not
+              only Box/RefCell handles. Capacity is retained. *)
            let (kopnd, kty) =
              lower_expr ctx env ~expected:(Some (Prim Sa_types.U64))
                arg
@@ -23748,8 +23807,7 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
            emit_terminator ctx
              ("br " ^ more ^ " -> " ^ l_cut ^ ", " ^ l_done);
            emit_label ctx l_cut;
-           (match elem with
-            | Box_ty _ | Refcell_ty _ ->
+           if has_releasable_interior ctx elem then begin
                 let stride = vec_elem_stride ctx e.espan elem in
                 let buf = vec_load_buf ctx home in
                 let i = fresh_reg ctx in
@@ -23774,7 +23832,7 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
                 emit ctx (i ^ " = add " ^ i ^ ", 1");
                 emit_terminator ctx ("jmp " ^ l_c);
                 emit_label ctx l_e
-            | _ -> ());
+           end;
            emit ctx ("store " ^ home ^ "+8, " ^ kreg ^ " as u64");
            emit_label ctx l_done;
            (Imm "0", Prim Sa_types.Void)
@@ -23920,18 +23978,14 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
        | "contains", _ ->
            err e.espan "Vec.contains takes exactly one argument"
        | "clear", [] when Sla_error.is_rattle_compat () ->
-           (* slabob r9n: [v.clear()] is [truncate(0)] --
-              length reset, capacity kept; owned element
-              interiors leak like [truncate], and a
-              [Vec<&T>] clear drops no pointee.
-              slabob r9q: Box/RefCell elements release
-              pointee + block before the length reset. *)
-           (match elem with
-            | Box_ty _ | Refcell_ty _ ->
-                let len = vec_load_len ctx home in
-                let buf = vec_load_buf ctx home in
-                release_elems_loop ctx buf len elem
-            | _ -> ());
+           (* [clear] retains capacity but drops every owned element
+              interior before resetting length. Borrowed [&T] elements
+              have no releasable interior and never drop a pointee. *)
+           if has_releasable_interior ctx elem then begin
+             let len = vec_load_len ctx home in
+             let buf = vec_load_buf ctx home in
+             release_elems_loop ctx buf len elem
+           end;
            emit ctx ("store " ^ home ^ "+8, 0 as u64");
            (Imm "0", Prim Sa_types.Void)
        | "clear", _ when Sla_error.is_rattle_compat () ->

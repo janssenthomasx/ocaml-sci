@@ -1,0 +1,1 @@
+extern fn same() -> i32 { return 32; }

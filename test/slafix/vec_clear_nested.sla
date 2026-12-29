@@ -1,0 +1,15 @@
+@rattle_compat;
+struct Item { value: Rc<i32> }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let mut v: Vec<Item> = Vec::new();
+        v.push(Item { value: probe.clone() });
+        v.clear();
+        if v.len() != 0 { return 11; }
+        if probe.strong_count() != 1 { return probe.strong_count(); }
+        v.push(Item { value: probe.clone() });
+    }
+    if probe.strong_count() != 1 { return 12; }
+    return 42;
+}

@@ -1,0 +1,18 @@
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    {
+        let mut v: Vec<Rc<i32>> = Vec::new();
+        v.push(probe.clone()); v.push(probe.clone()); v.push(probe.clone());
+        if probe.strong_count() != 4 { return 11; }
+        v.truncate(1);
+        if v.len() != 1 { return 12; }
+        if probe.strong_count() != 2 { return probe.strong_count(); }
+        if *v[0] != 40 { return 13; }
+        v.truncate(5);
+        if v.len() != 1 || probe.strong_count() != 2 { return 14; }
+        v.truncate(0);
+        if probe.strong_count() != 1 { return 15; }
+    }
+    if probe.strong_count() != 1 { return 16; }
+    return 42;
+}
