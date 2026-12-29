@@ -9037,6 +9037,10 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
                   ((r) ^ " = " ^ ((operand_text opnd)) ^ " as ptr");
                 (Reg r, Raw_ptr)
             | Rc_ty _ | Box_ty _ | Refcell_ty _ -> (opnd, Raw_ptr)
+            | Ref_ty _ | Mut_ref_ty _
+              when Sla_error.is_rattle_compat () ->
+                (* demo-99: [&x as *const T] address-of cast *)
+                (opnd, Raw_ptr)
             | Prim Sa_types.Ptr ->
                 let (text, _l) = string_operand ctx env inner in
                 let opnd =
@@ -15202,6 +15206,9 @@ and coll_stride is_map = function
    expressions and bare integer literals give [I32_key]. *)
 and coll_key_of_expr ctx env (e : expr) : coll_key =
   match e.edesc with
+  | Ref inner | Ref_mut inner when Sla_error.is_rattle_compat () ->
+      (* demo-94: Rust [get(&k)] / [contains(&k)] borrow form *)
+      coll_key_of_expr ctx env inner
   | Int_lit (_, Some Sa_types.I32) | Int_lit (_, None) -> I32_key
   | Int_lit _ ->
       err e.espan
@@ -15259,6 +15266,12 @@ and coll_resolve_key ctx env is_map kind keyref (e : expr) : coll_key =
 (* Materialise a key expression: [`Str (ptr_text, len_text)]
    or [`I32 operand_text].  Resolves the key type first. *)
 and coll_key_materialise ctx env is_map kind keyref (e : expr) =
+  let e =
+    match e.edesc with
+    | Ref inner | Ref_mut inner when Sla_error.is_rattle_compat () ->
+        inner
+    | _ -> e
+  in
   match coll_resolve_key ctx env is_map kind keyref e with
   | Str_key ->
       let (ptr, len) = string_operand ctx env e in
@@ -22489,6 +22502,45 @@ and lower_atomic_method ctx env (e : expr) recv mname args
                  name mname))
 
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
+  (* demo-95: VecDeque surface over the Vec home:
+     [push_front(v)] is [insert(0, v)], [pop_back()] is
+     [pop()], and the fused [pop_front/back().unwrap_or(d)]
+     guards on length. *)
+  if Sla_error.is_rattle_compat () then begin
+    match (recv.edesc, mname, args) with
+    | _, "push_front", [ arg ] ->
+        lower_method_call ctx env e recv "insert"
+          [ { edesc = Int_lit ("0", None); espan = e.espan }; arg ]
+    | _, "pop_back", [] ->
+        lower_method_call ctx env e recv "pop" []
+    | Method_call (q, ("pop_front" | "pop_back" as pm), []),
+      "unwrap_or", [ d ] ->
+        let q2 =
+          { edesc = Method_call (q, pm, []); espan = e.espan }
+        in
+        lower_expr ctx env ~expected:None
+          { edesc =
+              If_expr
+                ( { edesc =
+                      Binary
+                        ( Gt,
+                          { edesc = Method_call (q, "len", []);
+                            espan = e.espan },
+                          { edesc = Int_lit ("0", None);
+                            espan = e.espan } );
+                    espan = e.espan },
+                  { stmts = [];
+                    tail =
+                      Some
+                        { edesc = Method_call (q2, "unwrap", []);
+                          espan = e.espan } },
+                  Some { stmts = []; tail = Some d } );
+            espan = e.espan }
+    | _ -> lower_method_call_rest ctx env e recv mname args
+  end else lower_method_call_rest ctx env e recv mname args
+
+and lower_method_call_rest ctx env (e : expr) recv mname args
+    : operand * ty =
   if
     (mname = "try_into"
     || (String.length mname > 9
@@ -24901,6 +24953,51 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
              "Ordering::%s is modelled as Relaxed (atomic               ordering is not modelled; plain load/store               lowering, races possible under true parallelism)"
              variant);
       (Imm "0", Prim Sa_types.U64)
+  | "Ordering", variant, []
+    when Sla_error.is_rattle_compat ()
+         && List.mem variant [ "Less"; "Equal"; "Greater" ]
+         && not (Hashtbl.mem ctx.structs "Ordering")
+         && not (Hashtbl.mem ctx.enums "Ordering") ->
+      (* demo-95: cmp::Ordering as an i64 tag (-1/0/1);
+         equality/match against the same tags works, the
+         struct surface (reverse/then) is not modelled. *)
+      (Imm (match variant with
+            | "Less" -> "-1" | "Greater" -> "1" | _ -> "0"),
+       Prim Sa_types.I64)
+  | "mem", mname, []
+    when Sla_error.is_rattle_compat ()
+         && (String.length mname > 8
+             && (String.sub mname 0 8 = "size_of@"
+                 || String.sub mname 0 9 = "align_of@")) ->
+      (* demo-95: mem::size_of::<T>() / align_of::<T>() for
+         primitive T (turbofish encoded in the name). *)
+      let tyname =
+        match String.index_opt mname '@' with
+        | Some i -> String.sub mname (i + 1) (String.length mname - i - 1)
+        | None -> ""
+      in
+      let size =
+        match tyname with
+        | "i8" | "u8" | "bool" -> 1
+        | "i16" | "u16" -> 2
+        | "i32" | "u32" | "f32" | "char" -> 4
+        | "i64" | "u64" | "f64" | "usize" | "isize" -> 8
+        | "u128" | "i128" -> 16
+        | _ ->
+            err e.espan
+              (Printf.sprintf
+                 "mem::size_of::<%s> is not modelled for                   non-primitive types in the slabob subset"
+                 tyname)
+      in
+      (Imm (string_of_int size), Prim Sa_types.U64)
+  | "Path", "new", [ a ]
+    when Sla_error.is_rattle_compat ()
+         && not (Hashtbl.mem ctx.structs "Path") ->
+      (* demo-95: path::Path::new(s) is the string view
+         itself (downgrade: Path methods are not modelled). *)
+      Sla_error.warn e.espan
+        "Path::new is modelled as the underlying string          view; Path methods are not modelled (downgrade)";
+      lower_expr ctx env ~expected:None a
   | ("u128" | "i128" as uname), ("MAX" | "MIN"), [] ->
       let (lo, hi) =
         match (uname, mname) with

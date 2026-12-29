@@ -106,6 +106,10 @@ type state = {
   mutable last_const_tparams : string list;
   mutable saw_u128 : bool;
   mutable saw_i128 : bool;
+  (* demo-98: loop-value / labeled-loop desugar state *)
+  mutable loop_depth : int;
+  mutable loop_val_stack : string list;
+  mutable label_stack : (string * int * string * string) list;
 }
 
 let cur st = st.toks.(st.pos)
@@ -494,7 +498,18 @@ and parse_ty_primary ?(sugar_ok = true) st =
          generic, [struct Rc<T>;] shape) may be pointed at;
          [*i32] and friends stay loud. *)
       advance st;
+      (* demo-99: Rust [*const T] / [*mut T] raw pointers
+         collapse to the same [Raw_ptr] surface; the pointee
+         type is documentation (deref stays unsafe-gated in
+         the lowering). *)
+      if st.rattle_compat then begin
+        ignore (accept_kw st "const");
+        ignore (accept_kw st "mut")
+      end;
       (match kind st with
+       | _ when st.rattle_compat ->
+           ignore (parse_ty_primary ~sugar_ok st);
+           Raw_ptr
        | Sla_lexer.Ident name
          when Hashtbl.mem st.struct_names name
               || Hashtbl.mem st.enum_names name ->
@@ -2609,6 +2624,42 @@ and parse_primary st =
   | Sla_lexer.String_lit raw ->
       advance st;
       { edesc = String_lit (decode_string st raw); espan = sp }
+  | Sla_lexer.Ident "loop"
+    when st.rattle_compat
+         && st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+              .Sla_lexer.kind
+            = Sla_lexer.Symbol Sla_lexer.L_brace ->
+      (* demo-98: [loop { ... break v; }] as a value:
+         desugars to a synthetic result binding assigned by
+         [break v] (see the break statement), read as the
+         block tail. *)
+      advance st;
+      let vname =
+        Printf.sprintf "__sla_loop_val_%d" sp.Sla_error.start
+      in
+      st.loop_val_stack <- vname :: st.loop_val_stack;
+      st.loop_depth <- st.loop_depth + 1;
+      let body = parse_block st in
+      st.loop_depth <- st.loop_depth - 1;
+      st.loop_val_stack <- List.tl st.loop_val_stack;
+      let ident n = { edesc = Ident n; espan = sp } in
+      { edesc =
+          If_expr
+            ( { edesc = Bool_lit true; espan = sp },
+              { stmts =
+                  [ { sdesc =
+                        Let (vname, None,
+                             { edesc = Int_lit ("0", None);
+                               espan = sp });
+                      sspan = sp };
+                    { sdesc =
+                        While
+                          ({ edesc = Bool_lit true; espan = sp },
+                           body);
+                      sspan = sp } ];
+                tail = Some (ident vname) },
+              None );
+        espan = sp }
   | Sla_lexer.Ident "true" -> advance st; { edesc = Bool_lit true; espan = sp }
   | Sla_lexer.Ident "false" -> advance st; { edesc = Bool_lit false; espan = sp }
   | Sla_lexer.Ident name ->
@@ -4809,16 +4860,82 @@ and parse_block st =
         loop ()
     | Sla_lexer.Keyword "select" ->
         stmts := parse_select st :: !stmts; loop ()
-    | Sla_lexer.Keyword "while" -> stmts := parse_while st :: !stmts; loop ()
-    | Sla_lexer.Keyword "for" -> stmts := parse_for st :: !stmts; loop ()
+    | Sla_lexer.Keyword "while" ->
+        st.loop_depth <- st.loop_depth + 1;
+        let s = parse_while st in
+        st.loop_depth <- st.loop_depth - 1;
+        stmts := s :: !stmts; loop ()
+    | Sla_lexer.Keyword "for" ->
+        st.loop_depth <- st.loop_depth + 1;
+        let s = parse_for st in
+        st.loop_depth <- st.loop_depth - 1;
+        stmts := s :: !stmts; loop ()
     | Sla_lexer.Keyword "break" ->
         let sp = span st in
         advance st;
-        (* slabob P0-H: [{ break }] / [{ continue }] as a
-           diverging block tail needs no semicolon. *)
+        (* demo-98: [break 'label;] / [break 'label v;] /
+           [break v;].  A label at this loop depth is a plain
+           break; a label on an outer loop sets its break
+           flag and breaks the innermost loop (the labeled
+           loop checks the flag after each inner loop). *)
+        let label =
+          match kind st with
+          | Sla_lexer.Ident name
+            when st.rattle_compat && is_lifetime_name name ->
+              advance st; Some name
+          | _ -> None
+        in
+        let value =
+          match kind st with
+          | Sla_lexer.Symbol (Sla_lexer.Semicolon | Sla_lexer.R_brace) ->
+              None
+          | _ when st.rattle_compat -> Some (parse_expr st)
+          | _ -> None
+        in
         if kind st <> Sla_lexer.Symbol Sla_lexer.R_brace then
           expect_sym st Sla_lexer.Semicolon "';' after break";
-        stmts := { sdesc = Break; sspan = sp } :: !stmts; loop ()
+        let assign name v =
+          { sdesc =
+              Place_assign
+                ({ edesc = Ident name; espan = sp }, None, v);
+            sspan = sp }
+        in
+        let int1 = { edesc = Int_lit ("1", None); espan = sp } in
+        let brk = { sdesc = Break; sspan = sp } in
+        let new_stmts =
+          match label with
+          | Some name -> (
+              match
+                List.find_opt (fun (n, _, _, _) -> n = name)
+                  st.label_stack
+              with
+              | Some (_, depth, bflag, _) ->
+                  let base =
+                    if depth = st.loop_depth then [ brk ]
+                    else [ assign bflag int1; brk ]
+                  in
+                  (match value with
+                   | Some v -> (
+                       match st.loop_val_stack with
+                       | vname :: _ -> assign vname v :: base
+                       | [] ->
+                           err st
+                             "break with a value outside a                               value loop")
+                   | None -> base)
+              | None ->
+                  err st
+                    (Printf.sprintf "unknown loop label %s" name))
+          | None -> (
+              match value with
+              | Some v -> (
+                  match st.loop_val_stack with
+                  | vname :: _ -> [ assign vname v; brk ]
+                  | [] ->
+                      err st
+                        "break with a value outside a value loop")
+              | None -> [ brk ])
+        in
+        stmts := List.rev_append new_stmts !stmts; loop ()
     | Sla_lexer.Symbol Sla_lexer.At ->
         let sp = span st in
         advance st;
@@ -4841,16 +4958,157 @@ and parse_block st =
     | Sla_lexer.Keyword "continue" ->
         let sp = span st in
         advance st;
+        (* demo-98: [continue 'label;] (see break). *)
+        let label =
+          match kind st with
+          | Sla_lexer.Ident name
+            when st.rattle_compat && is_lifetime_name name ->
+              advance st; Some name
+          | _ -> None
+        in
         if kind st <> Sla_lexer.Symbol Sla_lexer.R_brace then
           expect_sym st Sla_lexer.Semicolon "';' after continue";
-        stmts := { sdesc = Continue; sspan = sp } :: !stmts; loop ()
+        let new_stmts =
+          match label with
+          | Some name -> (
+              match
+                List.find_opt (fun (n, _, _, _) -> n = name)
+                  st.label_stack
+              with
+              | Some (_, depth, _, cflag) ->
+                  if depth = st.loop_depth then
+                    [ { sdesc = Continue; sspan = sp } ]
+                  else
+                    [ { sdesc =
+                          Place_assign
+                            ( { edesc = Ident cflag; espan = sp },
+                              None,
+                              { edesc = Int_lit ("1", None);
+                                espan = sp } );
+                        sspan = sp };
+                      { sdesc = Break; sspan = sp } ]
+              | None ->
+                  err st
+                    (Printf.sprintf "unknown loop label %s" name))
+          | None -> [ { sdesc = Continue; sspan = sp } ]
+        in
+        stmts := List.rev_append new_stmts !stmts; loop ()
+    | Sla_lexer.Ident name
+      when st.rattle_compat && is_lifetime_name name
+           && st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+                .Sla_lexer.kind
+              = Sla_lexer.Symbol Sla_lexer.Colon ->
+        (* demo-98: labeled loop ['outer: for/while/loop].
+           [break]/[continue] to the label from an inner loop
+           set a flag and break the innermost loop; checks
+           inserted after each inner loop (and recursively in
+           nested blocks) continue/break this loop. *)
+        let sp = span st in
+        advance st; advance st;
+        let bflag =
+          Printf.sprintf "__sla_lbl_break_%d" sp.Sla_error.start
+        in
+        let cflag =
+          Printf.sprintf "__sla_lbl_cont_%d" sp.Sla_error.start
+        in
+        st.label_stack <-
+          (name, st.loop_depth + 1, bflag, cflag) :: st.label_stack;
+        st.loop_depth <- st.loop_depth + 1;
+        let loop_stmt =
+          match kind st with
+          | Sla_lexer.Keyword "while" -> parse_while st
+          | Sla_lexer.Keyword "for" -> parse_for st
+          | Sla_lexer.Ident "loop" ->
+              advance st;
+              let body = parse_block st in
+              ignore (accept_sym st Sla_lexer.Semicolon);
+              { sdesc =
+                  While ({ edesc = Bool_lit true; espan = sp }, body);
+                sspan = sp }
+          | _ -> err st "a label must precede a loop"
+        in
+        st.loop_depth <- st.loop_depth - 1;
+        st.label_stack <- List.tl st.label_stack;
+        let ident n = { edesc = Ident n; espan = sp } in
+        let int n =
+          { edesc = Int_lit (string_of_int n, None); espan = sp }
+        in
+        let check_stmts =
+          let if_stmt flag body =
+            { sdesc =
+                Expr_stmt
+                  { edesc =
+                      If_expr
+                        ( { edesc = Binary (Eq, ident flag, int 1);
+                            espan = sp },
+                          body, None );
+                    espan = sp };
+              sspan = sp }
+          in
+          [ if_stmt cflag
+              { stmts =
+                  [ { sdesc =
+                        Place_assign (ident cflag, None, int 0);
+                      sspan = sp };
+                    { sdesc = Continue; sspan = sp } ];
+                tail = None };
+            if_stmt bflag
+              { stmts = [ { sdesc = Break; sspan = sp } ];
+                tail = None } ]
+        in
+        let rec xform_block (b : block) : block =
+          { b with stmts = List.concat_map xform_stmt b.stmts }
+        and xform_stmt (stmt : stmt) : stmt list =
+          match stmt.sdesc with
+          | While (c, body) ->
+              [ { stmt with
+                  sdesc = While (c, xform_block body) } ]
+              @ check_stmts
+          | For (v, lo, hi, body) ->
+              [ { stmt with
+                  sdesc = For (v, lo, hi, xform_block body) } ]
+              @ check_stmts
+          | For_keys (v, recv, body) ->
+              [ { stmt with
+                  sdesc = For_keys (v, recv, xform_block body) } ]
+              @ check_stmts
+          | Block_stmt b ->
+              [ { stmt with sdesc = Block_stmt (xform_block b) } ]
+          | _ -> [ stmt ]
+        in
+        let loop_stmt =
+          match loop_stmt.sdesc with
+          | While (c, body) ->
+              { loop_stmt with sdesc = While (c, xform_block body) }
+          | For (v, lo, hi, body) ->
+              { loop_stmt with
+                sdesc = For (v, lo, hi, xform_block body) }
+          | For_keys (v, recv, body) ->
+              { loop_stmt with
+                sdesc = For_keys (v, recv, xform_block body) }
+          | _ -> loop_stmt
+        in
+        let flag_let n =
+          { sdesc = Let (n, None, int 0); sspan = sp }
+        in
+        stmts :=
+          { sdesc =
+              Block_stmt
+                { stmts =
+                    [ flag_let bflag; flag_let cflag; loop_stmt ];
+                  tail = None };
+            sspan = sp }
+          :: !stmts;
+        loop ()
     | Sla_lexer.Ident "loop"
       when st.toks.(min (st.pos + 1) (Array.length st.toks - 1)).Sla_lexer.kind
            = Sla_lexer.Symbol Sla_lexer.L_brace ->
         (* slabob P0-H: [loop { ... }] is [while true { ... }]. *)
         let sp = span st in
         advance st;
+        st.loop_depth <- st.loop_depth + 1;
         let body = parse_block st in
+        st.loop_depth <- st.loop_depth - 1;
         ignore (accept_sym st Sla_lexer.Semicolon);
         stmts :=
           { sdesc =
@@ -10856,7 +11114,8 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false)
       const_env = Sla_const_eval.create_env ();
       const_locals = []; const_tparams = [];
       last_const_tparams = []; saw_u128 = false;
-      saw_i128 = false }
+      saw_i128 = false;
+      loop_depth = 0; loop_val_stack = []; label_stack = [] }
   in
   (* slabob R5-D: prescan integer const declarations for
      array lengths by name; a few passes so a const may

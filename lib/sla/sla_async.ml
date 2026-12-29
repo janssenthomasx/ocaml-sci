@@ -3615,6 +3615,51 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
               (Assoc_call ("__SlaDuration", member, [ a' ])),
             VOther (Struct_ty "__SlaDuration") )
       | _ -> err span "Duration constructor takes one argument")
+  | (("std::mem" | "mem"), ("size_of" | "align_of"))
+    when Sla_error.is_rattle_compat () -> (
+      (* demo-95: mem::size_of::<T>() / align_of::<T>() for
+         primitive T, folded to the byte count. *)
+      let size =
+        match turbo with
+        | Some ("i8" | "u8" | "bool" | "i1") -> 1
+        | Some ("i16" | "u16") -> 2
+        | Some ("i32" | "u32" | "f32" | "char") -> 4
+        | Some ("i64" | "u64" | "f64" | "usize" | "isize" | "ptr") -> 8
+        | Some ("u128" | "i128") -> 16
+        | Some other ->
+            err span
+              (Printf.sprintf
+                 "mem::%s::<%s> is not modelled for                   non-primitive types in the slabob subset"
+                 member other)
+        | None ->
+            err span
+              (Printf.sprintf
+                 "mem::%s needs a turbofish type in the                   slabob subset" member)
+      in
+      ( [],
+        expr ~span (Int_lit (string_of_int size, None)),
+        VOther (Prim Sa_types.U64) ))
+  | ( ("std::cmp::Ordering" | "cmp::Ordering" | "Ordering"),
+      ("Less" | "Equal" | "Greater") )
+    when Sla_error.is_rattle_compat () ->
+      (* demo-95: cmp::Ordering as an i64 tag (-1/0/1). *)
+      ( [],
+        expr ~span
+          (Int_lit
+             ( (match member with
+                | "Less" -> "-1" | "Greater" -> "1" | _ -> "0"),
+               None )),
+        VOther i64_ty )
+  | (("std::path::Path" | "path::Path" | "Path"), "new")
+    when Sla_error.is_rattle_compat () -> (
+      (* demo-95: Path::new(s) is the string view itself. *)
+      match args with
+      | [ a ] ->
+          Sla_error.warn span
+            "Path::new is modelled as the underlying string              view; Path methods are not modelled (downgrade)";
+          let (pre, a', v) = rw a in
+          (pre, a', v)
+      | _ -> err span "Path::new takes one argument")
   | (("std::thread" | "thread"), "sleep") when Sla_error.is_rattle_compat () -> (
       match args with
       | [ a ] ->
