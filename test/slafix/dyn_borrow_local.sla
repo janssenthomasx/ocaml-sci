@@ -1,0 +1,4 @@
+@rattle_compat;
+fn apply(f: &dyn Fn(i32) -> i32) -> i32 { return f(2); }
+fn use_local(x: &i32) -> i32 { return apply(&|n| *x + n); }
+fn main() -> i32 { let x = 40; return use_local(&x); }

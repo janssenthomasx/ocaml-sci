@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Small native-only SLA regressions; full suites belong in GHA."""
+import argparse
+import pathlib
+import subprocess
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+CASES = {
+    "extend_slice": (42, None),
+    "update_box": (42, None),
+    "dyn_borrow_escape": (None, "borrowed capture"),
+    "dyn_borrow_alias": (None, "borrowed capture"),
+    "dyn_borrow_vec": (None, "borrowed capture"),
+    "dyn_borrow_struct": (None, "borrowed capture"),
+    "dyn_borrow_local": (42, None),
+    "dyn_owned_escape": (42, None),
+    "update_box_rc": (42, None),
+    "extend_slice_param": (42, None),
+    "dyn_borrow_nested": (None, "borrowed capture"),
+    "dyn_mut_escape": (None, "borrowed capture"),
+    "update_refcell_rc": (42, None),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compiler", type=pathlib.Path,
+                        default=ROOT / "_build/default/bin/main.exe")
+    parser.add_argument("cases", nargs="*", choices=list(CASES))
+    args = parser.parse_args()
+    failed = 0
+    with tempfile.TemporaryDirectory(prefix="slafix-native-") as directory:
+        for name in args.cases or CASES:
+            expected, diagnostic = CASES[name]
+            binary = pathlib.Path(directory) / name
+            source = ROOT / "test/slafix" / (name + ".sla")
+            result = subprocess.run(
+                [str(args.compiler.resolve()), "build", str(source),
+                 "--cold", "-o", str(binary)], capture_output=True,
+                text=True, timeout=60)
+            if diagnostic is not None:
+                ok = result.returncode != 0 and diagnostic in result.stderr
+                evidence = f"compile={result.returncode}, diagnostic={diagnostic!r}"
+            elif result.returncode:
+                ok = False
+                evidence = f"compile={result.returncode}"
+            else:
+                run = subprocess.run([str(binary)], capture_output=True,
+                                     text=True, timeout=10)
+                ok = run.returncode == expected and run.stdout == ""
+                evidence = f"native exit={run.returncode}, expected={expected}, stdout={run.stdout!r}"
+            print(f"{'PASS' if ok else 'FAIL'} {name}: {evidence}", flush=True)
+            if not ok:
+                failed += 1
+                print(result.stderr[-4000:], flush=True)
+    print(f"{len(args.cases or CASES) - failed} passed; {failed} failed", flush=True)
+    return int(failed != 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

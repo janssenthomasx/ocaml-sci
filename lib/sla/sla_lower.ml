@@ -6867,7 +6867,8 @@ let invalidate_view_origin ctx (root : string) : unit =
    BorrowEscape). *)
 let check_return_view_escape ctx (e : expr) : unit =
   match ctx.cur_ret with
-  | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ ->
+  | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _
+  | Box_ty _ | Refcell_ty _ | Rc_ty _ ->
       (* View-carrying returns (plain [Str], aggregate,
          Vec/array of views) go through the aggregate
          escape gate, which exempts durable origins; this
@@ -16549,6 +16550,7 @@ and set_view_origins ctx (key : string)
 and ty_can_carry_view ctx ty =
   let rec go seen = function
     | Struct_ty "Str" -> true
+    | Struct_ty "__SlaDynFn" -> true
     | Struct_ty name ->
         if List.mem name seen then false
         else (
@@ -17073,6 +17075,25 @@ and aggregate_view_origins ctx env (key : string) (e : expr)
       match view_origin_of_expr ctx e with
       | Some origin -> [ (key, origin) ]
       | None -> [])
+  | Call (name, [ { edesc = Struct_lit (env_name, fields, _); _ } ])
+    when String.length name > 15
+         && String.sub name 0 15 = "__sla_dyn_pair_" ->
+      (* Heap-copying an environment does not extend the lifetime of
+         its borrow words. Track them through pair/container copies. *)
+      let sl = struct_layout ctx e.espan env_name in
+      List.concat_map
+        (fun (fname, value) ->
+           let carried = aggregate_view_origins ctx env key value in
+           match List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields with
+           | Some (_, (Ref_ty _ | Mut_ref_ty _ | Slice_ty _), _) ->
+               let origin =
+                 match borrow_place_of_expr value with
+                 | Some place -> resolve_borrow_place ctx place
+                 | None -> "an unproved borrowed capture"
+               in
+               (key, "$dyn:" ^ origin) :: carried
+           | _ -> carried)
+        fields
   | Call (name, args) -> (
       match Hashtbl.find_opt ctx.sigs name with
       | Some f when ty_can_carry_view ctx f.ret_ty ->
@@ -17302,12 +17323,18 @@ and register_place_view_origins ctx env (key : string) (fty : ty)
    matching the plain [-> Str] caliber. *)
 and check_aggregate_return_escape ctx env (e : expr) : unit =
   match ctx.cur_ret with
-  | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ ->
+  | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _
+  | Box_ty _ | Refcell_ty _ | Rc_ty _ ->
       let entries =
         origins_for_expected ctx env "" ctx.cur_ret e
       in
       List.iter
         (fun (_key, origin) ->
+           if String.starts_with ~prefix:"$dyn:" origin then
+             err e.espan
+               "dyn Fn borrowed capture escapes through a return; \
+                heap allocation does not extend the pointee lifetime \
+                (return an owned capture instead)";
            if
              str_durable_opt ctx origin <> Some true
              && ctx.cur_ret_origin <> Some origin
@@ -18482,12 +18509,8 @@ and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
             | _ -> ());
            (match update with
             | Some _ ->
-                (* Heap temp batch: the base copy retained the
-                   overwritten field; snapshot the old value
-                   (copy retains again), store the replacement,
-                   then release the snapshot twice over: once
-                   for the snapshot copy, once for the base
-                   copy it replaces. *)
+                (* Snapshot owned destination bytes without another
+                   retain, then release the one overwritten value. *)
                 (match fty with
                  | Struct_ty _ | Enum_ty _ ->
                      let size = aggregate_size ctx value.espan fty in
@@ -18514,6 +18537,27 @@ and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
                      store_value_at ctx env value.espan home off
                        fty value;
                      rc_drop_base ctx kind old elem
+                 | Box_ty _ | Refcell_ty _ | Map_ty _ | Set_ty _
+                 | Prim Sa_types.Ptr ->
+                     let size =
+                       match fty with
+                       | Refcell_ty _ -> 8
+                       | _ -> fst (scalar_size_align value.espan fty)
+                     in
+                     let old_home = aggregate_alloc ctx size in
+                     let src_addr = addr_of ctx home off in
+                     copy_bytes ctx old_home src_addr size;
+                     if off <> 0 then emit ctx ("!" ^ src_addr);
+                     store_value_at ctx env value.espan home off fty value;
+                     release_at ctx old_home fty
+                 | Array_ty _ ->
+                     let size = aggregate_size ctx value.espan fty in
+                     let old_home = aggregate_alloc ctx size in
+                     let src_addr = addr_of ctx home off in
+                     copy_bytes ctx old_home src_addr size;
+                     if off <> 0 then emit ctx ("!" ^ src_addr);
+                     store_value_at ctx env value.espan home off fty value;
+                     release_at ctx old_home fty
                  | _ ->
                      store_value_at ctx env value.espan home off
                        fty value)

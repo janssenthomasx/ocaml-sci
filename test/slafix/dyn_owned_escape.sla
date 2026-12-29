@@ -1,0 +1,7 @@
+@rattle_compat;
+fn make() -> Box<dyn Fn(i32) -> i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(40);
+    return Box::new(|n| v[0] + n);
+}
+fn main() -> i32 { let f = make(); return f(2); }

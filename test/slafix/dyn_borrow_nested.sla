@@ -1,0 +1,6 @@
+@rattle_compat;
+fn make(x: &i32) -> Box<dyn Fn(i32) -> i32> {
+    let inner = |n: i32| *x + n;
+    return Box::new(|n| inner(n));
+}
+fn main() -> i32 { return 42; }

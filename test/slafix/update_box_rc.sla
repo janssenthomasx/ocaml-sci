@@ -1,0 +1,11 @@
+struct Holder { value: Box<Rc<i32>>, keep: i32 }
+fn main() -> i32 {
+    let probe = Rc::new(40);
+    let base = Holder { value: Box::new(probe.clone()), keep: 2 };
+    {
+        let next = Holder { value: Box::new(Rc::new(8)), ..base };
+        if **next.value != 8 { return 1; }
+    }
+    if probe.strong_count() != 2 { return probe.strong_count(); }
+    return 42;
+}

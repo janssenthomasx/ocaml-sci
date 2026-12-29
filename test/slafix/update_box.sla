@@ -1,0 +1,6 @@
+struct Holder { value: Box<i32>, keep: i32 }
+fn main() -> i32 {
+    let base = Holder { value: Box::new(11), keep: 2 };
+    let next = Holder { value: Box::new(40), ..base };
+    return *next.value + next.keep;
+}
