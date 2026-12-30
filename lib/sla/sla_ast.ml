@@ -583,6 +583,24 @@ type func_decl = {
    there exactly as before.  Callers combine this with the
    compat gate and a [Self_mut] receiver check. *)
 let mut_return_sourced_from_self (body : block) : bool =
+  (* A name only proves receiver provenance while it is bound
+     to a receiver place: a shadowing [let] with another
+     source, a match-arm / loop binder of the same name, or a
+     reassignment of the alias ([s = o;]) drops it, so a
+     parameter or local can never be laundered through an
+     alias named like one (S-2 audit, epoch86). *)
+  let drop_names ns names = List.filter (fun n -> not (List.mem n ns)) names in
+  let pat_names (p : pattern) =
+    let binder n =
+      match String.index_opt n '\000' with
+      | Some i -> String.sub n (i + 1) (String.length n - i - 1)
+      | None -> n
+    in
+    match p.pdesc with
+    | PEnum (_, _, ns) | PGenericEnum (_, _, _, ns)
+    | PSome ns | POk ns | PErr ns -> List.map binder ns
+    | PWildcard | PNone -> []
+  in
   let rec place_rooted names (e : expr) =
     match e.edesc with
     | Ident n -> List.mem n names
@@ -608,7 +626,8 @@ let mut_return_sourced_from_self (body : block) : bool =
         arms <> []
         && List.for_all
              (fun (arm : match_arm) ->
-                block_value_sourced names arm.body)
+                block_value_sourced
+                  (drop_names (pat_names arm.pat) names) arm.body)
              arms
     | _ -> false
   and block_value_sourced names (b : block) =
@@ -625,7 +644,12 @@ let mut_return_sourced_from_self (body : block) : bool =
              let ok = ok && expr_returns_ok names v in
              if sourced names v || place_rooted names v then
                (n :: names, ok)
-             else (names, ok)
+             else (drop_names [ n ] names, ok)
+         | Place_assign ({ edesc = Ident n; _ }, _, _)
+           when List.mem n names ->
+             (* the alias (or the receiver binding itself) is
+                rebound: its later uses may name any place *)
+             (names, false)
          | Return (Some e) -> (names, ok && sourced names e)
          | Return None -> (names, false)
          | Block_stmt b | Arena_block b ->
@@ -636,8 +660,11 @@ let mut_return_sourced_from_self (body : block) : bool =
                | None -> true
              in
              (names, ok && inner_ok && tail_ok)
-         | While (_, b) | For (_, _, _, b) | For_keys (_, _, b) ->
+         | While (_, b) ->
              let (_, inner_ok) = scan_stmts names b.stmts in
+             (names, ok && inner_ok)
+         | For (n, _, _, b) | For_keys (n, _, b) ->
+             let (_, inner_ok) = scan_stmts (drop_names [ n ] names) b.stmts in
              (names, ok && inner_ok)
          | Expr_stmt e -> (names, ok && expr_returns_ok names e)
          | Place_assign (_, _, v) | Nullish_assign (_, v) ->
@@ -662,6 +689,7 @@ let mut_return_sourced_from_self (body : block) : bool =
     | Match_expr (_, arms) ->
         List.for_all
           (fun (arm : match_arm) ->
+             let names = drop_names (pat_names arm.pat) names in
              let (_, ok) = scan_stmts names arm.body.stmts in
              ok)
           arms

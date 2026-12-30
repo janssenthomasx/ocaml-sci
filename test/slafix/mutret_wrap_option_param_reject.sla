@@ -1,0 +1,6 @@
+@rattle_compat;
+struct P { x: i32 }
+impl P {
+    fn opt(&mut self, o: &mut i32) -> Option<&mut i32> { Some(o) }
+}
+fn main() -> i32 { let mut p = P { x: 1 }; let mut q = 2; if let Some(r) = p.opt(&mut q) { *r = 42; } return q; }

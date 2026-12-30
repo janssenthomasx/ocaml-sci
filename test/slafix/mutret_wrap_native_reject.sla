@@ -1,0 +1,2 @@
+fn opt(o: &mut i32) -> Option<&mut i32> { Some(o) }
+fn main() -> i32 { let mut q = 2; if let Some(r) = opt(&mut q) { *r = 42; } return q; }

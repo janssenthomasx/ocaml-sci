@@ -1197,6 +1197,41 @@ and block_borrows never names (b : block) =
         (fun (s : stmt) ->
            match s.sdesc with Return _ -> true | _ -> false)
         b.stmts
+(* S-2 (ruling 2026-12-30 09:12 CST): does a return type carry a
+   [&mut] inside an aggregate (struct/tuple/enum/Option payload or
+   container element)?  The bare [&mut T] return is the receiver
+   downgrade's own case and is not "wrapped". *)
+let ty_wraps_mut_ref ctx (t : ty) : bool =
+  let seen = Hashtbl.create 8 in
+  let rec go t =
+    match t with
+    | Mut_ref_ty _ -> true
+    | Ref_ty t | Box_ty t | Vec_ty t | Array_ty (t, _) | Slice_ty t
+    | Refcell_ty t | Rc_ty (_, t) -> go t
+    | Struct_ty n ->
+        if Hashtbl.mem seen n then false
+        else begin
+          Hashtbl.add seen n ();
+          match Hashtbl.find_opt ctx.structs n with
+          | Some sl -> List.exists (fun (_, ft, _) -> go ft) sl.sl_fields
+          | None -> false
+        end
+    | Enum_ty n ->
+        if Hashtbl.mem seen n then false
+        else begin
+          Hashtbl.add seen n ();
+          match Hashtbl.find_opt ctx.enums n with
+          | Some el ->
+              List.exists
+                (fun (_, _, fields, _) ->
+                   List.exists (fun (_, ft, _) -> go ft) fields)
+                el.el_variants
+          | None -> false
+        end
+    | _ -> false
+  in
+  match t with Mut_ref_ty _ -> false | t -> go t
+
 let check_borrow_return never (m : func_decl) has_self =
   let names =
     List.fold_left
@@ -43254,6 +43289,22 @@ let lower_func_body ctx (f : func_decl) =
                   return &[u8][%s] in v1, not a borrow of \
                   another type)"
                  (display_fname f.fname) origin)));
+  (* S-2: only a bare [&mut T] return sourced from the [&mut self]
+     receiver is downgraded under [@rattle_compat;].  A [&mut]
+     wrapped in a returned aggregate would otherwise ride the
+     compat stored-&mut-field downgrade with no provenance check
+     (a parameter or a frame local escaping, writes lost); native
+     already rejects it through the frozen &mut field rule, whose
+     diagnostic is kept unchanged. *)
+  if Sla_error.is_rattle_compat () && ty_wraps_mut_ref ctx f.ret_ty then
+    err f.fspan
+      (Printf.sprintf
+         "&mut return values are frozen: '%s' returns %s, which \
+          wraps a &mut (struct/tuple/enum/Option payload or \
+          container element); only a bare &mut return sourced \
+          from the &mut self receiver is a rattle_compat \
+          downgrade (S-2)"
+         (display_fname f.fname) (ty_name f.ret_ty));
   (match f.ret_ty with
    | Prim t -> check_lowerable_ty f.fspan t
    | Raw_ptr -> ()
