@@ -8254,6 +8254,15 @@ and ref_value_addr ctx env (place : expr) : string * ty =
          anim.rt:341) -- the temporary home/slot lives for
          the call; aggregate interiors release through the
          pending temp roots at the call drain. *)
+      if static_ty ctx env place = Some (Prim Sa_types.Ptr)
+         && is_string_like ctx env place
+      then
+        (* [&st("1234")] against [&String]: a String borrow is
+           the address of its (ptr, len) pair.  Spilling only
+           the ptr into an 8-byte slot made the callee read
+           len from past the slot (len 0, silently wrong). *)
+        (str_view_home ctx env place, Prim Sa_types.Ptr)
+      else
       let (opnd, ty) = lower_expr ctx env ~expected:None place in
       (match ty with
        | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ ->

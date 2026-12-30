@@ -1,0 +1,19 @@
+@rattle_compat;
+pub fn st(s: &str) -> String { String::from(s) }
+fn size(v: &String) -> usize { v.len() }
+fn first(v: &String) -> u8 { v.as_bytes()[0] }
+fn cat2(a: &String, b: &String) -> usize { a.len() * 10 + b.len() }
+fn main() -> i32 {
+    let a = size(&st("1234"));                  // 4
+    let f = first(&st("z"));                    // 122
+    let mut s = String::new(); s.push_str("ab");
+    let c = cat2(&st("xyz"), &s);               // 32
+    let mut n = 0;
+    let mut i = 0;
+    while i < 1000 { n = n + size(&st("hello")); i = i + 1; }   // 5000
+    if a != 4 { return 1; }
+    if f != 122 { return 2; }
+    if c != 32 { return 3; }
+    if n != 5000 { return 4; }
+    return 42;
+}
