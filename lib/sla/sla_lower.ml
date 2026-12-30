@@ -1607,6 +1607,13 @@ let check_borrow_escape (f : func_decl) =
          let kind =
            if p.pmut then 1
            else if p.pref || p.pborrow || p.pstr then 0
+           else if p.pty = Prim Sa_types.Ptr then
+             (* [String] parameter bytes are durable in this
+                frontend's caliber ([str_durable]): the caller
+                retains the buffer, so a [Str]/[&str] view of
+                it may return (test_sla str_view cases).  An
+                [Rc]/[Box] parameter is consumed and dies. *)
+             0
            else
              match p.pty with
              | Ref_ty _ | Slice_ty _ -> 0
