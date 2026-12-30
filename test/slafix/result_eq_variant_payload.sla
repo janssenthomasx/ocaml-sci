@@ -1,0 +1,13 @@
+@rattle_compat;
+fn pr(ok: bool) -> Result<&'static str, String> { if ok { Ok("x") } else { Err(String::from("bad")) } }
+fn main() -> i32 {
+    let a = pr(true);
+    let b = pr(false);
+    let mut n = 0;
+    if a == Ok("x") { n += 10; }
+    if b == Ok("x") { n += 100; }
+    if a == Err(String::from("bad")) { n += 100; }
+    if b == Err(String::from("bad")) { n += 30; }
+    if b != Err(String::from("no")) { n += 2; }
+    return n;
+}

@@ -110,6 +110,12 @@ CASES = {
     # &st("..") against &String borrows the temporary's (ptr, len) pair;
     # c4383ae spilled only the ptr and the callee read len 0 (silent).
     "ref_temp_string_arg": (42, None),
+    # Option/Result ==: the payload compares only when both sides hold that
+    # variant; c4383ae dereferenced the uninitialised None payload
+    # (Option<&u8> == None / first() of "" == Some(&b'.') segfaulted).
+    "opt_ref_eq_none": (42, None),
+    "result_eq_variant_payload": (42, None),
+    "opt_nested_eq": (42, None),
 }
 
 

@@ -1,0 +1,13 @@
+@rattle_compat;
+pub fn st(s: &str) -> String { String::from(s) }
+fn dot(v: &String) -> usize { (v.as_bytes().first() == Some(&b'.')) as usize }
+fn main() -> i32 {
+    let a = st(".png");
+    let b = st("png");
+    let e = String::new();
+    let x = dot(&a) + dot(&b) * 10 + dot(&e) * 100;   // 1
+    let y = (b.as_bytes().first() != Some(&b'.')) as i32; // 1
+    let z = (e.as_bytes().first() == None) as i32; // 1
+    let w = (None != a.as_bytes().first()) as i32; // 1
+    return 38 + x as i32 + y + z + w;
+}

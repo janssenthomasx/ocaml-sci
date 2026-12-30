@@ -34963,6 +34963,32 @@ and lower_simd_assoc ctx env (e : expr) tname mname args
    [vec_elem_eq] (a [&u8] payload compares the pointee).
    A bare [None]/[Some(..)] side adopts the other side's
    Option type. *)
+(* Evaluate a payload comparison only on the edge where [guard]
+   holds; elsewhere the result is false.  The payload slot of a
+   [None]/other-variant home is not initialised, so an eager
+   compare dereferenced garbage or null ([Option<&u8> == None]
+   segfaulted, epoch86).  Result is an i1 register. *)
+and guarded_payload_eq ctx guard (cmp : unit -> string) : string =
+  let slot = aggregate_alloc ctx 8 in
+  emit ctx ("store " ^ slot ^ "+0, 0 as i64");
+  let l_cmp = fresh_label ctx "OPTEQ_CMP" in
+  let l_one = fresh_label ctx "OPTEQ_ONE" in
+  let l_end = fresh_label ctx "OPTEQ_END" in
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" guard l_cmp l_end);
+  emit_label ctx l_cmp;
+  let r = cmp () in
+  emit_terminator ctx (Printf.sprintf "br %s -> %s, %s" r l_one l_end);
+  emit_label ctx l_one;
+  emit ctx ("store " ^ slot ^ "+0, 1 as i64");
+  emit_terminator ctx ("jmp " ^ l_end);
+  emit_label ctx l_end;
+  let v = fresh_reg ctx in
+  emit ctx (v ^ " = load " ^ slot ^ "+0 as i64");
+  let b = fresh_reg ctx in
+  emit ctx (b ^ " = eq " ^ v ^ ", 1");
+  b
+
 and lower_option_eq ctx env (e : expr) op a b ename payload
     : operand * ty =
   let el = enum_layout ctx e.espan ename in
@@ -35006,9 +35032,10 @@ and lower_option_eq ctx env (e : expr) op a b ename payload
   in
   let tag_eq = emit_op "eq" ta tb in
   let is_some = emit_op "eq" ta (Int64.to_string some_disc) in
+  let both_some = emit_op "and" tag_eq is_some in
+  let payload_eq = guarded_payload_eq ctx both_some (fun () ->
   let pa = addr_of ctx ha payload_off in
   let pb = addr_of ctx hb payload_off in
-  let payload_eq =
     match payload with
     | Enum_ty pn when opt_payload_ty ctx pn <> None ->
         (* nested Option payload: recurse on the homes *)
@@ -35034,20 +35061,20 @@ and lower_option_eq ctx env (e : expr) op a b ename payload
         let iis_some =
           emit_op "eq" ita (Int64.to_string isome_disc)
         in
-        let ipa = addr_of ctx pa ioff in
-        let ipb = addr_of ctx pb ioff in
+        let iboth = emit_op "and" itag_eq iis_some in
         let ipayload_eq =
-          vec_elem_eq ctx e.espan ipa ipb inner_payload
+          guarded_payload_eq ctx iboth (fun () ->
+              let ipa = addr_of ctx pa ioff in
+              let ipb = addr_of ctx pb ioff in
+              vec_elem_eq ctx e.espan ipa ipb inner_payload)
         in
         let inot_some = emit_op "eq" iis_some "0" in
-        let isome_eq = emit_op "and" iis_some ipayload_eq in
-        let iinner = emit_op "or" inot_some isome_eq in
+        let iinner = emit_op "or" inot_some ipayload_eq in
         emit_op "and" itag_eq iinner
-    | _ -> vec_elem_eq ctx e.espan pa pb payload
+    | _ -> vec_elem_eq ctx e.espan pa pb payload)
   in
   let not_some = emit_op "eq" is_some "0" in
-  let some_eq = emit_op "and" is_some payload_eq in
-  let inner = emit_op "or" not_some some_eq in
+  let inner = emit_op "or" not_some payload_eq in
   let result = emit_op "and" tag_eq inner in
   if op = Eq then (Reg result, Prim Sa_types.I1)
   else
@@ -35099,21 +35126,25 @@ and lower_result_eq ctx env (e : expr) op a b ename
   let tb = tag hb in
   let tag_eq = emit_op "eq" ta tb in
   let is_ok = emit_op "eq" ta (Int64.to_string ok_disc) in
-  let ok_eq =
-    vec_elem_eq ctx e.espan
-      (addr_of ctx ha (off_of ok_fields))
-      (addr_of ctx hb (off_of ok_fields))
-      ok_ty
-  in
-  let err_eq =
-    vec_elem_eq ctx e.espan
-      (addr_of ctx ha (off_of err_fields))
-      (addr_of ctx hb (off_of err_fields))
-      err_ty
-  in
   let not_ok = emit_op "eq" is_ok "0" in
-  let ok_side = emit_op "and" is_ok ok_eq in
-  let err_side = emit_op "and" not_ok err_eq in
+  (* only the variant both sides hold is compared: the other
+     payload slot is uninitialised (see [guarded_payload_eq]) *)
+  let both_ok = emit_op "and" tag_eq is_ok in
+  let both_err = emit_op "and" tag_eq not_ok in
+  let ok_side =
+    guarded_payload_eq ctx both_ok (fun () ->
+        vec_elem_eq ctx e.espan
+          (addr_of ctx ha (off_of ok_fields))
+          (addr_of ctx hb (off_of ok_fields))
+          ok_ty)
+  in
+  let err_side =
+    guarded_payload_eq ctx both_err (fun () ->
+        vec_elem_eq ctx e.espan
+          (addr_of ctx ha (off_of err_fields))
+          (addr_of ctx hb (off_of err_fields))
+          err_ty)
+  in
   let payload_eq = emit_op "or" ok_side err_side in
   let result = emit_op "and" tag_eq payload_eq in
   if op = Eq then (Reg result, Prim Sa_types.I1)
