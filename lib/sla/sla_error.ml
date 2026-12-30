@@ -29,6 +29,16 @@ let filename_of_span ~fallback span =
   | Some filename -> filename
   | None -> fallback
 
+(* Char literals lex as their codepoint integer literal (the
+   slabob subset models [char] as [u32]).  The lexer token span of
+   a char literal is recorded here (physical identity, like
+   [span_sources]) so method dispatch on a literal receiver can
+   pick an [impl .. for char] over an [impl .. for u32]
+   (bob [words!(s, '\n')] / [Piece for char]). *)
+let char_lit_spans : unit Span_sources.t = Span_sources.create 256
+let mark_char_literal span = Span_sources.replace char_lit_spans span ()
+let is_char_literal span = Span_sources.mem char_lit_spans span
+
 let format ~filename (span, msg) =
   let filename = filename_of_span ~fallback:filename span in
   Printf.sprintf "%s:%d:%d: %s" filename span.line span.col msg

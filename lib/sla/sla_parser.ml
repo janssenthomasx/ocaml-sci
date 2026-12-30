@@ -2591,6 +2591,9 @@ and parse_primary st =
   let sp = span st in
   match kind st with
   | Sla_lexer.Int_lit lexeme ->
+      let raw = (cur st).Sla_lexer.lexeme in
+      if String.length raw > 0 && raw.[0] = '\'' then
+        Sla_error.mark_char_literal sp;
       advance st;
       if st.rattle_compat && Sla_const_eval.is_u128_lexeme lexeme then begin
         (* slabob R6: [1u128] / [0xffff...u128] materialise as

@@ -113,6 +113,8 @@ CASES = {
     "mutret_tuple_reject": (None, "wraps a &mut"),
     "mutret_struct_reject": (None, "wraps a &mut"),
     "mutret_vec_reject": (None, "wraps a &mut"),
+    # bob wall cli.rt:132 words!(s, '\n'): char literal receiver
+    "bob_char_literal_recv": (42, None),
 }
 
 

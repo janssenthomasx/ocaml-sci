@@ -961,6 +961,7 @@ let slabob_prim_user_methods ctx (t : Sa_types.prim_type) mname =
         | Sa_types.I64 -> [ "isize"; "int" ]
         | Sa_types.F64 -> [ "float" ]
         | Sa_types.I1 -> [ "bool" ]
+        | Sa_types.U32 -> [ "char" ]
         | _ -> []
       in
       List.concat_map
@@ -23023,6 +23024,31 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                           espan = e.espan } },
                   Some { stmts = []; tail = Some d } );
             espan = e.espan }
+    | Int_lit (_, None), _, _ when Sla_error.is_char_literal recv.espan -> (
+        (* char literal receiver ([' '.put_to(out)], bob
+           [words!(s, '\n')]): [char] is modelled as [u32], so an
+           [impl .. for char] method is chosen by the literal's
+           spelling; without one it dispatches as a [u32]. *)
+        let as_u32 =
+          { edesc = Cast (recv, Prim Sa_types.U32); espan = recv.espan }
+        in
+        match slabob_user_methods ctx "char" mname with
+        | [ (_, (f, (Self_copy | Self_ref | Self_mut))) ] ->
+            let (opnd, rty) =
+              lower_expr ctx env ~expected:(Some (Prim Sa_types.U32)) as_u32
+            in
+            let recv_text =
+              operand_text
+                (coerce ctx recv.espan opnd rty (Prim Sa_types.U32))
+            in
+            lower_user_call ctx env e f args (Some recv_text)
+        | _ -> lower_method_call_rest ctx env e as_u32 mname args)
+    | Int_lit (_, Some t), _, _ ->
+        (* suffixed literal receiver ([7u32.put_to(out)]): its type
+           is the suffix *)
+        lower_method_call_rest ctx env e
+          { edesc = Cast (recv, Prim t); espan = recv.espan }
+          mname args
     | _ -> lower_method_call_rest ctx env e recv mname args
   end else lower_method_call_rest ctx env e recv mname args
 
@@ -25324,6 +25350,19 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
          [<u8 as Trait>::m(x)] calls are not modelled yet). *)
       (match slabob_prim_user_methods ctx t mname with
        | [ (_, (f, (Self_copy | Self_ref | Self_mut))) ] ->
+           if
+             t = Sa_types.U32
+             && Sla_error.is_rattle_compat ()
+             && slabob_user_methods ctx "char" mname <> []
+             && slabob_user_methods ctx "u32" mname <> []
+           then
+             Sla_error.warn e.espan
+               (Printf.sprintf
+                  "'%s' on a u32/char value dispatches to the u32 \
+                   impl (downgrade: char is modelled as u32 in the \
+                   slabob subset, so a char-typed non-literal \
+                   receiver cannot select its char impl)"
+                  mname);
            let (opnd, rty) =
              lower_expr ctx env ~expected:(Some (Prim t)) recv
            in
