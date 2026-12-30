@@ -36787,8 +36787,11 @@ let lower_func_body ctx (f : func_decl) =
                   another type)"
                  (display_fname f.fname) origin)));
   (* S-2: a &mut wrapped in a returned aggregate is frozen in
-     both modes (only a bare &mut-self return is downgraded). *)
-  if ty_wraps_mut_ref ctx f.ret_ty then
+     both modes (only a bare &mut-self return is downgraded).
+     Native already rejects these through the frozen &mut field
+     check (its diagnostic is kept unchanged); this gate closes the
+     rattle-compat stored-field downgrade path. *)
+  if Sla_error.is_rattle_compat () && ty_wraps_mut_ref ctx f.ret_ty then
     err f.fspan
       (Printf.sprintf
          "&mut return values are frozen: '%s' returns %s, which \

@@ -109,7 +109,7 @@ CASES = {
     "mutret_free_reject": (None, "&mut return values are frozen"),
     "mutret_static_reject": (None, "undefined variable 'G'"),
     "mutret_option_reject": (None, "wraps a &mut"),
-    "mutret_option_native_reject": (None, "wraps a &mut"),
+    "mutret_option_native_reject": (None, "&mut fields are frozen"),
     "mutret_tuple_reject": (None, "wraps a &mut"),
     "mutret_struct_reject": (None, "wraps a &mut"),
     "mutret_vec_reject": (None, "wraps a &mut"),
