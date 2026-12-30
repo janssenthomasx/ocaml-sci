@@ -33935,6 +33935,90 @@ and check_inline_refcell_borrows ctx env (expressions : expr list) =
   in
   ignore (scan_list [ [] ] expressions)
 and lower_stmt ctx env (s : stmt) : env * bool =
+  match compat_deref_branch_assign ctx s with
+  | Some s' -> lower_stmt ctx env s'
+  | None -> lower_stmt_main ctx env s
+
+(* bob cli.rt:226 (rattle compat):
+   [*(if c { &mut a } else if d { &mut b } else { &mut c }) = v]
+   assigns through a branch that picks one of several [&mut]
+   places.  Every value arm ends in [&mut place] (nested
+   if/else-if or match arms allowed), so it is the same as
+   evaluating [v] once into a temp and assigning that place in
+   the chosen arm: [{ let t = v; if c { a = t } else ... }].
+   A [panic(..)] arm (the fallback an integer [match] desugars
+   to) stays a statement.  Any other arm shape (a top-level
+   [panic] alone included) is left to the normal (loud) path. *)
+and compat_deref_branch_assign ctx (s : stmt) : stmt option =
+  if not (Sla_error.is_rattle_compat ()) then None
+  else
+    match s.sdesc with
+    | Place_assign ({ edesc = Deref inner; _ }, op, v) -> (
+        let rec arms_ok (x : expr) =
+          match x.edesc with
+          | Ref_mut _ -> true
+          | Call ("panic", _) -> true
+          | If_expr (_, tb, Some eb) -> blk_ok tb && blk_ok eb
+          | Match_expr (_, arms) ->
+              arms <> [] && List.for_all (fun (a : match_arm) -> blk_ok a.body) arms
+          | Switch_expr (_, cases) ->
+              cases <> []
+              && List.for_all (fun (c : switch_case) -> blk_ok c.sbody) cases
+          | _ -> false
+        and blk_ok (b : block) =
+          match b.tail with Some t -> arms_ok t | None -> false
+        in
+        match inner.edesc with
+        | (If_expr _ | Match_expr _ | Switch_expr _) when arms_ok inner ->
+            let sp = s.sspan in
+            let tmp = "__sla_deref_branch_" ^ fresh_reg ctx in
+            let mk d = { edesc = d; espan = sp } in
+            let st d = { sdesc = d; sspan = sp } in
+            let rec arm (x : expr) : stmt =
+              match x.edesc with
+              | Ref_mut place ->
+                  st (Place_assign (place, op, mk (Ident tmp)))
+              | Call ("panic", _) ->
+                  (* the non-exhaustive fallback arm a lowered
+                     integer [match] ends in *)
+                  st (Expr_stmt x)
+              | If_expr (c, tb, Some eb) ->
+                  st (Expr_stmt (mk (If_expr (c, blk tb, Some (blk eb)))))
+              | Match_expr (scrut, arms) ->
+                  st
+                    (Expr_stmt
+                       (mk
+                          (Match_expr
+                             ( scrut,
+                               List.map
+                                 (fun (a : match_arm) ->
+                                    { a with body = blk a.body })
+                                 arms ))))
+              | Switch_expr (scrut, cases) ->
+                  st
+                    (Expr_stmt
+                       (mk
+                          (Switch_expr
+                             ( scrut,
+                               List.map
+                                 (fun (c : switch_case) ->
+                                    { c with sbody = blk c.sbody })
+                                 cases ))))
+              | _ -> assert false
+            and blk (b : block) : block =
+              match b.tail with
+              | Some t -> { stmts = b.stmts @ [ arm t ]; tail = None }
+              | None -> assert false
+            in
+            Some
+              (st
+                 (Block_stmt
+                    { stmts = [ st (Let (tmp, None, v)); arm inner ];
+                      tail = None }))
+        | _ -> None)
+    | _ -> None
+
+and lower_stmt_main ctx env (s : stmt) : env * bool =
   (* slabob immutable locals: assignment place rooted at a
      const/rattle-let binding, or &mut borrow of it, is loud *)
   let root_name e =

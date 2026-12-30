@@ -1,0 +1,19 @@
+@rattle_compat;
+struct O { spp: usize, frames: usize, fps: usize }
+fn set(o: &mut O, k: usize, n: usize) {
+    *(if k == 21 { &mut o.spp } else if k == 22 { &mut o.frames } else { &mut o.fps }) = n;
+}
+fn bump(o: &mut O, k: usize) {
+    *(match k { 0 => &mut o.spp, _ => &mut o.fps }) += 1;
+}
+fn main() -> i32 {
+    let mut o = O { spp: 0, frames: 0, fps: 0 };
+    set(&mut o, 21, 10);
+    set(&mut o, 22, 20);
+    set(&mut o, 23, 9);
+    bump(&mut o, 0);
+    bump(&mut o, 5);
+    bump(&mut o, 5);
+    // spp 11, frames 20, fps 11
+    return (o.spp + o.frames + o.fps) as i32;
+}

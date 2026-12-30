@@ -125,6 +125,8 @@ CASES = {
     "bob_w5_opt_eq_some_ref": (42, None),
     # bob cli.rt:222: two ? on Result<_, Box<String>> in one fn (per-site err binder)
     "bob_w6_two_try_box_err": (42, None),
+    # bob cli.rt:226: *(if c {&mut a} else {&mut b}) = v / match form in compat
+    "bob_w7_deref_branch_assign": (42, None),
 }
 
 
