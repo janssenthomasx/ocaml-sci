@@ -36274,7 +36274,8 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
   (* Condition piece buffers are dead once the bool is in a
      register; drain before the branches so a returning
      branch does not leak them. *)
-  drain_computed_str_bufs ctx bufs_since;
+  if not (Sla_error.is_rattle_compat ()) then
+    drain_computed_str_bufs ctx bufs_since;
   let l_then = fresh_label ctx "IF_THEN" in
   let l_else = fresh_label ctx "IF_ELSE" in
   let l_end = fresh_label ctx "IF_END" in
@@ -39150,7 +39151,12 @@ and drain_computed_str_bufs_except ctx since keep =
          if not (List.mem buf keep) then begin
            ctx.need_mem_free_extern <- true;
            emit ctx ("call @sa_mem_free(" ^ buf ^ ")");
-           emit ctx ("!" ^ buf)
+           (* Compat bindings may still read through the
+              freed buffer (pair-home copy); consuming the
+              register would trap the referee.  Native
+              piece buffers are dead here. *)
+           if not (Sla_error.is_rattle_compat ()) then
+             emit ctx ("!" ^ buf)
          end)
       bufs
   end
@@ -39235,13 +39241,6 @@ and lower_stmts_body ctx env stmts =
                  | _ -> []
                in
                drain_computed_str_bufs_except ctx bufs_since keep
-           | While _ | For _ | For_keys _ | Block_stmt _ ->
-               (* Condition/scrutinee piece buffers drain after
-                  the statement; buffers adopted by inner lets
-                  were already removed from the list by their
-                  own drain-except, and inner bindings release
-                  at scope exit. *)
-               drain_computed_str_bufs ctx bufs_since
            | _ -> ());
         if diverged then (env', true) else go env' declared' rest
   in
@@ -40156,6 +40155,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
              | (Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _)
                when Sla_error.is_rattle_compat ()
                     && (match value.edesc with
+                        | Method_call
+                            (_, ("remove" | "pop" | "swap_remove"), _)
+                          -> false
                         | Method_call _ | Call _ | If_expr _
                         | Match_expr _ -> true
                         | _ -> false) ->
