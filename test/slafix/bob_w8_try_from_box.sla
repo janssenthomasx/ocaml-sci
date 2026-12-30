@@ -1,0 +1,15 @@
+@rattle_compat;
+pub fn st(s: &str) -> String { String::from(s) }
+fn num(s: &str) -> Option<usize> { if s.len() > 0 { Some(s.len()) } else { None } }
+fn size(v: &String) -> Result<usize, Box<String>> {
+    let n = |s: &str| num(s).ok_or_else(|| st("bad --size"));
+    let w = n(v.as_str())?;
+    Ok(w)
+}
+fn main() -> i32 {
+    let s1 = st("1234");
+    let s2 = String::new();
+    let a = match size(&s1) { Ok(n) => n, Err(_) => 100 };       // 4
+    let b = match size(&s2) { Ok(_) => 100, Err(e) => e.len() }; // 10
+    return (a + b + 28) as i32;
+}

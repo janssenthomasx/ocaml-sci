@@ -8754,12 +8754,25 @@ and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
       let err_off =
         match err_fields with [ (_, _, off) ] -> off | _ -> 8
       in
+      (* bob cli.rt:231 (rattle compat): [?] converts the error
+         with [From]; std's [impl<T> From<T> for Box<T>] is the
+         one conversion modelled: a [Result<_, T>] tried in a
+         function returning [Result<_, Box<T>>] boxes the error
+         on the Err edge. *)
+      let box_err = ref false in
       let rname =
         match ctx.cur_ret with
         | Enum_ty rname
           when (match res_payloads_ty ctx rname with
                 | Some (_, e2) -> e2 = err_ty
                 | None -> false) ->
+            rname
+        | Enum_ty rname
+          when Sla_error.is_rattle_compat ()
+               && (match res_payloads_ty ctx rname with
+                   | Some (_, Box_ty e2) -> e2 = err_ty
+                   | _ -> false) ->
+            box_err := true;
             rname
         | ret ->
             err e.espan
@@ -8793,7 +8806,11 @@ and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
             Enum_lit
               ( rname, "Err",
                 [ ( "0",
-                    { edesc = Ident err_name; espan = e.espan } )
+                    (let v = { edesc = Ident err_name; espan = e.espan } in
+                     if !box_err then
+                       { edesc = Assoc_call ("Box", "new", [ v ]);
+                         espan = e.espan }
+                     else v) )
                 ] );
           espan = e.espan }
       in

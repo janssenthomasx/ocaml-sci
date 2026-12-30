@@ -127,6 +127,8 @@ CASES = {
     "bob_w6_two_try_box_err": (42, None),
     # bob cli.rt:226: *(if c {&mut a} else {&mut b}) = v / match form in compat
     "bob_w7_deref_branch_assign": (42, None),
+    # bob cli.rt:231: ? boxes Result<_,T> error into Result<_,Box<T>> (From) in compat
+    "bob_w8_try_from_box": (42, None),
 }
 
 
