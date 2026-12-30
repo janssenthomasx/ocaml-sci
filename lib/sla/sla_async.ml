@@ -719,38 +719,8 @@ let chan_pack ctx span elem value' =
     stmt ~span (Let (name, Some (Prim Sa_types.U64), e))
   in
   match elem with
-  | Prim Sa_types.Ptr ->
-      (* String: ptr + len words; forget the binding so
-         ownership transfers to the receiver. *)
-      let tmp = fresh ctx "chanstr" in
-      let pre =
-        [ stmt ~span
-            (Let (tmp, Some (Prim Sa_types.Ptr), value'));
-          let_word w0
-            (expr ~span
-               (Unsafe_expr
-                  { stmts = [];
-                    tail =
-                      Some
-                        (expr ~span
-                           (Cast
-                              ( expr ~span
-                                  (Call
-                                     ("STR_PTR", [ ident ~span tmp ])),
-                                Prim Sa_types.U64 ))) } ));
-          let_word w1
-            (expr ~span
-               (Cast
-                  ( expr ~span (Call ("len", [ ident ~span tmp ])),
-                    Prim Sa_types.U64 )));
-          stmt ~span
-            (Expr_stmt
-               (expr ~span
-                  (Assoc_call ("mem", "forget", [ ident ~span tmp ])))) ]
-      in
-      (pre, ident ~span w0, ident ~span w1)
-  | Prim (Sa_types.F64 | Sa_types.F32) | Struct_ty _
-  | Generic_ty ("__SlaTuple", _) ->
+  | Prim (Sa_types.Ptr | Sa_types.F64 | Sa_types.F32)
+  | Struct_ty _ | Generic_ty ("__SlaTuple", _) ->
       (* Aggregate/float: stage through a generated slot
          struct { pad, v } and read the two payload words
          at pad+8 / pad+16 (16-byte slot copy). *)

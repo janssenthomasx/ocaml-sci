@@ -40190,23 +40190,6 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             | _ -> ());
            let reg =
              match elem with
-             | (Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _)
-               when Sla_error.is_rattle_compat ()
-                    && (match value.edesc with
-                        | Method_call
-                            (_, ("remove" | "pop" | "swap_remove"), _)
-                          -> false
-                        | Method_call _ | Call _ | If_expr _
-                        | Match_expr _ -> true
-                        | _ -> false) ->
-                 (* A computed borrow (map_or/if/call result
-                    slot) holds the borrow word in a slot;
-                    load it so the binder carries the pointee
-                    home, like a plain Ref place. *)
-                 let w = fresh_reg ctx in
-                 emit ctx
-                   (Printf.sprintf "%s = load %s+0 as ptr" w reg);
-                 w
              | Ref_ty _ ->
                  (* slabob r9n: [let m = &all[i]] over a
                     [Vec<&Mesh>] is [&&Mesh]: the operand

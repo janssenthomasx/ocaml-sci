@@ -4916,17 +4916,34 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
                 parameter is stored as the borrow word, not
                 an owned copy of the pointee (the body
                 environment carries the pointee type only). *)
-             let ty =
-               match (ty, List.assoc_opt name !(ctx.borrow_params)) with
-               | (Ref_ty _ | Mut_ref_ty _), _ -> ty
-               | _, Some true -> Mut_ref_ty ty
-               | _, Some false -> Ref_ty ty
-               | _, None -> ty
-             in
-             Some
-               ( name,
-                 ty,
-                 { edesc = Ident name; espan = span } )
+             (match boxed_dyn_sig_of_ty ty with
+              | Some (ps, r) ->
+                  (* Forward capture of a [Box<dyn Fn>]: store
+                     the (fn, env) pair by value (deepcopy +
+                     retain at env fill, pair release at env
+                     drop) instead of shallow-copying the box
+                     pointer, which double-freed against the
+                     original binding (gapfix-c). *)
+                  Some
+                    ( name,
+                      Closure_ty (ps, r),
+                      { edesc =
+                          Deref { edesc = Ident name; espan = span };
+                        espan = span } )
+              | None ->
+                  let ty =
+                    match
+                      (ty, List.assoc_opt name !(ctx.borrow_params))
+                    with
+                    | (Ref_ty _ | Mut_ref_ty _), _ -> ty
+                    | _, Some true -> Mut_ref_ty ty
+                    | _, Some false -> Ref_ty ty
+                    | _, None -> ty
+                  in
+                  Some
+                    ( name,
+                      ty,
+                      { edesc = Ident name; espan = span } ))
          | None -> None)
       free
   in
