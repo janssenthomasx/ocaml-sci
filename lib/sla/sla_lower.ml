@@ -9568,6 +9568,15 @@ and string_operand ctx env (e : expr) : string * string =
       (* bob cli.rt:166: [s.as_str()] is the receiver's own string
          view (no copy) *)
       string_operand ctx env r
+  | (Ref inner | Ref_mut inner)
+    when Sla_error.is_rattle_compat ()
+         && (match static_ty ctx env inner with
+             | Some (Prim Sa_types.Ptr) -> true
+             | _ -> false) ->
+      (* bob cli.rt:351: [Quoted(&m.mat.name, true)] -- a
+         borrowed String place stored where a [&str] is read is
+         the place's own (ptr, len) view (deref coercion). *)
+      string_operand ctx env inner
   | (Call _ | Apply _ | Method_call _ | Assoc_call _ | Try _)
     when Sla_error.is_rattle_compat ()
          && (match static_ty ctx env e with

@@ -1,0 +1,13 @@
+@rattle_compat;
+pub struct Quoted<'a>(pub &'a str, pub bool);
+struct Material { name: String, k: i32 }
+struct Mesh { mat: Box<Material> }
+fn qlen(q: Quoted) -> usize { q.0.len() + (q.1 as usize) }
+fn main() -> i32 {
+    let m = Mesh { mat: Box::new(Material { name: String::from("forty-one-chars-material-name-xxxxxxxxxxx"), k: 1 }) };
+    let local = String::from("ab");
+    let a = qlen(Quoted(&m.mat.name, false));       // 41
+    let b = qlen(Quoted(&local, true));             // 3
+    if b != 3 { return 1; }
+    return (a + 1) as i32;
+}

@@ -133,6 +133,8 @@ CASES = {
     "bob_w9_try_vec_arg": (42, None),
     # bob cli.rt:301: return <unit expr>; in a void fn in compat
     "bob_w10_return_unit_expr": (42, None),
+    # bob cli.rt:351: Quoted(&m.mat.name, true) &String place into &str field in compat
+    "bob_w11_ref_string_field_to_str": (42, None),
 }
 
 
