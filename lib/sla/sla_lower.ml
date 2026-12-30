@@ -14274,6 +14274,16 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
        | _ ->
            err e.espan
              ("expected a Vec value, got " ^ ((ty_name ty))))
+  | Try _ when Sla_error.is_rattle_compat () ->
+      (* bob cli.rt:271: [utf8(path, read_bytes(..)?)] -- the
+         Ok payload of a tried [Result<Vec<T>, _>] read as a Vec
+         value (the payload home moves out of the Result). *)
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      (match ty with
+       | Vec_ty elem -> (operand_text opnd, elem)
+       | _ ->
+           err e.espan
+             ("expected a Vec value, got " ^ ((ty_name ty))))
   | _ ->
       err e.espan
         "expected a Vec value (a Vec variable, a nested Vec \

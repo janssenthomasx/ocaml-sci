@@ -1,0 +1,17 @@
+@rattle_compat;
+type Fail = Box<String>;
+fn bytes(n: usize) -> Result<Vec<u8>, Fail> {
+    if n == 0 { return Err(Box::new(String::from("empty"))); }
+    let mut v: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < n { v.push(7); i = i + 1; }
+    Ok(v)
+}
+fn total(b: Vec<u8>) -> Result<usize, Fail> { let mut t = 0; for x in b.iter() { t = t + *x as usize; } Ok(t) }
+fn run(n: usize) -> Result<usize, Fail> { total(bytes(n)?) }
+fn main() -> i32 {
+    let a = match run(6) { Ok(t) => t, Err(_) => 100 };          // 42
+    let b = match run(0) { Ok(_) => 100, Err(e) => e.len() };   // 5
+    if b != 5 { return 1; }
+    return a as i32;
+}

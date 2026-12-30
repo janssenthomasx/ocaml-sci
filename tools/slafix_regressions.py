@@ -129,6 +129,8 @@ CASES = {
     "bob_w7_deref_branch_assign": (42, None),
     # bob cli.rt:231: ? boxes Result<_,T> error into Result<_,Box<T>> (From) in compat
     "bob_w8_try_from_box": (42, None),
+    # bob cli.rt:271: f(g()?) with Vec payload as Vec argument in compat
+    "bob_w9_try_vec_arg": (42, None),
 }
 
 
