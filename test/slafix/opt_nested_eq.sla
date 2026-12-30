@@ -1,0 +1,12 @@
+@rattle_compat;
+fn main() -> i32 {
+    let a: Option<Option<i32>> = Some(None);
+    let b: Option<Option<i32>> = Some(Some(3));
+    let c: Option<Option<i32>> = None;
+    let mut n = 0;
+    if a == Some(None) { n += 10; }
+    if b == Some(Some(3)) { n += 20; }
+    if c == None { n += 10; }
+    if a != b { n += 2; }
+    return n;
+}
