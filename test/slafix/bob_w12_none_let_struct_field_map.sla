@@ -1,0 +1,20 @@
+@rattle_compat;
+fn pnum(s: &str) -> Option<usize> { if s.len() > 2 { Some(s.len() * 2) } else { None } }
+struct Line { num: Option<(usize, usize)>, z: i32 }
+fn mk(name: &str) -> Line {
+    let k = name.len();
+    let mut num = None;
+    if k > 1 {
+        num = pnum(name).map(|n| (k, n));
+    }
+    Line { num, z: 1 }
+}
+fn main() -> i32 {
+    let a = mk("abcd");   // Some((4, 8))
+    let b = mk("ab");     // None (pnum None)
+    let c = mk("a");      // None (k <= 1)
+    let x = match a.num { Some((p, q)) => p * 10 + q, None => 0 };   // 48
+    let y = match b.num { Some(_) => 100, None => 0 };
+    let w = match c.num { Some(_) => 100, None => 0 };
+    return (x - 6 + y + w) as i32 * a.z;
+}

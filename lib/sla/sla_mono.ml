@@ -9907,7 +9907,25 @@ and rewrite_opt_closure ?expected ctx subst env (e : expr) (c : expr) payload ki
                   "cannot infer the Option.ok_or_else error \
                    type in the slabob subset")
         | `Map ->
-            (match infer_ty ctx subst env' body with
+            (* bob cli.rt:397 (rattle compat): an expected
+               [Option<U>] (assignment target / annotation)
+               names the closure result: body inference types a
+               captured integer as [i32] and a homogeneous tuple
+               as an array, so [num = opt.map(|n| (k, n))] into
+               an [Option<(usize, usize)>] disagreed. *)
+            let compat_expected =
+              if Sla_error.is_rattle_compat () then
+                match expected with
+                | Some ty -> opt_payload_of ctx ty
+                | None -> None
+              else None
+            in
+            (match compat_expected with
+             | Some u ->
+                 ignore (register_opt ctx u);
+                 Some u
+             | None ->
+            match infer_ty ctx subst env' body with
              | Some u ->
                  ignore (register_opt ctx u);
                  Some u
@@ -10475,6 +10493,58 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
       | Unsafe_expr blk -> scan_block blk
       | _ -> ()
     in
+    (* bob cli.rt:397 (rattle compat): a [None] binding later
+       stored into an [Option] struct field ([Line { num, .. }]
+       / [Line { num: num, .. }]) takes the field's declared
+       payload first; the assignment-value inference below
+       types captured integers inside closures as [i32] and a
+       homogeneous tuple as an array, so it disagrees with the
+       declared [Option<(usize, usize)>]. *)
+    if Sla_error.is_rattle_compat () then begin
+      let rec lit_block (blk : block) =
+        List.iter lit_stmt blk.stmts;
+        Option.iter lit_expr blk.tail
+      and lit_stmt (st : stmt) =
+        match st.sdesc with
+        | Expr_stmt e | Return (Some e) -> lit_expr e
+        | Let (_, _, v) | Let_const (_, _, v) | Place_assign (_, _, v) ->
+            lit_expr v
+        | Block_stmt blk | Arena_block blk -> lit_block blk
+        | While (_, blk) | For (_, _, _, blk) | For_keys (_, _, blk) ->
+            lit_block blk
+        | _ -> ()
+      and lit_expr (e : expr) =
+        match e.edesc with
+        | Struct_lit (sname, fields, _) ->
+            (match struct_fields_of ctx sname with
+             | Some decl ->
+                 List.iter
+                   (fun (fname, (v : expr)) ->
+                      match v.edesc with
+                      | Ident name -> (
+                          match List.assoc_opt fname decl with
+                          | Some fty -> (
+                              match
+                                (try Some (resolve_ty ctx subst e.espan fty)
+                                 with _ -> None)
+                              with
+                              | Some rty -> (
+                                  match opt_payload_of ctx rty with
+                                  | Some payload -> record name payload
+                                  | None -> ())
+                              | None -> ())
+                          | None -> ())
+                      | _ -> lit_expr v)
+                   fields
+             | None -> ())
+        | If_expr (_, t, el) -> lit_block t; Option.iter lit_block el
+        | Match_expr (_, arms) ->
+            List.iter (fun (arm : match_arm) -> lit_block arm.body) arms
+        | Unsafe_expr blk -> lit_block blk
+        | _ -> ()
+      in
+      lit_block b
+    end;
     scan_block b;
     ctx.none_anns := !found @ saved_none_anns
   end;

@@ -135,6 +135,8 @@ CASES = {
     "bob_w10_return_unit_expr": (42, None),
     # bob cli.rt:351: Quoted(&m.mat.name, true) &String place into &str field in compat
     "bob_w11_ref_string_field_to_str": (42, None),
+    # bob cli.rt:397: let mut x = None typed by Option struct field; Option.map closure takes expected payload in compat
+    "bob_w12_none_let_struct_field_map": (42, None),
 }
 
 
