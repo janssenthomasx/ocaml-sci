@@ -30337,6 +30337,9 @@ and lower_simd_assoc ctx env (e : expr) tname mname args
                tname mname))
 
 and lower_binary ctx env ~expected (e : expr) op a b =
+  match compat_opt_eq_rewrite ctx env e op a b with
+  | Some rw -> lower_expr ctx env ~expected rw
+  | None ->
   if
     simd_info_of_ty (static_ty ctx env a) <> None
     || simd_info_of_ty (static_ty ctx env b) <> None
@@ -30389,6 +30392,74 @@ and lower_binary ctx env ~expected (e : expr) op a b =
        | _ -> lower_binary_vec ctx env ~expected e op a b)
    | _ -> lower_binary_vec ctx env ~expected e op a b)
   end
+
+(* bob cli.rt:213 (rattle compat): [opt == Some(x)] /
+   [opt != None] on a builtin [Option<T>] is PartialEq on the
+   Option: rewritten to a match over [opt] that compares the
+   payload ([Some(&v)] against an [Option<&T>] compares the
+   pointee, as Rust's [&T: PartialEq] does).  Only a
+   [Some(..)]/[None] literal on one side is rewritten; two
+   computed Options still hit the enum binary error. *)
+and compat_opt_eq_rewrite ctx env (e : expr) op a b : expr option =
+  if not (Sla_error.is_rattle_compat ()) then None
+  else
+    match op with
+    | Eq | Ne -> (
+        let lit_kind (x : expr) =
+          match x.edesc with
+          | Some_ctor v -> Some (Some v)
+          | None_ctor -> Some None
+          | Enum_lit (n, "Some", [ (_, v) ]) when is_opt_enum_name n ->
+              Some (Some v)
+          | Enum_lit (n, "None", []) when is_opt_enum_name n -> Some None
+          | _ -> None
+        in
+        let opt_side (x : expr) =
+          match static_ty ctx env x with
+          | Some (Enum_ty n) when is_opt_enum_name n -> (
+              match opt_payload_ty ctx n with
+              | Some pty -> Some (n, pty)
+              | None -> None)
+          | _ -> None
+        in
+        let pick =
+          match (opt_side a, lit_kind b, opt_side b, lit_kind a) with
+          | Some o, Some l, _, _ -> Some (a, o, l)
+          | _, _, Some o, Some l -> Some (b, o, l)
+          | _ -> None
+        in
+        match pick with
+        | None -> None
+        | Some (scrut, (tname, pty), lit) ->
+            let sp = e.espan in
+            let mk d = { edesc = d; espan = sp } in
+            let pat d = { pdesc = d; pspan = sp } in
+            let blk x = { stmts = []; tail = Some x } in
+            let is_eq = op = Eq in
+            let tmp = "__sla_opt_eq_v" in
+            let some_body, none_body =
+              match lit with
+              | None -> (mk (Bool_lit (not is_eq)), mk (Bool_lit is_eq))
+              | Some v ->
+                  let v =
+                    match (pty, v.edesc) with
+                    | (Ref_ty _ | Mut_ref_ty _), (Ref inner | Ref_mut inner) ->
+                        inner
+                    | _ -> v
+                  in
+                  ( mk (Binary (op, mk (Ident tmp), v)),
+                    mk (Bool_lit (not is_eq)) )
+            in
+            let binder = match lit with None -> "_" | Some _ -> tmp in
+            Some
+              (mk
+                 (Match_expr
+                    ( scrut,
+                      [ { pat = pat (PEnum (tname, "Some", [ binder ]));
+                          guard = None; body = blk some_body };
+                        { pat = pat PWildcard; guard = None;
+                          body = blk none_body } ] ))))
+    | _ -> None
 
 and lower_binary_vec ctx env ~expected (e : expr) op a b =
   (* Vec [==]/[!=] is content equality (referee

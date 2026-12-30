@@ -121,6 +121,8 @@ CASES = {
     "bob_range_contains": (42, None),
     # bob cli.rt:180: computed &String (get().ok_or_else()?) as string arg in compat
     "bob_w4_get_ok_or_else_try": (42, None),
+    # bob cli.rt:213: Option == Some(&b'.') / == None in compat
+    "bob_w5_opt_eq_some_ref": (42, None),
 }
 
 
