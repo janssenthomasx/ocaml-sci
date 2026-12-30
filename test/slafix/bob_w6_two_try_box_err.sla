@@ -1,0 +1,40 @@
+@rattle_compat;
+type Words = Box<String>;
+type Fail = Words;
+trait Piece { fn put_to(self, out: &mut String); }
+impl<'a> Piece for &'a str { fn put_to(self, out: &mut String) { out.push_str(self); } }
+fn no_words() -> Words { Box::new(String::new()) }
+macro_rules! words {
+    ($($piece:expr),* $(,)?) => {{
+        let mut out = no_words();
+        $( ($piece).put_to(&mut *out); )*
+        out
+    }};
+}
+pub fn st(s: &str) -> String { String::from(s) }
+fn num(s: &str) -> Option<usize> { if s.len() > 0 { Some(s.len()) } else { None } }
+fn pick(args: &Vec<String>) -> Result<usize, Fail> {
+    let a = args[0].as_str();
+    let v = st(args.get(1).ok_or_else(|| words!(a, " needs a value"))?);
+    let n = num(v.as_str()).ok_or_else(|| words!(a, " needs a number"))?;
+    let m = num(args[2].as_str()).ok_or_else(|| words!(a, " third"))?;
+    Ok(n + m)
+}
+fn main() -> i32 {
+    let mut a: Vec<String> = Vec::new();
+    a.push(st("--spp")); a.push(st("xx")); a.push(st("yyy"));
+    let ok = match pick(&a) { Ok(n) => n, Err(_) => 100 };          // 5
+    let mut b: Vec<String> = Vec::new();
+    b.push(st("--spp")); b.push(st("xx")); b.push(String::new());
+    let e3 = match pick(&b) { Ok(_) => 100, Err(w) => w.len() };    // "--spp third" = 11
+    let mut c: Vec<String> = Vec::new();
+    c.push(st("--fps")); c.push(String::new()); c.push(st("z"));
+    let e2 = match pick(&c) { Ok(_) => 100, Err(w) => w.len() };    // "--fps needs a number" = 20
+    let mut d: Vec<String> = Vec::new();
+    d.push(st("--fps"));
+    let e1 = match pick(&d) { Ok(_) => 100, Err(w) => w.len() };    // "--fps needs a value" = 19
+    if e3 != 11 { return 1; }
+    if e2 != 20 { return 2; }
+    if e1 != 19 { return 3; }
+    return (ok + 37) as i32;
+}

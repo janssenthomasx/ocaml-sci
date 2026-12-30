@@ -123,6 +123,8 @@ CASES = {
     "bob_w4_get_ok_or_else_try": (42, None),
     # bob cli.rt:213: Option == Some(&b'.') / == None in compat
     "bob_w5_opt_eq_some_ref": (42, None),
+    # bob cli.rt:222: two ? on Result<_, Box<String>> in one fn (per-site err binder)
+    "bob_w6_two_try_box_err": (42, None),
 }
 
 

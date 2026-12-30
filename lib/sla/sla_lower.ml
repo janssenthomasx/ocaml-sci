@@ -8777,16 +8777,23 @@ and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
       let l_err = fresh_label ctx "TRY_ERR" in
       emit_terminator ctx ("br " ^ (c) ^ " -> " ^ (l_ok) ^ ", " ^ (l_err));
       emit_label ctx l_err;
+      (* bob cli.rt:222: one binder name per try site.  The Err
+         edge moves the owned error payload into the returned
+         [Err(..)], and [place_moved] is flow-insensitive, so a
+         shared ["__sla_try_err"] name made the second [?] on an
+         owned error type (Box<String>) in the same function read
+         a place the first site's (already returned) edge moved. *)
+      let err_name = "__sla_try_err_" ^ l_err in
       let env' =
         bind_payload_field ctx env e.espan home err_ty err_off
-          "__sla_try_err"
+          err_name
       in
       let err_expr =
         { edesc =
             Enum_lit
               ( rname, "Err",
                 [ ( "0",
-                    { edesc = Ident "__sla_try_err"; espan = e.espan } )
+                    { edesc = Ident err_name; espan = e.espan } )
                 ] );
           espan = e.espan }
       in
