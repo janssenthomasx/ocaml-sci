@@ -8649,6 +8649,21 @@ and coerce_deref_arg ctx subst env expected (a : expr) =
 and coerce_deref_param ctx subst env (p : param) (a : expr) =
   if not (p.pref || p.pmut) then a
   else if
+    p.pstr
+    && (let rec has_rc = function
+          | Rc_ty _ -> true
+          | Box_ty t | Refcell_ty t | Ref_ty t | Mut_ref_ty t ->
+              has_rc t
+          | _ -> false
+        in
+        match infer_ty ctx subst env a with
+        | Some aty -> has_rc aty
+        | None -> false)
+  then
+    (* [Rc<String>] does not deref-coerce to [&str] in the
+       paired compatibility gate; [Box<String>] does. *)
+    a
+  else if
     (match a.edesc with Ref_mut _ -> true | _ -> false)
     && not p.pmut
   then

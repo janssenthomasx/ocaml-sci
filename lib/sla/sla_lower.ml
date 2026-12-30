@@ -10055,7 +10055,6 @@ and string_operand ctx env (e : expr) : string * string =
          && (match static_ty ctx env e with
              | Some (Box_ty (Prim Sa_types.Ptr))
              | Some (Refcell_ty (Prim Sa_types.Ptr))
-             | Some (Rc_ty (_, Prim Sa_types.Ptr))
              | Some (Ref_ty (Box_ty (Prim Sa_types.Ptr)))
              | Some (Mut_ref_ty (Box_ty (Prim Sa_types.Ptr))) ->
                  true
@@ -36266,11 +36265,16 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
        | None -> [])
   in
   let env = pin_carried_strings ctx (pin_env env carried) carried in
+  let bufs_since = List.length ctx.computed_str_bufs in
   let (oc, tc) = lower_expr ctx env ~expected:(Some (Prim Sa_types.I1)) cond in
   (match tc with
    | Prim t when t = Sa_types.I1 || is_integer_ty t -> ()
    | _ -> err cond.espan "if condition must be a bool");
   let cc = ensure_reg ctx oc Sa_types.I32 in
+  (* Condition piece buffers are dead once the bool is in a
+     register; drain before the branches so a returning
+     branch does not leak them. *)
+  drain_computed_str_bufs ctx bufs_since;
   let l_then = fresh_label ctx "IF_THEN" in
   let l_else = fresh_label ctx "IF_ELSE" in
   let l_end = fresh_label ctx "IF_END" in
@@ -39129,6 +39133,9 @@ and drain_temp_roots ctx since =
   end
 
 and drain_computed_str_bufs ctx since =
+  drain_computed_str_bufs_except ctx since []
+
+and drain_computed_str_bufs_except ctx since keep =
   let added = List.length ctx.computed_str_bufs - since in
   if added > 0 then begin
     let rec take n acc = function
@@ -39140,9 +39147,11 @@ and drain_computed_str_bufs ctx since =
     ctx.computed_str_bufs <- rest;
     List.iter
       (fun buf ->
-         ctx.need_mem_free_extern <- true;
-         emit ctx ("call @sa_mem_free(" ^ buf ^ ")");
-         emit ctx ("!" ^ buf))
+         if not (List.mem buf keep) then begin
+           ctx.need_mem_free_extern <- true;
+           emit ctx ("call @sa_mem_free(" ^ buf ^ ")");
+           emit ctx ("!" ^ buf)
+         end)
       bufs
   end
 
@@ -39191,11 +39200,47 @@ and lower_stmts_body ctx env stmts =
         if not diverged then flush_packed_mut_views ctx;
         if not diverged then
           (match s.sdesc with
-           | Let (_, _, v) | Let_const (_, _, v) | Expr_stmt v ->
+           | Let (name, _, v) | Let_const (name, _, v) ->
+               if temp_drain_safe v then drain_temp_roots ctx roots_since;
+               (* The binding adopts its computed-string buffer;
+                  nested piece buffers still drain. *)
+               let keep =
+                 if Sla_error.is_rattle_compat () then []
+                 else
+                 (match List.assoc_opt name env' with
+                  | Some (reg, _, _) -> [ reg ]
+                  | None -> [])
+                 @ (match ctx.computed_str_bufs with
+                    | buf :: _
+                      when List.length ctx.computed_str_bufs
+                           > bufs_since ->
+                        [ buf ]
+                    | _ -> [])
+               in
+               drain_computed_str_bufs_except ctx bufs_since keep
+           | Expr_stmt v ->
                if temp_drain_safe v then drain_temp_roots ctx roots_since;
                drain_computed_str_bufs ctx bufs_since
            | Place_assign (_, _, v) ->
                if temp_drain_safe v then drain_temp_roots ctx roots_since;
+               (* The assigned place adopts the newest computed
+                  buffer (the assignment result); older piece
+                  buffers drain. *)
+               let keep =
+                 if Sla_error.is_rattle_compat () then []
+                 else
+                 match ctx.computed_str_bufs with
+                 | buf :: _ when List.length ctx.computed_str_bufs > bufs_since ->
+                     [ buf ]
+                 | _ -> []
+               in
+               drain_computed_str_bufs_except ctx bufs_since keep
+           | While _ | For _ | For_keys _ | Block_stmt _ ->
+               (* Condition/scrutinee piece buffers drain after
+                  the statement; buffers adopted by inner lets
+                  were already removed from the list by their
+                  own drain-except, and inner bindings release
+                  at scope exit. *)
                drain_computed_str_bufs ctx bufs_since
            | _ -> ());
         if diverged then (env', true) else go env' declared' rest
