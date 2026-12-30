@@ -3526,6 +3526,43 @@ let build_consts ctx (prog : program) =
 
 (* Store a folded const value into [home]+[off] (slabob R6
    struct/tuple/u128 const materialisation). *)
+(* fn-size outlining: a large const byte array ([u8; 256] packed
+   text tables, the 19K packed-message table) materialised as
+   per-byte trunc+store pairs costs 2 SA instructions per byte
+   at every use site and blows the fn-size guard.  Register the
+   bytes once as an [@const utf8] blob (deduplicated by
+   [string_const]) and copy them into the fresh home with the
+   shared [__sla_copy_bytes] loop helper: value semantics are
+   unchanged (writes still go to the copy). *)
+let const_byte_blob ctx home off (bytes : string) =
+  ctx.need_str_build <- true;
+  let src = string_const ctx bytes in
+  let dst =
+    if off = 0 then home
+    else begin
+      let r = fresh_reg ctx in
+      emit ctx
+        (r ^ " = ptr_add " ^ home ^ ", " ^ string_of_int off);
+      r
+    end
+  in
+  emit ctx
+    ("call @__sla_copy_bytes(" ^ dst ^ ", " ^ src ^ ", "
+     ^ string_of_int (String.length bytes) ^ ")");
+  if off <> 0 then emit ctx ("!" ^ dst)
+
+let const_int_bytes (vals : int64 list) : string option =
+  if List.length vals < 16 then None
+  else begin
+    let b = Buffer.create (List.length vals) in
+    List.iter
+      (fun v ->
+         Buffer.add_char b
+           (Char.chr (Int64.to_int (Int64.logand v 0xffL))))
+      vals;
+    Some (Buffer.contents b)
+  end
+
 let rec store_const_at ctx span home off (cv : const_value) =
   let store_scalar text prim =
     emit ctx
@@ -3577,28 +3614,62 @@ let rec store_const_at ctx span home off (cv : const_value) =
          ^ string_of_int (String.length str) ^ " as u64")
   | `Arr elems -> (
       match cv.cv_ty with
-      | Array_ty (Prim elem, _) ->
-          List.iteri
-            (fun i (sc : const_scalar) ->
-               store_const_at ctx span home
-                 (off + (i * elem_stride elem))
-                 { cv_ty = Prim elem;
-                   cv_val =
-                     (match sc with
-                      | `Int v -> `Int v
-                      | `Bool b -> `Bool b
-                      | `Str str -> `Str str
-                      | `Float f -> `Float f) })
-            elems
+      | Array_ty (Prim elem, _) -> (
+          let blob =
+            if elem = Sa_types.U8 || elem = Sa_types.I8 then
+              const_int_bytes
+                (List.filter_map
+                   (function `Int v -> Some v | _ -> None)
+                   elems)
+              |> (function
+                   | Some b when String.length b = List.length elems ->
+                       Some b
+                   | _ -> None)
+            else None
+          in
+          match blob with
+          | Some bytes -> const_byte_blob ctx home off bytes
+          | None ->
+              List.iteri
+                (fun i (sc : const_scalar) ->
+                   store_const_at ctx span home
+                     (off + (i * elem_stride elem))
+                     { cv_ty = Prim elem;
+                       cv_val =
+                         (match sc with
+                          | `Int v -> `Int v
+                          | `Bool b -> `Bool b
+                          | `Str str -> `Str str
+                          | `Float f -> `Float f) })
+                elems)
       | _ -> err span "internal: array const without array type")
   | `ArrV elems -> (
       match cv.cv_ty with
-      | Array_ty (elem, _) ->
-          let stride = const_elem_stride ctx span elem in
-          List.iteri
-            (fun i ev ->
-               store_const_at ctx span home (off + (i * stride)) ev)
-            elems
+      | Array_ty (elem, _) -> (
+          let blob =
+            match elem with
+            | Prim (Sa_types.U8 | Sa_types.I8) ->
+                const_int_bytes
+                  (List.filter_map
+                     (fun ev ->
+                        match ev.cv_val with
+                        | `Int v -> Some v
+                        | _ -> None)
+                     elems)
+                |> (function
+                     | Some b when String.length b = List.length elems ->
+                         Some b
+                     | _ -> None)
+            | _ -> None
+          in
+          match blob with
+          | Some bytes -> const_byte_blob ctx home off bytes
+          | None ->
+              let stride = const_elem_stride ctx span elem in
+              List.iteri
+                (fun i ev ->
+                   store_const_at ctx span home (off + (i * stride)) ev)
+                elems)
       | _ -> err span "internal: array const without array type")
   | `Struct fields -> (
       match cv.cv_ty with
@@ -3664,7 +3735,7 @@ let const_operand ctx _span _name (cv : const_value) : operand * ty =
       emit ctx (home ^ " = stack_alloc " ^ string_of_int size);
       store_const_at ctx _span home 0 cv;
       (Reg home, cv.cv_ty)
-  | `Arr elems ->
+  | `Arr _ ->
       (* Array const (unit 17): materialise a fresh home at
          each use, like an array literal, so callers get
          value semantics and the const itself stays
@@ -3674,53 +3745,7 @@ let const_operand ctx _span _name (cv : const_value) : operand * ty =
            let home = fresh_reg ctx in
            emit ctx
              ((home) ^ " = stack_alloc " ^ string_of_int ((max 1 (n * elem_stride elem))));
-           List.iteri
-             (fun i (sc : const_scalar) ->
-                let off = i * elem_stride elem in
-                (match sc with
-                 | `Int v ->
-                     let text =
-                       if is_signed_ty elem || v >= 0L then
-                         Int64.to_string v
-                       else
-                         let buf = Buffer.create 20 in
-                         let rec go x =
-                           if x <> 0L then begin
-                             let d = Int64.unsigned_rem x 10L in
-                             go (Int64.unsigned_div x 10L);
-                             Buffer.add_char buf
-                               (Char.chr
-                                  (Char.code '0' + Int64.to_int d))
-                           end
-                         in
-                         go v;
-                         Buffer.contents buf
-                     in
-                     let text =
-                       match elem with
-                       | Sa_types.I8 | Sa_types.I16 | Sa_types.I32
-                       | Sa_types.U8 | Sa_types.U16 | Sa_types.U32 ->
-                           let r = fresh_reg ctx in
-                           emit ctx
-                             ((r) ^ " = trunc " ^ (text) ^ " as " ^ ((prim_name elem)));
-                           r
-                       | _ -> text
-                     in
-                     emit ctx
-                       ("store " ^ (home) ^ "+" ^ string_of_int (off) ^ ", " ^ (text) ^ " as " ^ ((prim_name elem)))
-                 | `Bool b ->
-                     emit ctx
-                       ("store " ^ (home) ^ "+" ^ string_of_int (off) ^ ", " ^ ((if b then "1" else "0")) ^ " as i1")
-                 | `Str s ->
-                     let text = string_const ctx s in
-                     emit ctx
-                       ("store " ^ (home) ^ "+" ^ string_of_int (off) ^ ", " ^ (text) ^ " as ptr");
-                     emit ctx
-                       ("store " ^ (home) ^ "+" ^ string_of_int ((off + 8)) ^ ", " ^ string_of_int ((String.length s)) ^ " as u64")
-                 | `Float f ->
-                     emit ctx
-                       ("store " ^ (home) ^ "+" ^ string_of_int (off) ^ ", " ^ ((float_text f)) ^ " as " ^ ((prim_name elem)))))
-             elems;
+           store_const_at ctx _span home 0 cv;
            (Reg home, cv.cv_ty)
        | _ -> err _span "internal: array const without array type")
 
@@ -8943,6 +8968,46 @@ and has_dup_releasable_interior ctx ty =
    Scalar, string and slice elements own nothing releasable
    here, matching the pre-existing release policy for those
    types everywhere else. *)
+and enum_release_expand ctx addr name =
+  let el = enum_layout ctx Sla_error.dummy_span name in
+  let active =
+    List.filter
+      (fun (_, _, fields, _) ->
+         List.exists
+           (fun (_, fty, _) -> has_releasable_interior ctx fty)
+           fields)
+      el.el_variants
+  in
+  ctx.release_expanding <- name :: ctx.release_expanding;
+  (match active with
+   | [] -> ()
+   | _ ->
+       let tag = fresh_reg ctx in
+       emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag addr);
+       let l_end = fresh_label ctx "RC_ENUM_REL_END" in
+       List.iter
+         (fun (_, disc, fields, _) ->
+            let c = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag disc);
+            let l_rel = fresh_label ctx "RC_ENUM_REL" in
+            let l_next = fresh_label ctx "RC_ENUM_REL_NEXT" in
+            emit_terminator ctx
+              (Printf.sprintf "br %s -> %s, %s" c l_rel l_next);
+            emit_label ctx l_rel;
+            List.iter
+              (fun (_, fty, off) ->
+                 if has_releasable_interior ctx fty then
+                   release_at ctx (addr_of ctx addr off) fty)
+              fields;
+            emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+            emit_label ctx l_next)
+         active;
+       emit_label ctx l_end);
+  ctx.release_expanding <-
+    (match ctx.release_expanding with
+     | _ :: rest -> rest
+     | [] -> [])
+
 and release_at ctx addr ty =
   match ty with
   | Box_ty _ | Refcell_ty _ | Rc_ty _ | Struct_ty _ | Array_ty _
@@ -8998,35 +9063,29 @@ and release_at_raw ctx addr ty =
                fields)
           el.el_variants
       in
-      ctx.release_expanding <- name :: ctx.release_expanding;
-      (match active with
-       | [] -> ()
-       | _ ->
-           let tag = fresh_reg ctx in
-           emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag addr);
-           let l_end = fresh_label ctx "RC_ENUM_REL_END" in
-           List.iter
-             (fun (_, disc, fields, _) ->
-                let c = fresh_reg ctx in
-                emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag disc);
-                let l_rel = fresh_label ctx "RC_ENUM_REL" in
-                let l_next = fresh_label ctx "RC_ENUM_REL_NEXT" in
-                emit_terminator ctx
-                  (Printf.sprintf "br %s -> %s, %s" c l_rel l_next);
-                emit_label ctx l_rel;
-                List.iter
-                  (fun (_, fty, off) ->
-                     if has_releasable_interior ctx fty then
-                       release_at ctx (addr_of ctx addr off) fty)
-                  fields;
-                emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
-                emit_label ctx l_next)
-             active;
-           emit_label ctx l_end);
-      ctx.release_expanding <-
-        (match ctx.release_expanding with
-         | _ :: rest -> rest
-         | [] -> [])
+      let expand () = enum_release_expand ctx addr name
+      in
+      (* fn-size outlining: enum release expands the whole
+         variant dispatch at every site (a 47-line match on a
+         pair of [Value]s reached 78K instructions); delegate
+         large expansions to the shared [__sla_release_<T>]
+         helper, like structs.  Payload fields sit past the
+         tag, so the expansion already derives pointers from
+         [addr] inline (the struct [derives] condition). *)
+      if rel_outline_on && copy_outline_min > 0 && active <> []
+      then
+        outline_or_inline ctx
+          ~register:(fun () ->
+              if not (Hashtbl.mem ctx.release_helpers name) then begin
+                Hashtbl.add ctx.release_helpers name ty;
+                ctx.release_helper_order <-
+                  ctx.release_helper_order @ [ name ]
+              end)
+          ~call:("call @"
+                 ^ ((release_helper_name "__sla_release_" name))
+                 ^ "(" ^ (addr) ^ ")")
+          expand
+      else expand ()
   | Struct_ty "Str"
     when (match (struct_layout ctx Sla_error.dummy_span "Str").sl_fields with
           | [ ("ptr", _, 0); ("len", Prim Sa_types.U64, 8) ] -> true
@@ -10856,7 +10915,7 @@ and store_elem ctx span home elem i (opnd : operand) =
            (operand_text opnd))
   | _ -> err span "internal: store_elem on an aggregate element"
 
-and load_elem ctx home elem i =
+and _load_elem ctx home elem i =
   let t =
     match elem with
     | Prim t -> t
@@ -10881,25 +10940,13 @@ and load_elem ctx home elem i =
 and array_copy ctx span dst src elem n =
   match elem with
   | Prim _ ->
-      for i = 0 to n - 1 do
-        let r = load_elem ctx src elem i in
-        store_elem ctx span dst elem i (Reg r)
-      done
+      (* fn-size outlining: plain-data elements copy as bytes
+         (large arrays delegate to [__sla_copy_bytes]). *)
+      copy_bytes ctx dst src (n * array_elem_stride ctx span elem)
   | Slice_ty _ ->
       (* Pair slots copy verbatim; stored views are durable by
          construction (heap-copied at store time). *)
-      for i = 0 to n - 1 do
-        let p = fresh_reg ctx in
-        emit ctx
-          ((p) ^ " = load " ^ (src) ^ "+" ^ string_of_int ((i * 16)) ^ " as ptr");
-        emit ctx
-          ("store " ^ (dst) ^ "+" ^ string_of_int ((i * 16)) ^ ", " ^ (p) ^ " as ptr");
-        let l = fresh_reg ctx in
-        emit ctx
-          ((l) ^ " = load " ^ (src) ^ "+" ^ string_of_int ((i * 16 + 8)) ^ " as u64");
-        emit ctx
-          ("store " ^ (dst) ^ "+" ^ string_of_int ((i * 16 + 8)) ^ ", " ^ (l) ^ " as u64")
-      done
+      copy_bytes ctx dst src (n * 16)
   | Rc_ty (kind, _) ->
       for i = 0 to n - 1 do
         let r = fresh_reg ctx in
@@ -10909,25 +10956,8 @@ and array_copy ctx span dst src elem n =
         else rc_bump ctx kind r;
         emit ctx (Printf.sprintf "^%s" r)
       done
-  | Ref_ty (Prim Sa_types.Ptr) ->
-      for i = 0 to n - 1 do
-        let p = fresh_reg ctx in
-        emit ctx
-          (Printf.sprintf "%s = load %s+%d as ptr" p src (i * 16));
-        emit ctx
-          (Printf.sprintf "store %s+%d, %s as ptr" dst (i * 16) p);
-        let l = fresh_reg ctx in
-        emit ctx
-          (Printf.sprintf "%s = load %s+%d as u64" l src (i * 16 + 8));
-        emit ctx
-          (Printf.sprintf "store %s+%d, %s as u64" dst (i * 16 + 8) l)
-      done
-  | Ref_ty _ ->
-      for i = 0 to n - 1 do
-        let r = fresh_reg ctx in
-        emit ctx (Printf.sprintf "%s = load %s+%d as ptr" r src (i * 8));
-        emit ctx (Printf.sprintf "store %s+%d, %s as ptr" dst (i * 8) r)
-      done
+  | Ref_ty (Prim Sa_types.Ptr) -> copy_bytes ctx dst src (n * 16)
+  | Ref_ty _ -> copy_bytes ctx dst src (n * 8)
   | Struct_ty _ | Enum_ty _ | Array_ty _ ->
       let stride = array_elem_stride ctx span elem in
       for i = 0 to n - 1 do
@@ -11034,6 +11064,34 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
   let elem = array_lit_elem ctx env ~expected e elems in
   let n = List.length elems in
   let home = array_home ctx e.espan elem n in
+  (* fn-size outlining: a large all-literal byte array (the
+     const-evaluated [t!] packed-text tables) copies from a
+     shared [@const] blob instead of per-element trunc+store. *)
+  let blob =
+    match elem with
+    | Prim (Sa_types.U8 | Sa_types.I8) ->
+        const_int_bytes
+          (List.filter_map
+             (fun el ->
+                match el.edesc with
+                | Int_lit (lexeme, suf) ->
+                    Some (const_bits_of_lexeme el.espan lexeme suf)
+                | Unary (Neg, { edesc = Int_lit (lexeme, suf); _ }) ->
+                    Some
+                      (Int64.neg
+                         (const_bits_of_lexeme el.espan lexeme suf))
+                | _ -> None)
+             elems)
+        |> (function
+             | Some b when String.length b = n -> Some b
+             | _ -> None)
+    | _ -> None
+  in
+  match blob with
+  | Some bytes ->
+      const_byte_blob ctx home 0 bytes;
+      (Reg home, Array_ty (elem, n))
+  | None ->
   List.iteri
     (fun i el ->
        match elem with
@@ -11108,25 +11166,30 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
              match (sty, elem) with
              | Array_ty (Prim st, sn), Array_ty (Prim dt, dn)
                when sn = dn ->
-                 let sstride =
-                   array_elem_stride ctx el.espan (Prim st)
-                 in
-                 let dstride =
-                   array_elem_stride ctx el.espan (Prim dt)
-                 in
-                 for k = 0 to sn - 1 do
-                   let v = fresh_reg ctx in
-                   emit ctx
-                     (Printf.sprintf "%s = load %s+%d as %s" v
-                        src (k * sstride) (prim_name st));
-                   let v =
-                     operand_text
-                       (convert ctx el.espan (Reg v) st dt)
+                 if sn >= 16 then
+                   prim_convert_array_loop ctx el.espan d src
+                     (Prim st) (Prim dt) sn
+                 else begin
+                   let sstride =
+                     array_elem_stride ctx el.espan (Prim st)
                    in
-                   emit ctx
-                     (Printf.sprintf "store %s+%d, %s as %s" d
-                        (k * dstride) v (prim_name dt))
-                 done
+                   let dstride =
+                     array_elem_stride ctx el.espan (Prim dt)
+                   in
+                   for k = 0 to sn - 1 do
+                     let v = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+%d as %s" v
+                          src (k * sstride) (prim_name st));
+                     let v =
+                       operand_text
+                         (convert ctx el.espan (Reg v) st dt)
+                     in
+                     emit ctx
+                       (Printf.sprintf "store %s+%d, %s as %s" d
+                          (k * dstride) v (prim_name dt))
+                   done
+                 end
              | _ ->
                  err el.espan
                    ("array element has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name elem)))
@@ -19569,6 +19632,48 @@ and prim_coercible_aggregate ctx span a b =
   in
   Sla_error.is_rattle_compat () && a <> b && go a b
 
+and prim_convert_array_loop ctx span dst src se de n =
+  match (se, de) with
+  | Prim st, Prim dt ->
+      let ss = array_elem_stride ctx span se in
+      let ds = array_elem_stride ctx span de in
+      let i = fresh_reg ctx in
+      emit ctx (i ^ " = 0 as u64");
+      let l_cond = fresh_label ctx "PCONV_COND" in
+      let l_body = fresh_label ctx "PCONV_BODY" in
+      let l_end = fresh_label ctx "PCONV_END" in
+      emit_label ctx l_cond;
+      let more = fresh_reg ctx in
+      emit ctx (more ^ " = ult " ^ i ^ ", " ^ string_of_int n);
+      emit_terminator ctx ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_end);
+      emit_label ctx l_body;
+      let soff = fresh_reg ctx in
+      emit ctx (soff ^ " = mul " ^ i ^ ", " ^ string_of_int ss);
+      let sa = fresh_reg ctx in
+      emit ctx (sa ^ " = ptr_add " ^ src ^ ", " ^ soff);
+      let v = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+0 as %s" v sa (prim_name st));
+      emit ctx ("!" ^ sa);
+      let v = operand_text (convert ctx span (Reg v) st dt) in
+      let doff = fresh_reg ctx in
+      emit ctx (doff ^ " = mul " ^ i ^ ", " ^ string_of_int ds);
+      let da = fresh_reg ctx in
+      emit ctx (da ^ " = ptr_add " ^ dst ^ ", " ^ doff);
+      emit ctx
+        (Printf.sprintf "store %s+0, %s as %s" da v (prim_name dt));
+      emit ctx ("!" ^ da);
+      emit ctx (i ^ " = add " ^ i ^ ", 1");
+      emit_terminator ctx ("jmp " ^ l_cond);
+      emit_label ctx l_end
+  | _ ->
+      let ss = array_elem_stride ctx span se in
+      let ds = array_elem_stride ctx span de in
+      for i = 0 to n - 1 do
+        prim_convert_copy ctx span (addr_of ctx dst (i * ds))
+          (addr_of ctx src (i * ss)) se de
+      done
+
 and prim_convert_copy ctx span dst src sty dty =
   match (sty, dty) with
   | Prim st, Prim dt ->
@@ -19583,10 +19688,16 @@ and prim_convert_copy ctx span dst src sty dty =
   | Array_ty (se, sn), Array_ty (de, dn) when sn = dn ->
       let ss = array_elem_stride ctx span se in
       let ds = array_elem_stride ctx span de in
-      for i = 0 to sn - 1 do
-        prim_convert_copy ctx span (addr_of ctx dst (i * ds))
-          (addr_of ctx src (i * ss)) se de
-      done
+      if se = de then copy_bytes ctx dst src (sn * ss)
+      else if sn >= 16 then
+        (* fn-size outlining: loop instead of unrolling the
+           per-element convert into the caller. *)
+        prim_convert_array_loop ctx span dst src se de sn
+      else
+        for i = 0 to sn - 1 do
+          prim_convert_copy ctx span (addr_of ctx dst (i * ds))
+            (addr_of ctx src (i * ss)) se de
+        done
   | Array_ty (se, sn), Struct_ty dname ->
       let dl = struct_layout ctx span dname in
       if List.length dl.sl_fields <> sn then
@@ -19652,6 +19763,20 @@ and addr_of ctx home off =
   end
 
 and copy_bytes ctx dst src size =
+  (* fn-size outlining: large byte copies call the shared
+     [__sla_copy_bytes] loop instead of unrolling load+store
+     pairs into the caller.  Callers pass distinct homes (the
+     aggregate-copy contract), so the forward byte loop is
+     equivalent to the word unroll. *)
+  if size >= 64 && dst <> src
+     && not (String.starts_with ~prefix:"&" dst)
+  then begin
+    ctx.need_str_build <- true;
+    emit ctx
+      ("call @__sla_copy_bytes(" ^ dst ^ ", " ^ borrow_text src
+       ^ ", " ^ string_of_int size ^ ")")
+  end
+  else
   let rec go off =
     if off + 8 <= size then begin
       let r = fresh_reg ctx in
@@ -46406,9 +46531,9 @@ let lower_program (prog : program) : string =
              (fun (_, fty, off) ->
                 release_at ctx (addr_of ctx "sla_rel_addr" off) fty)
              sl.sl_fields
-       | Enum_ty _ ->
+       | Enum_ty ename ->
            ctx.release_expanding <- [];
-           release_at ctx "sla_rel_addr" ty
+           enum_release_expand ctx "sla_rel_addr" ename
        | _ -> release_at ctx "sla_rel_addr" ty);
       ctx.release_expanding <- [];
       if not ctx.diverged then emit_terminator ctx "return";
