@@ -1,0 +1,23 @@
+@rattle_compat;
+trait Piece { fn put_to(self, out: &mut String); }
+impl<'a> Piece for &'a str { fn put_to(self, out: &mut String) { out.push_str(self); } }
+pub trait StrSpan { fn span(&self, lo: usize, hi: usize) -> &str; }
+impl<'a> StrSpan for &'a str {
+    fn span(&self, lo: usize, hi: usize) -> &str {
+        match self.get(lo..hi) {
+            Some(x) => x,
+            None => out_of_range(),
+        }
+    }
+}
+fn out_of_range() -> ! { panic!("out of range") }
+fn spec() -> String { let mut s = String::new(); s.push_str("abcdefghij"); s }
+fn main() -> i32 {
+    let cli = spec();
+    let mut out = String::new();
+    (cli.as_str().span(2, 5)).put_to(&mut out);
+    if out.len() != 3 { return out.len() as i32; }
+    let t = cli.as_str();
+    if t.len() != 10 { return 50; }
+    return 42;
+}

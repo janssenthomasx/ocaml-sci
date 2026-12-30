@@ -9534,6 +9534,16 @@ and string_operand ctx env (e : expr) : string * string =
        | _ ->
            err e.espan
              "expected a string array element in sla unit 17")
+  | Method_call (r, ("as_str" | "as_ref"), [])
+    when Sla_error.is_rattle_compat ()
+         && (match static_ty ctx env r with
+             | Some (Prim Sa_types.Ptr)
+             | Some (Ref_ty (Prim Sa_types.Ptr))
+             | Some (Mut_ref_ty (Prim Sa_types.Ptr)) -> true
+             | _ -> false) ->
+      (* bob cli.rt:166: [s.as_str()] is the receiver's own string
+         view (no copy) *)
+      string_operand ctx env r
   | Call _ | Apply _ | Method_call _ | Assoc_call _ | Binary (Add, _, _) ->
       (* Computed strings ([format(...)], templates desugared to
          [format], [+]-concatenation) and string-returning calls
@@ -25273,6 +25283,14 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
            let (ptext, plen_text) = string_operand ctx env a in
            lower_starts_with ctx e text len_text
              (Prim Sa_types.U8) 1 ptext plen_text
+       | ("as_str" | "as_ref"), [] when Sla_error.is_rattle_compat () ->
+           (* bob cli.rt:166 [cli.as_str().span(4, n)]: [String] ->
+              [&str] is the same (ptr, len) string view, no copy
+              (like [as_bytes]); the view rules of the receiver
+              apply unchanged. *)
+           let (text, len_text) = string_operand ctx env recv in
+           Hashtbl.replace ctx.str_lens text len_text;
+           (Reg text, Prim Sa_types.Ptr)
        | "into_bytes", [] when Sla_error.is_rattle_compat () ->
            let (text, len_text) = string_operand ctx env recv in
            (match recv.edesc with
