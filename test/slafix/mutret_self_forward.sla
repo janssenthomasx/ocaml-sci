@@ -1,0 +1,13 @@
+@rattle_compat;
+struct Bone { x: i32 }
+struct Rig { bones: Vec<Bone> }
+impl Rig {
+    fn get_mut(&mut self, i: usize) -> &mut Bone { &mut self.bones[i] }
+    fn first_mut(&mut self) -> &mut Bone { self.get_mut(0) }
+}
+fn main() -> i32 {
+    let mut r = Rig { bones: Vec::new() };
+    r.bones.push(Bone { x: 1 });
+    r.first_mut().x = 42;
+    return r.bones[0].x;
+}

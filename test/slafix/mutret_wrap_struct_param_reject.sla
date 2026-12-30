@@ -1,0 +1,4 @@
+@rattle_compat;
+struct W<'a> { r: &'a mut i32 }
+fn wrap(o: &mut i32) -> W { W { r: o } }
+fn main() -> i32 { let mut q = 2; let w = wrap(&mut q); *w.r = 42; return q; }

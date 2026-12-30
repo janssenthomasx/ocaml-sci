@@ -1,0 +1,6 @@
+@rattle_compat;
+struct B<T> { v: T }
+impl<T> B<T> {
+    fn v_mut(&mut self) -> &mut T { &mut self.v }
+}
+fn main() -> i32 { let mut b = B { v: 1 }; *b.v_mut() = 42; return b.v; }

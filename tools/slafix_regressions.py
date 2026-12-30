@@ -92,6 +92,21 @@ CASES = {
     "box_str_owned_reject": (None, "ref argument passed to plain parameter"),
     "box_str_mut_borrow_reject": (None, "ref argument passed to plain parameter"),
     "box_nonstr_borrow_reject": (None, "expected a string"),
+    # S-2 (ruling 2026-12-30 09:12 CST): bare &mut return sourced from the
+    # &mut self receiver is a rattle_compat downgrade; everything else stays
+    # frozen.  epoch86 audit: alias laundering and wrapped returns closed.
+    "mutret_self_field": (42, None),
+    "mutret_self_forward": (42, None),
+    "mutret_self_generic": (42, None),
+    "mutret_native_reject": (None, "&mut return values are frozen"),
+    "mutret_param_reject": (None, "&mut return values are frozen"),
+    "mutret_alias_reassign_reject": (None, "&mut return values are frozen"),
+    "mutret_alias_shadow_reject": (None, "&mut return values are frozen"),
+    "mutret_wrap_option_param_reject": (None, "wraps a &mut"),
+    "mutret_wrap_tuple_local_reject": (None, "wraps a &mut"),
+    "mutret_wrap_struct_param_reject": (None, "wraps a &mut"),
+    "mutret_wrap_option_self_reject": (None, "wraps a &mut"),
+    "mutret_wrap_native_reject": (None, "&mut fields are frozen"),
 }
 
 

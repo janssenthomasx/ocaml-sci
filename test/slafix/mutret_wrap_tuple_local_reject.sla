@@ -1,0 +1,3 @@
+@rattle_compat;
+fn tup() -> (&mut i32, i32) { let mut l = 5; (&mut l, 1) }
+fn main() -> i32 { let t = tup(); return 42; }

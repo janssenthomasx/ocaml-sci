@@ -1,0 +1,6 @@
+@rattle_compat;
+struct P { x: i32 }
+impl P {
+    fn via(&mut self, o: &mut P) -> &mut i32 { let s = &mut *self; let s = o; &mut s.x }
+}
+fn main() -> i32 { let mut p = P { x: 1 }; let mut q = P { x: 2 }; *p.via(&mut q) = 42; return q.x; }
