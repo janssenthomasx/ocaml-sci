@@ -35855,6 +35855,19 @@ and lower_stmt_main ctx env (s : stmt) : env * bool =
            release_for_return ctx env None;
            emit_terminator ctx "return"
        | None, _ -> err s.sspan "return without a value in a non-void function"
+       | Some e, Prim Sa_types.Void when Sla_error.is_rattle_compat () ->
+           (* bob cli.rt:301: [return Jn(x).put_to(out);] in a
+              unit function returns a unit-valued expression:
+              evaluate it as a statement, then return. *)
+           ctx.in_return <- false;
+           let (_env, diverged) =
+             lower_stmt ctx env { sdesc = Expr_stmt e; sspan = s.sspan }
+           in
+           ctx.in_return <- true;
+           if not diverged then begin
+             release_for_return ctx env None;
+             emit_terminator ctx "return"
+           end
        | Some _, Prim Sa_types.Void -> err s.sspan "return with a value in a void function"
        | Some e, (Struct_ty _ | Enum_ty _ as ret) ->
            let out =

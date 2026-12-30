@@ -131,6 +131,8 @@ CASES = {
     "bob_w8_try_from_box": (42, None),
     # bob cli.rt:271: f(g()?) with Vec payload as Vec argument in compat
     "bob_w9_try_vec_arg": (42, None),
+    # bob cli.rt:301: return <unit expr>; in a void fn in compat
+    "bob_w10_return_unit_expr": (42, None),
 }
 
 

@@ -1,0 +1,30 @@
+@rattle_compat;
+trait Piece { fn put_to(self, out: &mut String); }
+struct Jn(i32);
+impl Piece for Jn {
+    fn put_to(self, out: &mut String) {
+        if self.0 > 0 { out.push_str("pos"); } else { out.push_str("null"); }
+    }
+}
+struct G(i32, bool);
+impl Piece for G {
+    fn put_to(self, out: &mut String) {
+        let x = self.0;
+        if self.1 || x > 100 {
+            return Jn(x).put_to(out);
+        }
+        if x == 0 {
+            return out.push_str("0");
+        }
+        out.push_str("g");
+    }
+}
+fn main() -> i32 {
+    let mut s = String::new();
+    G(5, true).put_to(&mut s);     // pos  (3)
+    G(-1, true).put_to(&mut s);    // null (4)
+    G(0, false).put_to(&mut s);    // 0    (1)
+    G(7, false).put_to(&mut s);    // g    (1)
+    G(500, false).put_to(&mut s);  // pos  (3)
+    return (s.len() + 30) as i32;  // 12 + 30
+}
