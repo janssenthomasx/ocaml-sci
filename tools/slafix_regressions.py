@@ -113,6 +113,9 @@ CASES = {
     "mutret_wrap_struct_param_reject": (None, "wraps a &mut"),
     "mutret_wrap_option_self_reject": (None, "wraps a &mut"),
     "mutret_wrap_native_reject": (None, "&mut fields are frozen"),
+    # &st("..") against &String borrows the temporary's (ptr, len) pair;
+    # c4383ae spilled only the ptr and the callee read len 0 (silent).
+    "ref_temp_string_arg": (42, None),
 }
 
 
