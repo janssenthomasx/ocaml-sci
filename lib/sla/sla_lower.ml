@@ -9544,6 +9544,38 @@ and string_operand ctx env (e : expr) : string * string =
       (* bob cli.rt:166: [s.as_str()] is the receiver's own string
          view (no copy) *)
       string_operand ctx env r
+  | (Call _ | Apply _ | Method_call _ | Assoc_call _ | Try _)
+    when Sla_error.is_rattle_compat ()
+         && (match static_ty ctx env e with
+             | Some (Ref_ty (Prim Sa_types.Ptr))
+             | Some (Mut_ref_ty (Prim Sa_types.Ptr)) -> true
+             | _ -> false) ->
+      (* bob cli.rt:180: a computed [&String] ([args.get(i)
+         .ok_or_else(..)?], [opt.unwrap()]) passed where a
+         string is read: the value is the borrow pointer to the
+         owner's (ptr, len) pair slot, read like a [&String]
+         let binding through [ref_slots]. *)
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      (match ty with
+       | Ref_ty (Prim Sa_types.Ptr) | Mut_ref_ty (Prim Sa_types.Ptr)
+       | Prim Sa_types.Ptr | Raw_ptr -> ()
+       | _ -> err e.espan "expected a string reference value");
+      let text = operand_text opnd in
+      (match ty with
+       | Ref_ty _ | Mut_ref_ty _ ->
+           let (base, mat) = ptr_reg_of ctx opnd in
+           let p = fresh_reg ctx in
+           emit ctx ((p) ^ " = load " ^ (base) ^ "+0 as ptr");
+           let l = fresh_reg ctx in
+           emit ctx ((l) ^ " = load " ^ (base) ^ "+8 as u64");
+           if mat then emit ctx ("!" ^ (base));
+           Hashtbl.replace ctx.str_lens p l;
+           Hashtbl.replace ctx.str_durable p true;
+           (p, l)
+       | _ ->
+           (match str_len_opt ctx text with
+            | Some len_text -> (text, len_text)
+            | None -> err e.espan "computed string lost its length"))
   | Call _ | Apply _ | Method_call _ | Assoc_call _ | Binary (Add, _, _) ->
       (* Computed strings ([format(...)], templates desugared to
          [format], [+]-concatenation) and string-returning calls

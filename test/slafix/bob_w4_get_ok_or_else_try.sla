@@ -1,0 +1,29 @@
+@rattle_compat;
+type Words = Box<String>;
+type Fail = Words;
+trait Piece { fn put_to(self, out: &mut String); }
+impl<'a> Piece for &'a str { fn put_to(self, out: &mut String) { out.push_str(self); } }
+fn no_words() -> Words { Box::new(String::new()) }
+macro_rules! words {
+    ($($piece:expr),* $(,)?) => {{
+        let mut out = no_words();
+        $( ($piece).put_to(&mut *out); )*
+        out
+    }};
+}
+pub fn st(s: &str) -> String { String::from(s) }
+fn pick(args: &Vec<String>, i: usize) -> Result<usize, Fail> {
+    let a = args[0].as_str();
+    let mut v = String::new();
+    v = st(args.get(i).ok_or_else(|| words!(a, " needs a value"))?);
+    Ok(v.len())
+}
+fn main() -> i32 {
+    let mut args: Vec<String> = Vec::new();
+    args.push(st("--out"));
+    args.push(st("forty-two-chars-long-argument-value-xxxxxx"));
+    let n = match pick(&args, 1) { Ok(n) => n, Err(_) => 1 };
+    let m = match pick(&args, 5) { Ok(_) => 100, Err(w) => w.len() };   // "--out needs a value" = 19
+    if m != 19 { return m as i32; }
+    return n as i32;
+}

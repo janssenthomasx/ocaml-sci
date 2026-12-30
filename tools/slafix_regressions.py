@@ -119,6 +119,8 @@ CASES = {
     "bob_as_str_span": (42, None),
     # bob wall cli.rt:178 (10..25).contains(&k)
     "bob_range_contains": (42, None),
+    # bob cli.rt:180: computed &String (get().ok_or_else()?) as string arg in compat
+    "bob_w4_get_ok_or_else_try": (42, None),
 }
 
 
