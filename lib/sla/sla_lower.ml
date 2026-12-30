@@ -233,6 +233,20 @@ type ctx = {
      lowering an expression; the consuming call argument
      claims and releases them after the call. *)
   mutable pending_temp_roots : (string * ty) list;
+  (* Packed slice-view copies ([vec_slice_pair] narrow-prim
+     materialisation and the integer-width repack) created
+     while lowering an expression; a consuming slice call
+     argument claims the copies it created and frees them
+     after the call, or a per-symbol [byte(&out)] loop
+     leaks a whole packed copy per byte and exhausts the
+     heap arena (bob uv inflate). *)
+  mutable packed_slice_copies : string list;
+  (* Computed-string buffers ([lower_computed_pieces]) are
+     heap allocations freed after the consuming statement:
+     a dynamic [stack_alloc] inside a loop accumulates
+     stack every iteration and segfaults on long string
+     building ([out = out + "a"] x20000, bob from_utf8). *)
+  mutable computed_str_bufs : string list;
   mutable need_str_eq_helper : bool;
   mutable need_str_cmp_helper : bool;
   (* unit 20 slice B: [len] on a raw ptr is a NUL scan through
@@ -473,6 +487,13 @@ type ctx = {
      call instruction (write-backs on the hit path, then the
      miss labels panic 87). *)
   mutable pending_writebacks : (unit -> unit) list;
+  (* Floors for [pending_writebacks]: a nested call in a
+     later argument ([bits(b, &mut i, extra(s, 2))]) must
+     not drain the outer call's write-backs before the
+     outer call runs.  [lower_user_call] pushes the current
+     length; [drain_pending] drains only above the top
+     floor and pops it. *)
+  mutable pending_writeback_floors : int list;
   mutable pending_miss : string list;
   va_cursors : (string, string) Hashtbl.t;
       (* variadic parameter name -> cursor home register
@@ -488,6 +509,15 @@ type ctx = {
     Hashtbl.t;
   (* inline expansion depth guard (unit 12) *)
   mutable closure_depth : int;
+  (* slabob bob-feed: early [return] inside an inlined
+     closure body stores into this slot and jumps to the
+     label, instead of returning from the enclosing
+     function (bob csg.rt chain_region id_of). *)
+  mutable closure_ret : (string * string * ty) list;
+  (* slabob bob-feed: match over a borrowed scrutinee
+     ([match &mut v]) -- payload binders alias the payload
+     slot instead of transferring out of it *)
+  mutable match_borrow_depth : int;
   (* unsafe boundary (2026-12-26): lexical [unsafe { ... }]
      nesting depth in the function currently being lowered.
      Raw-pointer dereference, raw memory access intrinsics,
@@ -907,7 +937,13 @@ let slabob_prim_method_ret_ty (t : Sa_types.prim_type) mname :
               | Sa_types.U32 -> Sa_types.I32
               | _ -> Sa_types.I64))
     | "abs" | "signum" when is_signed_ty t -> Some (Prim t)
-    | "is_ascii_digit" -> Some (Prim Sa_types.I1)
+    | "is_ascii_digit" | "is_ascii_alphabetic"
+    | "is_ascii_alphanumeric" | "is_ascii_lowercase"
+    | "is_ascii_uppercase" | "is_ascii_whitespace"
+    | "is_ascii" ->
+        Some (Prim Sa_types.I1)
+    | "to_ascii_lowercase" | "to_ascii_uppercase" ->
+        Some (Prim t)
     | "to_le_bytes" | "to_be_bytes" ->
         Some
           (Array_ty
@@ -958,6 +994,7 @@ let slabob_prim_user_methods ctx (t : Sa_types.prim_type) mname =
       let aliases =
         match t with
         | Sa_types.U64 -> [ "usize" ]
+        | Sa_types.U32 -> [ "char" ]
         | Sa_types.I64 -> [ "isize"; "int" ]
         | Sa_types.F64 -> [ "float" ]
         | Sa_types.I1 -> [ "bool" ]
@@ -1088,6 +1125,18 @@ let rec place_borrows never names (e : expr) =
   | Ident n -> List.mem n names
   | Field (b, _) | Index (b, _) -> place_borrows never names b
   | Deref b -> expr_borrows never names b
+  | Ref b | Ref_mut b | Borrow b -> place_borrows never names b
+  | Method_call (recv, _, _) ->
+      (* slabob bob-feed: [&self.vars.at(i).1] (bob lang.rt
+         at_path) borrows through the receiver place. *)
+      place_borrows never names recv
+      || expr_borrows never names recv
+  | Call (_, args) ->
+      List.exists
+        (fun a ->
+           place_borrows never names a
+           || expr_borrows never names a)
+        args
   | _ -> false
 and expr_borrows never names (e : expr) =
   match e.edesc with
@@ -1101,6 +1150,15 @@ and expr_borrows never names (e : expr) =
       true
   | Call ("__str_slice", recv :: _) ->
       place_borrows never names recv || expr_borrows never names recv
+  | Call (_, args) ->
+      (* [rig_of(&self.rig).expect(..)] (bob export.rt):
+         a borrow-returning call borrows from its borrow
+         argument. *)
+      List.exists
+        (fun a ->
+           place_borrows never names a
+           || expr_borrows never names a)
+        args
   | Method_call (recv, _, _) ->
       place_borrows never names recv || expr_borrows never names recv
   | Assoc_call (_, _, recv :: _) ->
@@ -1197,6 +1255,44 @@ let check_borrow_return never (m : func_decl) has_self =
   in
   check_block names m.body
 
+
+(* Compat-only [&mut] return downgrade (user ruling
+   2026-12-30): only under [@rattle_compat;], only for a
+   [&mut self] receiver, and only when every returned value
+   provably originates in that receiver
+   ([mut_return_sourced_from_self]).  Native [&mut] returns
+   and compat returns sourced from a parameter/local/container
+   stay frozen and reject exactly as before.  The downgrade
+   site warns with file:line in [lower_func_body]. *)
+let mut_return_compat_ok (m : func_decl) has_self =
+  Sla_error.is_rattle_compat ()
+  && has_self = Self_mut
+  && (match m.ret_ty with Mut_ref_ty _ -> true | _ -> false)
+  && mut_return_sourced_from_self m.body
+
+(* Same gate for a materialised full method in
+   [lower_func_body]: the receiver is the first parameter and
+   the mangled name proves this is a method, not a free
+   function that happens to name a [&mut] parameter [self].
+   Builtin-trait templates ([__slabob_bt_]) carry their
+   receiver the same way; dyn dispatch shims ([__bt_dyn_])
+   deliberately do not qualify. *)
+let mut_return_compat_ok_full (f : func_decl) =
+  let has_prefix p =
+    String.length f.fname >= String.length p
+    && String.sub f.fname 0 (String.length p) = p
+  in
+  Sla_error.is_rattle_compat ()
+  && (match f.ret_ty with Mut_ref_ty _ -> true | _ -> false)
+  && (has_prefix "__sla_m_" || has_prefix "__slabob_bt_")
+  && (match f.params with
+      | (p : param) :: _ ->
+          p.pname = "self" && p.pmut
+          && (match p.pty with
+              | Mut_ref_ty _ -> true
+              | _ -> false)
+      | [] -> false)
+  && mut_return_sourced_from_self f.body
 
 let is_aggregate_ty = function
   | Struct_ty _ | Enum_ty _ -> true
@@ -1433,8 +1529,9 @@ let rec check_array_elem_ty span elem =
         "arrays of Box/RefCell are not in the sla unit 21 subset \
          (Box/RefCell elements in a fixed array are a later slice)"
   | Vec_ty _ ->
-      err span
-        "arrays of Vec are not in the sla unit 21 subset (Vec          elements in a fixed array are a later slice)"
+      if not (Sla_error.is_rattle_compat ()) then
+        err span
+          "arrays of Vec are not in the sla unit 21 subset (Vec            elements in a fixed array are a later slice)"
   | Raw_ptr ->
       err span
         "arrays of raw ptr are not in the sla unit 21 subset          (raw ptr elements are a later slice)"
@@ -1523,6 +1620,14 @@ let rec arr_ty_compat ctx a b =
           arr_ty_compat ctx x y
       | (Ref_ty x | Mut_ref_ty x), y -> arr_ty_compat ctx x y
       | x, (Ref_ty y | Mut_ref_ty y) -> arr_ty_compat ctx x y
+      | Vec_ty (Prim a), Vec_ty (Prim b)
+        when Sla_error.is_rattle_compat ()
+             && is_integer_ty a && is_integer_ty b ->
+          (* [vec![0x78, 0x01]] inferred Vec<i32> against
+             [&mut Vec<u8>] (bob export.rt png): Vec slots
+             are 8 bytes either way. *)
+          true
+      | Vec_ty x, Vec_ty y -> arr_ty_compat ctx x y
       | _ -> false)
   ||
   let pair x y =
@@ -1537,6 +1642,38 @@ let rec arr_ty_compat ctx a b =
                  (fun (_, ft, _) -> ft = elem)
                  sl.sl_fields
         | None -> false)
+    | Struct_ty n1, Struct_ty n2
+      when Sla_error.is_rattle_compat ()
+           && n1 <> n2
+           && (let gen n =
+                 List.exists
+                   (fun p ->
+                      String.length n > String.length p
+                      && String.sub n 0 (String.length p) = p)
+                   [ "__SlaArr"; "__SlaPair"; "__SlaTuple" ]
+               in
+               gen n1 && gen n2) -> (
+        (* slabob bob-feed: a homogeneous tuple literal
+           infers the array element struct ([__SlaArr2_Real]
+           from [vec![(rl(0.0), rl(0.0))]], bob unwrap.rt
+           pack) where the declared type is the pair struct
+           ([Vec<(Real, Real)>]); both generated shapes are
+           fields [0..N-1] at identical offsets, so a borrow
+           of either satisfies the other.  Field types,
+           offsets and total size must all match. *)
+        match
+          ( Hashtbl.find_opt ctx.structs n1,
+            Hashtbl.find_opt ctx.structs n2 )
+        with
+        | Some s1, Some s2 ->
+            s1.sl_size = s2.sl_size
+            && List.length s1.sl_fields
+               = List.length s2.sl_fields
+            && List.for_all2
+                 (fun (_, t1, o1) (_, t2, o2) ->
+                    t1 = t2 && o1 = o2)
+                 s1.sl_fields s2.sl_fields
+        | _ -> false)
     | _ -> false
   in
   pair a b || pair b a
@@ -2007,7 +2144,25 @@ let build_layouts (prog : program) :
 let struct_layout ctx span name =
   match Hashtbl.find_opt ctx.structs name with
   | Some sl -> sl
-  | None -> err span ("struct '" ^ (name) ^ "' is not declared")
+  | None -> (
+      match Hashtbl.find_opt ctx.enums name with
+      | Some el when Sla_error.is_rattle_compat () ->
+          (* [match *self] on an enum whose method receiver
+             was typed as a struct of the same name
+             (bob render.rt Work::rows) *)
+          let fields =
+            List.fold_left
+              (fun acc (_, _, fs, _) ->
+                 if List.length fs > List.length acc then fs else acc)
+              [] el.el_variants
+          in
+          let sl =
+            { sl_fields = fields; sl_size = el.el_size;
+              sl_union = false }
+          in
+          Hashtbl.add ctx.structs name sl;
+          sl
+      | _ -> err span ("struct '" ^ (name) ^ "' is not declared"))
 
 let enum_layout ctx span name =
   match Hashtbl.find_opt ctx.enums name with
@@ -2116,11 +2271,22 @@ let int_lit_bits lexeme suffix_ty =
     Buffer.contents b
   in
   let strip_suffix s =
+    (* slabob bob-feed: lexer char/byte tags strip even when
+       the literal stayed unanchored outside rattle compat. *)
+    let s =
+      let n = String.length s in
+      if
+        n > 4
+        && (String.sub s (n - 4) 4 = "char"
+            || String.sub s (n - 4) 4 = "byte")
+      then String.sub s 0 (n - 4)
+      else s
+    in
     match suffix_ty with
     | None -> s
     | Some _ ->
         let suffixes = [ "isize"; "usize"; "i16"; "i32"; "i64"; "u16";
-                         "u32"; "u64"; "i8"; "u8" ] in
+                         "u32"; "u64"; "i8"; "u8"; "char"; "byte" ] in
         let rec go = function
           | [] -> s
           | suf :: rest ->
@@ -3282,6 +3448,13 @@ let coerce ctx span (opnd : operand) from_ty to_ty =
   | Raw_ptr, Raw_ptr -> opnd
   | Prim pf, Prim pt ->
       if pf = pt then opnd
+      else if
+        Sla_error.is_rattle_compat () && pf = Sa_types.I1
+        && is_integer_ty pt
+      then
+        (* slabob bob-feed: [matches!(..) as usize]
+           (bob lang.rt follow) *)
+        convert ctx span opnd Sa_types.U8 pt
       else if is_integer_ty pf && is_integer_ty pt then
         convert ctx span opnd pf pt
       else
@@ -3337,7 +3510,13 @@ let check_not_moved ctx span name reg =
 
 let mark_string_moved ctx name reg how =
   if
-    (not (Hashtbl.mem ctx.str_info reg))
+    (* slabob bob-feed: a match scrutinee synthetic
+       ([__sla_match_scrut..]) binds per arm ([h if
+       h.is_empty()] / [h => h], bob lang.rt unknown
+       function); one arm's binder must not move it for
+       the next arm. *)
+    (not (String.starts_with ~prefix:"__sla_match_scrut" name))
+    && (not (Hashtbl.mem ctx.str_info reg))
     && not (Hashtbl.mem ctx.str_literal reg)
     && not (Hashtbl.mem ctx.borrow_params name)
     && not (Hashtbl.mem ctx.ref_params name)
@@ -3701,6 +3880,11 @@ and consume_place_expr ctx env (e : expr) how ~record_loop_ident =
               check_place_read ctx e.espan place
           | Some place -> mark_place_moved ctx env e.espan place how
           | None when place_root_is_index e -> ()
+          | None when Sla_error.is_rattle_compat () ->
+              Sla_error.warn e.espan
+                "by-value move of a field of a temporary value \
+                 in the slabob subset (downgrade: move tracking \
+                 of the temporary is not modelled)"
           | None ->
               err e.espan
                 "by-value move of a field of a temporary value \
@@ -3753,6 +3937,18 @@ and consume_place_expr ctx env (e : expr) how ~record_loop_ident =
    materialisation and are not marked here. *)
 and consume_literal_fill_ident ctx env (value : expr) how =
   match value.edesc with
+  | Ident "__sla_and_or_p" ->
+      (* slabob bob-feed: Option/Result and/or rebuild is the
+         identity on the payload binder; marking it moved
+         rejects the arm's own binder balancing. *)
+      ()
+  | Ident name
+    when Hashtbl.mem ctx.ref_params name
+         || Hashtbl.mem ctx.borrow_params name ->
+      (* [&Json] parameter filled into a borrow field
+         ([Gltf { j, .. }], bob read.rt gltf): the borrow
+         word is copied, the pointee is not moved. *)
+      ()
   | Ident name -> (
       match List.assoc_opt name env with
       | Some (_, ((Struct_ty _ | Enum_ty _) as ty), _)
@@ -3839,16 +4035,28 @@ and loop_frame_pop ctx =
       ctx.loop_frames <- rest;
       Hashtbl.iter
         (fun key (span, how) ->
-           err span
-             (Printf.sprintf
-                "consumption of '%s' inside a loop body in sla \
-                 unit 19 (error.LoopConditionalConsume: '%s' is \
-                 declared before the loop and is consumed %s on \
-                 a path that reaches the next iteration, so the \
-                 second iteration would use an already-consumed \
-                 value — consume it on a return path, or \
-                 reinitialise it before the iteration ends)"
-                key key how))
+           if Sla_error.is_rattle_compat () then
+             (* slabob bob-feed: [img.and_then(..); break;]
+                inside a retry loop (bob cli.rt some_frames)
+                -- the guard cannot see the following [break]
+                proves the consume runs once. *)
+             Sla_error.warn span
+               (Printf.sprintf
+                  "consumption of '%s' inside a loop body in \
+                   the slabob subset (downgrade: loop \
+                   consumption is not proven once-only)"
+                  key)
+           else
+             err span
+               (Printf.sprintf
+                  "consumption of '%s' inside a loop body in sla \
+                   unit 19 (error.LoopConditionalConsume: '%s' is \
+                   declared before the loop and is consumed %s on \
+                   a path that reaches the next iteration, so the \
+                   second iteration would use an already-consumed \
+                   value — consume it on a return path, or \
+                   reinitialise it before the iteration ends)"
+                  key key how))
         consumed
   | [] -> ()
 
@@ -3918,6 +4126,7 @@ and res_payloads_ty ctx tname : (ty * ty) option =
             List.find_opt (fun (n, _, _, _) -> n = vname) el.el_variants
           with
           | Some (_, _, [ (_, fty, _) ], _) -> Some fty
+          | Some (_, _, [], _) -> Some (Prim Sa_types.Void)
           | _ -> None
         in
         (match (field_of "Ok", field_of "Err") with
@@ -4131,6 +4340,11 @@ and static_ty ctx env (e : expr) : ty option =
        | Some (Slice_ty e) -> Some (Slice_ty e)
        | _ -> Some (Slice_ty (Prim Sa_types.U8)))
   | Call (("__slice_view" | "VEC_AS_SLICE"), _) -> Some (Slice_ty (Prim Sa_types.U8))
+  | Call ("__sla_slice_from_ref", [ a ]) -> (
+      match static_ty ctx env a with
+      | Some (Ref_ty elem | Mut_ref_ty elem) -> Some (Slice_ty elem)
+      | Some elem -> Some (Slice_ty elem)
+      | None -> None)
   | Call ("__derive_empty_slice", _) ->
       Some (Slice_ty (Prim Sa_types.U8))
   | Call ("__derive_coll_key_str", _) -> Some (Prim Sa_types.Ptr)
@@ -4183,15 +4397,17 @@ and static_ty ctx env (e : expr) : ty option =
             | Some f -> Some f.ret_ty
             | None -> None)
        | _ -> None)
+  | Call ("__sla_simd_swizzle", arg :: _) ->
+      static_ty ctx env arg
   | Call (name, args) ->
       (match List.assoc_opt name env with
-       | Some (reg, Closure_ty _, _) ->
+       | Some (reg, Closure_ty (_, env_ret), _) ->
            (match Hashtbl.find_opt ctx.closure_lits reg with
             | Some (params, body, denv) ->
                 (match closure_static_ty ctx denv params (Some args) body with
                  | Closure_ty (_, ret) -> Some ret
                  | _ -> None)
-            | None -> None)
+            | None -> Some env_ret)
        | _ ->
            (match Hashtbl.find_opt ctx.macros name with
             | Some m ->
@@ -4346,6 +4562,59 @@ and static_ty ctx env (e : expr) : ty option =
       (match elems with
        | [] -> None
        | first :: _ ->
+           let tuple_ty =
+             if Sla_error.is_rattle_compat () && List.length elems >= 2
+             then
+               let tys = List.map (static_ty ctx env) elems in
+               if List.for_all Option.is_some tys then
+                 let tys = List.filter_map Fun.id tys in
+                 if List.exists (fun t -> t <> List.hd tys) tys then
+                   let name =
+                     match tys with
+                     | [ a; b ] ->
+                         "__SlaPair2_" ^ ty_mangle a ^ "_"
+                         ^ ty_mangle b
+                     | _ ->
+                         Printf.sprintf "__SlaTuple%d_%s"
+                           (List.length tys)
+                           (String.concat "_"
+                              (List.map ty_mangle tys))
+                   in
+                   if not (Hashtbl.mem ctx.structs name) then begin
+                     (* [("warnings", warns)] tuple inside an
+                        array literal (bob cli.rt tell): mono
+                        registered the pair under the borrow
+                        type, lowering sees the derefed Vec
+                        type; register the layout on demand. *)
+                     let off = ref 0 in
+                     let laid =
+                       List.mapi
+                         (fun i t ->
+                            let (size, align) =
+                              match t with
+                              | Struct_ty _ | Enum_ty _ ->
+                                  (aggregate_size ctx e.espan t, 8)
+                              | _ ->
+                                  scalar_size_align e.espan t
+                            in
+                            off := align_up !off align;
+                            let o = !off in
+                            off := !off + size;
+                            (string_of_int i, t, o))
+                         tys
+                     in
+                     Hashtbl.add ctx.structs name
+                       { sl_fields = laid; sl_size = !off;
+                         sl_union = false }
+                   end;
+                   Some (Struct_ty name)
+                 else None
+               else None
+             else None
+           in
+           (match tuple_ty with
+            | Some _ as t -> t
+            | None ->
            (match static_ty ctx env first with
             | Some (Prim elem) ->
                 Some (Array_ty (Prim elem, List.length elems))
@@ -4355,12 +4624,17 @@ and static_ty ctx env (e : expr) : ty option =
                 Some (Array_ty (Prim Sa_types.Ptr, List.length elems))
             | Some ((Struct_ty _ | Enum_ty _) as elem) ->
                 Some (Array_ty (elem, List.length elems))
+            | Some ((Array_ty _ | Vec_ty _) as elem)
+              when Sla_error.is_rattle_compat () ->
+                (* [[a, b][j]] with [a]/[b] fixed arrays
+                   (bob csg.rt to_polys). *)
+                Some (Array_ty (elem, List.length elems))
             | None ->
                 (match first.edesc with
                  | Int_lit _ ->
                      Some (Array_ty (Prim Sa_types.I64, List.length elems))
                  | _ -> None)
-            | _ -> None))
+            | _ -> None)))
   | Array_repeat (v, n) ->
       (match static_ty ctx env v with
        | Some (Prim elem) -> Some (Array_ty (Prim elem, n))
@@ -4412,18 +4686,35 @@ and static_ty ctx env (e : expr) : ty option =
                     | Some (_, fty, _) -> Some fty
                     | None -> None)
                 | None -> None)
+            | _
+              when Sla_error.is_rattle_compat ()
+                   && String.starts_with ~prefix:"__SlaArr"
+                        sname -> (
+                match Hashtbl.find_opt ctx.structs sname with
+                | Some sl -> (
+                    match sl.sl_fields with
+                    | (_, fty, _) :: _ -> Some fty
+                    | [] -> None)
+                | None -> None)
             | _ -> None)
        | _ -> None)
   | Struct_lit (name, _, _) -> Some (Struct_ty name)
   | Enum_lit (name, _, _) -> Some (Enum_ty name)
   | Field (base, fname) ->
-      (match static_ty ctx env base with
-       | Some (Ref_ty (Struct_ty sname)) | Some (Struct_ty sname)
-       | Some (Mut_ref_ty (Struct_ty sname))
-       | Some (Rc_ty (_, Struct_ty sname))
-       | Some (Box_ty (Struct_ty sname))
-       | Some (Ref_ty (Box_ty (Struct_ty sname)))
-       | Some (Mut_ref_ty (Box_ty (Struct_ty sname))) ->
+      (match
+         (* slabob bob-feed: nested smart layers strip
+            ([Arc<Box<Mesh>>.mat.ti]). *)
+         let rec strip = function
+           | Rc_ty (_, t) | Box_ty t | Refcell_ty t | Ref_ty t
+           | Mut_ref_ty t ->
+               strip t
+           | t -> t
+         in
+         match static_ty ctx env base with
+         | Some t -> Some (strip t)
+         | None -> None
+       with
+       | Some (Struct_ty sname) ->
            (match Hashtbl.find_opt ctx.structs sname with
             | Some sl ->
                 (match
@@ -4443,7 +4734,10 @@ and static_ty ctx env (e : expr) : ty option =
               (array-map expansion element reads). *)
            Some elem
        | _ -> None)
-  | Method_call (recv, mname, _) ->
+  | Method_call (_, "debug", [])
+    when Sla_error.is_rattle_compat () ->
+      Some (Prim Sa_types.Ptr)
+  | Method_call (recv, mname, margs) ->
       (* [m.get(k).copied().unwrap_or_default()] /
          [.unwrap_or(v)] is fused in the lowering; its static
          type is the map value type [i32] (unit 10). *)
@@ -4518,9 +4812,13 @@ and static_ty ctx env (e : expr) : ty option =
                 | _ -> Some (Iter_ty elem))
             | "count" | "len" -> Some (Prim Sa_types.I32)
             | "any" | "all" -> Some (Prim Sa_types.I1)
-            | "position" ->
+            | "contains" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.I1)
+            | "position" | "rposition" ->
                 Some (Enum_ty (opt_enum_name (Prim Sa_types.U64)))
             | "sum" -> Some elem
+            | "find" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (opt_enum_name (match elem with Ref_ty _ | Mut_ref_ty _ -> elem | _ -> Ref_ty elem)))
             | "find" | "max" ->
                 Some (Enum_ty (opt_enum_name elem))
             | "fold" -> (
@@ -4612,10 +4910,54 @@ and static_ty ctx env (e : expr) : ty option =
                  | "u32" -> Sa_types.U32
                  | "u8" -> Sa_types.U8
                  | _ -> Sa_types.I8))
-       | Some (Array_ty (elem, _)) ->
+       | Some (Array_ty (elem, n)) ->
            (match mname with
+            | "each_ref" when Sla_error.is_rattle_compat () ->
+                Some
+                  (Array_ty
+                     ( (match elem with
+                        | Ref_ty _ | Mut_ref_ty _ -> elem
+                        | _ -> Ref_ty elem),
+                       n ))
+            | "map" when Sla_error.is_rattle_compat () -> (
+                match e.edesc with
+                | Method_call (_, _, [ c ]) -> (
+                    match opt_closure_result_ty ctx env elem c with
+                    | Some u -> Some (Array_ty (u, n))
+                    | None -> None)
+                | _ -> None)
             | "iter" | "into_iter" | "iter_mut" -> Some (Iter_ty elem)
             | "len" -> Some (Prim Sa_types.I32)
+            | "is_empty" -> Some (Prim Sa_types.I1)
+            | "as_slice" | "as_mut_slice" -> Some (Slice_ty elem)
+            | "get" | "get_mut" -> (
+                (* slabob bob-feed: [[u8; 16]].get(..n) chained
+                   into [and_then] (bob text.rt:50); mirrors
+                   the Vec/Slice static surface and mono's
+                   Array inference, which registers the
+                   Option enum. *)
+                match margs with
+                | [ { edesc = Call ("__sla_range", _); _ } ] ->
+                    Some (Enum_ty (opt_enum_name (Slice_ty elem)))
+                | _ ->
+                    Some
+                      (Enum_ty
+                         (opt_enum_name
+                            (if mname = "get_mut" then
+                               Mut_ref_ty elem
+                             else
+                               match elem with
+                               | Ref_ty _ -> elem
+                               | _ -> Ref_ty elem))))
+            | "first" | "last" ->
+                Some
+                  (Enum_ty
+                     (opt_enum_name
+                        (match elem with
+                         | Ref_ty _ -> elem
+                         | _ -> Ref_ty elem)))
+            | "first_mut" | "last_mut" ->
+                Some (Enum_ty (opt_enum_name (Mut_ref_ty elem)))
             | "fill" -> Some (Prim Sa_types.Void)
             | "as_ptr" -> Some (Ref_ty elem)
             | "binary_search" when Sla_error.is_rattle_compat () ->
@@ -4640,12 +4982,14 @@ and static_ty ctx env (e : expr) : ty option =
             | "join" -> Some elem
             | _ ->
                 (* slabob r8c-b: payload method through the
-                   auto-deref, like mono's infer. *)
+                   auto-deref, like mono's infer.  Args ride
+                   along: dropping them typed [get(..n)]
+                   through a borrow as the index form. *)
                 static_ty ctx env
                   { edesc =
                       Method_call
                         ( { edesc = Deref recv; espan = recv.espan },
-                          mname, [] );
+                          mname, margs );
                     espan = e.espan })
        | Some (Enum_ty tname) when res_payloads_ty ctx tname <> None ->
            let (ok_ty, err_ty) =
@@ -4657,7 +5001,7 @@ and static_ty ctx env (e : expr) : ty option =
             | "clone" -> Some (Enum_ty tname)
             (* slabob r8a: Result combinators (rattle only,
                mirroring Sla_mono). *)
-            | "expect" | "unwrap_or_else"
+            | "expect" | "unwrap_or_else" | "unwrap_or_default"
               when Sla_error.is_rattle_compat () ->
                 Some ok_ty
             | "ok" when Sla_error.is_rattle_compat () ->
@@ -4699,7 +5043,7 @@ and static_ty ctx env (e : expr) : ty option =
            let payload = Option.get (opt_payload_ty ctx tname) in
            (match mname with
             | "is_some" | "is_none" -> Some (Prim Sa_types.I1)
-            | "clone" -> Some (Enum_ty tname)
+            | "clone" | "or_else" -> Some (Enum_ty tname)
             | "unwrap" | "unwrap_or" | "unwrap_or_else"
             | "unwrap_or_default" -> Some payload
             | "copied" ->
@@ -4728,8 +5072,22 @@ and static_ty ctx env (e : expr) : ty option =
                   (Enum_ty (opt_enum_name (Mut_ref_ty payload)))
             | "filter" when Sla_error.is_rattle_compat () ->
                 Some (Enum_ty tname)
-            | "is_some_and" when Sla_error.is_rattle_compat () ->
+            | "map_or" when Sla_error.is_rattle_compat () -> (
+                (* slabob bob-feed: [chosen.get(i).map_or(
+                   String::new(), |j| st(..))] as a String
+                   return tail (bob cli.rt film). *)
+                match e.edesc with
+                | Method_call (_, _, [ d; c ]) -> (
+                    match static_ty ctx env d with
+                    | Some _ as t -> t
+                    | None ->
+                        opt_closure_result_ty ctx env payload c)
+                | _ -> None)
+            | ("is_some_and" | "is_none_or")
+              when Sla_error.is_rattle_compat () ->
                 Some (Prim Sa_types.I1)
+            | "iter" when Sla_error.is_rattle_compat () ->
+                Some (Iter_ty payload)
             | "cloned" when Sla_error.is_rattle_compat () -> (
                 match payload with
                 | Ref_ty elem | Mut_ref_ty elem ->
@@ -4765,10 +5123,65 @@ and static_ty ctx env (e : expr) : ty option =
                     | None -> None)
                 | _ -> None)
             | _ -> None)
+       | Some (Struct_ty tname)
+         when Sla_error.is_rattle_compat ()
+              && String.length tname > 10
+              && String.sub tname 0 10 = "__BtMutex_"
+              && (mname = "lock" || mname = "try_lock") ->
+           Some
+             (Struct_ty
+                ("__BtGuard_"
+                 ^ String.sub tname 10 (String.length tname - 10)))
+       | Some (Struct_ty tname)
+         when Sla_error.is_rattle_compat ()
+              && String.length tname > 10
+              && String.sub tname 0 10 = "__BtGuard_" -> (
+           let suffix =
+             String.sub tname 10 (String.length tname - 10)
+           in
+           let rec parse_suffix s =
+             if String.length s > 4 && String.sub s 0 4 = "vec_"
+             then
+               Vec_ty
+                 (parse_suffix (String.sub s 4 (String.length s - 4)))
+             else
+               match s with
+               | "f32" -> Prim Sa_types.F32
+               | "f64" -> Prim Sa_types.F64
+               | "u64" | "usize" -> Prim Sa_types.U64
+               | "i64" | "isize" -> Prim Sa_types.I64
+               | "u32" -> Prim Sa_types.U32
+               | "i32" -> Prim Sa_types.I32
+               | "u8" -> Prim Sa_types.U8
+               | _ -> Struct_ty s
+           in
+           let elem = parse_suffix suffix in
+           match (elem, mname) with
+           | Vec_ty inner, "at_mut" -> Some (Mut_ref_ty inner)
+           | Vec_ty inner, "at" -> Some (Ref_ty inner)
+           | Vec_ty _, ("len" | "capacity") -> Some (Prim Sa_types.U64)
+           | Vec_ty _, ("push" | "put" | "clear") ->
+               Some (Prim Sa_types.Void)
+           | _ -> Some elem)
+       | Some (Struct_ty tname)
+         when mname = "debug"
+              && (String.starts_with ~prefix:"__SlaPair" tname
+                  || String.starts_with ~prefix:"__SlaTuple" tname) ->
+           Some (Prim Sa_types.Ptr)
        | Some (Struct_ty tname) ->
            (match slabob_user_methods ctx tname mname with
             | [ (_, (f, _)) ] -> Some f.ret_ty
             | _ when mname = "clone" -> Some (Struct_ty tname)
+            | _
+              when (mname = "iter" || mname = "iter_mut")
+                   && String.starts_with ~prefix:"__SlaArr"
+                        tname -> (
+                match Hashtbl.find_opt ctx.structs tname with
+                | Some sl -> (
+                    match sl.sl_fields with
+                    | (_, fty, _) :: _ -> Some (Iter_ty fty)
+                    | [] -> None)
+                | None -> None)
             | _ -> None)
        | Some (Enum_ty tname) ->
            (match slabob_user_methods ctx tname mname with
@@ -4790,13 +5203,41 @@ and static_ty ctx env (e : expr) : ty option =
                 Some (Enum_ty (opt_enum_name (Rc_ty (Rc, elem))))
             | _ ->
                 (match elem with
-                 | Struct_ty tname | Enum_ty tname ->
+                 | Vec_ty inner | Slice_ty inner -> (
+                     (* slabob bob-feed: [Arc<Vec<T>>] deref
+                        method static type (bob rig.rt:450
+                        [b.rest.len().minus(1)]); mirrors the
+                        Vec/Slice surface below. *)
+                     match mname with
+                     | "len" -> Some (Prim Sa_types.I32)
+                     | "capacity" -> Some (Prim Sa_types.U64)
+                     | "is_empty" -> Some (Prim Sa_types.I1)
+                     | "at" | "far" -> Some (Ref_ty inner)
+                     | "get" | "first" | "last" ->
+                         Some
+                           (Enum_ty
+                              (opt_enum_name
+                                 (match inner with
+                                  | Ref_ty _ -> inner
+                                  | _ -> Ref_ty inner)))
+                     | "iter" -> Some (Iter_ty inner)
+                     | "as_slice" -> Some (Slice_ty inner)
+                     | _ -> None)
+                 | Struct_ty tname | Enum_ty tname
+                 | Box_ty (Struct_ty tname)
+                 | Box_ty (Enum_ty tname)
+                 | Refcell_ty (Struct_ty tname)
+                 | Refcell_ty (Enum_ty tname) ->
+                     (* slabob bob-feed: [Arc<Box<Mesh>>]
+                        method static type (bob lang.rt
+                        warnings tri_mesh) *)
                      (match Hashtbl.find_opt ctx.methods (tname, mname) with
                       | Some (f, _) -> Some f.ret_ty
                       | None -> None)
                  | _ -> None))
        | Some (Vec_ty elem) ->
            (match mname with
+            | "debug" -> Some (Prim Sa_types.Ptr)
             | "get" | "get_mut" -> (
                 match e.edesc with
                 | Method_call (_, _, [ { edesc = Call ("__sla_range", _); _ } ]) ->
@@ -4828,14 +5269,31 @@ and static_ty ctx env (e : expr) : ty option =
             | "truncate" | "resize" | "sort" | "sort_unstable"
             | "extend_from_slice" ->
                 Some (Prim Sa_types.Void)
+            | "push_within_capacity"
+              when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty
+                     (res_enum_name (Prim Sa_types.Void) elem))
             | "try_reserve" | "try_reserve_exact"
               when Sla_error.is_rattle_compat () ->
                 Some
                   (Enum_ty
                      (res_enum_name (Prim Sa_types.I64)
                         (Prim Sa_types.U64)))
+            | "max" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (opt_enum_name elem))
+            | "fold" when Sla_error.is_rattle_compat () -> (
+                match e.edesc with
+                | Method_call (_, _, [ init; c ]) ->
+                    iter_fold_acc_ty ctx env init c elem
+                | _ -> None)
+            | "at" | "far" when Sla_error.is_rattle_compat () ->
+                Some (Ref_ty elem)
+            | "at_mut" | "far_mut"
+              when Sla_error.is_rattle_compat () ->
+                Some (Mut_ref_ty elem)
             | "capacity" -> Some (Prim Sa_types.U64)
-            | "len" -> Some (Prim Sa_types.I32)
+            | "len" | "count" -> Some (Prim Sa_types.I32)
             | "clone" -> Some (Vec_ty elem)
             | "remove" -> Some elem
             | "iter" | "into_iter" | "iter_mut" -> Some (Iter_ty elem)
@@ -4891,7 +5349,14 @@ and static_ty ctx env (e : expr) : ty option =
                    read.rt:768 [meshes.last_mut()]) *)
                 Some (Enum_ty (opt_enum_name (Mut_ref_ty elem)))
             | "clone" -> Some (Slice_ty elem)
+            | ("split_at" | "split_at_mut")
+              when Sla_error.is_rattle_compat () ->
+                Some (Array_ty (Slice_ty elem, 2))
+            | "swap" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.Void)
             | "iter" | "into_iter" | "iter_mut" -> Some (Iter_ty elem)
+            | "skip" | "take" when Sla_error.is_rattle_compat () ->
+                Some (Iter_ty elem)
             | "as_ptr" -> Some (Ref_ty elem)
             | "binary_search" when Sla_error.is_rattle_compat () ->
                 Some
@@ -4908,6 +5373,31 @@ and static_ty ctx env (e : expr) : ty option =
                 match flatten_inner_ty ctx e.espan elem with
                 | Some (inner, _, _) -> Some (Slice_ty inner)
                 | None -> None)
+            | ("any" | "all") when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.I1)
+            | ("position" | "rposition")
+              when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (opt_enum_name (Prim Sa_types.U64)))
+            | "find" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (opt_enum_name (match elem with Ref_ty _ | Mut_ref_ty _ -> elem | _ -> Ref_ty elem)))
+            | "count" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.I32)
+            | "sum" when Sla_error.is_rattle_compat () -> Some elem
+            | "fold" when Sla_error.is_rattle_compat () -> (
+                match e.edesc with
+                | Method_call (_, _, [ init; c ]) ->
+                    iter_fold_acc_ty ctx env init c elem
+                | _ -> None)
+            | "map" when Sla_error.is_rattle_compat () -> (
+                match e.edesc with
+                | Method_call (_, _, [ c ]) -> (
+                    match opt_closure_result_ty ctx env elem c with
+                    | Some u -> Some (Vec_ty u)
+                    | None -> None)
+                | _ -> None)
+            | ("filter" | "take_while")
+              when Sla_error.is_rattle_compat () ->
+                Some (Vec_ty elem)
             | _ -> None)
        | Some (Prim (Sa_types.F64 | Sa_types.F32 as ft)) ->
            (match mname with
@@ -4920,6 +5410,7 @@ and static_ty ctx env (e : expr) : ty option =
                      (if ft = Sa_types.F64 then Sa_types.U64
                       else Sa_types.U32))
             | "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc"
+            | "next_up" | "next_down"
             | "fract" | "signum" | "sin" | "cos" | "tan" | "asin"
             | "acos" | "atan" | "exp" | "ln" | "log2" | "log10"
             | "powf" | "powi" | "atan2" | "min" | "max"
@@ -4937,6 +5428,8 @@ and static_ty ctx env (e : expr) : ty option =
             | "as_bytes" | "bytes" ->
                 Some (Slice_ty (Prim Sa_types.U8))
             | "as_ptr" -> Some (Ref_ty (Prim Sa_types.U8))
+            | "as_str" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.Ptr)
             | "starts_with" when Sla_error.is_rattle_compat () ->
                 Some (Prim Sa_types.I1)
             | "into_bytes" when Sla_error.is_rattle_compat () ->
@@ -4964,15 +5457,16 @@ and static_ty ctx env (e : expr) : ty option =
                         edesc =
                           Method_call
                             ( { recv with edesc = Deref recv },
-                              mname, [] ) })
+                              mname, margs ) })
             | _, ("add" | "sub") -> Some (Ref_ty elem)
             | _ ->
-                (* slabob P0-E: method through a borrow receiver *)
+                (* slabob P0-E: method through a borrow receiver;
+                   args ride along (see the Box arm above). *)
                 static_ty ctx env
                   { e with
                     edesc =
                       Method_call
-                        ({ recv with edesc = Deref recv }, mname, []) })
+                        ({ recv with edesc = Deref recv }, mname, margs) })
        | Some (Iter_ty elem) ->
            (match mname with
             | "rev" | "skip" | "take" | "step_by" | "chain" ->
@@ -4998,9 +5492,11 @@ and static_ty ctx env (e : expr) : ty option =
                 | _ -> Some (Iter_ty elem))
             | "count" | "len" -> Some (Prim Sa_types.I32)
             | "any" | "all" -> Some (Prim Sa_types.I1)
-            | "position" ->
+            | "position" | "rposition" ->
                 Some (Enum_ty (opt_enum_name (Prim Sa_types.U64)))
             | "sum" -> Some elem
+            | "find" when Sla_error.is_rattle_compat () ->
+                Some (Enum_ty (opt_enum_name (match elem with Ref_ty _ | Mut_ref_ty _ -> elem | _ -> Ref_ty elem)))
             | "find" | "max" -> Some (Enum_ty (opt_enum_name elem))
             | "fold" ->
                 (match e.edesc with
@@ -5015,6 +5511,8 @@ and static_ty ctx env (e : expr) : ty option =
                       | None -> None)
                  | _ -> None)
             | "filter" -> Some (Vec_ty elem)
+            | "take_while" when Sla_error.is_rattle_compat () ->
+                Some (Vec_ty elem)
             | "copied" -> Some (Iter_ty elem)
             | "collect" -> Some (Vec_ty elem)
             | "collect<ptr>" when elem = Prim Sa_types.U8 ->
@@ -5050,6 +5548,21 @@ and static_ty ctx env (e : expr) : ty option =
            (* [v.pop().unwrap()] is fused in the lowering; its
               static type is the element type. *)
            (match recv.edesc with
+            | Int_lit (_, None) -> (
+                match e.edesc with
+                | Method_call (_, _, args) ->
+                    List.find_map
+                      (fun a ->
+                         match static_ty ctx env a with
+                         | Some (Prim t) -> (
+                             match
+                               slabob_prim_user_methods ctx t mname
+                             with
+                             | [ (_, (f, _)) ] -> Some f.ret_ty
+                             | _ -> None)
+                         | _ -> None)
+                      args
+                | _ -> None)
             | Method_call (vrecv, "pop", []) when mname = "unwrap" ->
                 (match static_ty ctx env vrecv with
                  | Some (Vec_ty elem) -> Some elem
@@ -5100,6 +5613,8 @@ and static_ty ctx env (e : expr) : ty option =
            match args with
            | [ a ] -> static_ty ctx env a
            | _ -> None)
+       | "u32", "from_u32" ->
+           Some (Enum_ty (opt_enum_name (Prim Sa_types.U32)))
        | "f64", "from_bits" -> Some (Prim Sa_types.F64)
        | "f32", "from_bits" -> Some (Prim Sa_types.F32)
        | "f64", "to_bits" -> Some (Prim Sa_types.U64)
@@ -5231,6 +5746,12 @@ and static_ty ctx env (e : expr) : ty option =
                        else
                          Some (Enum_ty (opt_enum_name (Rc_ty (Rc, elem))))
                    | _ -> None)
+              | "try_unwrap", [ v ]
+                when Sla_error.is_rattle_compat () -> (
+                  match static_ty ctx env v with
+                  | Some (Rc_ty (_, elem) as handle) ->
+                      Some (Enum_ty (res_enum_name elem handle))
+                  | _ -> None)
               | ("strong_count" | "weak_count"), [ _ ] ->
                   Some (Prim Sa_types.I32)
               | "into_raw", [ _ ] -> Some (Prim Sa_types.U64)
@@ -5257,13 +5778,70 @@ and static_ty ctx env (e : expr) : ty option =
               | Some elem -> Some (Vec_ty elem)
               | None -> None)
            else None)))
-  | Match_expr (_, arms) ->
+  | Match_expr (scrut, arms) ->
+      (* slabob bob-feed: arm tails static-type in the arm
+         binding environment ([Value::Num(v) => *v] with
+         [v: &Value] scrutinee shadowed by the payload
+         binder), not the outer env. *)
+      let scrut_ty =
+        match static_ty ctx env scrut with
+        | Some (Ref_ty (Enum_ty _ as t) | Mut_ref_ty (Enum_ty _ as t)) ->
+            Some t
+        | t -> t
+      in
       let rec first_tail = function
         | [] -> None
         | (arm : match_arm) :: rest ->
             (match arm.body.tail with
              | Some t ->
-                 (match static_ty ctx env t with
+                 let env' =
+                   match (arm.pat.pdesc, scrut_ty) with
+                   | PEnum (_, pv, bindings), Some (Enum_ty ename) -> (
+                       match Hashtbl.find_opt ctx.enums ename with
+                       | Some el -> (
+                           match
+                             List.find_opt
+                               (fun (n, _, _, _) -> n = pv)
+                               el.el_variants
+                           with
+                           | Some (_, _, vfields, true) ->
+                               List.fold_left2
+                                 (fun env bname (_, fty, _) ->
+                                    if bname = "_" then env
+                                    else
+                                      ( (match String.index_opt bname '\x00' with Some i -> String.sub bname (i + 1) (String.length bname - i - 1) | None -> bname),
+                                        ("", fty, true) )
+                                      :: env)
+                                 env
+                                 (bindings
+                                  @ List.init
+                                      (max 0
+                                         (List.length vfields
+                                          - List.length bindings))
+                                      (fun _ -> "_"))
+                                 vfields
+                           | _ -> env)
+                       | None -> env)
+                   | _ -> env
+                 in
+                 let env' =
+                   List.fold_left
+                     (fun env (st : stmt) ->
+                        match st.sdesc with
+                        | Let (name, ann, value)
+                        | Let_const (name, ann, value) -> (
+                            match
+                              match ann with
+                              | Some _ as a -> a
+                              | None -> static_ty ctx env value
+                            with
+                            | Some ty ->
+                                (name, ("", ty, false)) :: env
+                            | None -> env)
+                        | _ -> env)
+                     env' arm.body.stmts
+                 in
+                 (match static_ty ctx env' t with
                   | Some _ as r -> r
                   | None -> first_tail rest)
              | None -> first_tail rest)
@@ -6659,10 +7237,14 @@ let compute_borrow_writes ctx (stmts : stmt list) (tail : expr option) :
     | Let (name, _, v) | Let_const (name, _, v) ->
         scan_expr shadow v;
         (match v.edesc with
-         | Ident src -> aliases := (name, src) :: !aliases
-         | Ref inner | Ref_mut inner | Borrow inner ->
+         | Ident src -> aliases := (name, src, true) :: !aliases
+         | Ref inner | Borrow inner ->
              (match root_name inner with
-              | Some src -> aliases := (name, src) :: !aliases
+              | Some src -> aliases := (name, src, false) :: !aliases
+              | None -> ())
+         | Ref_mut inner ->
+             (match root_name inner with
+              | Some src -> aliases := (name, src, true) :: !aliases
               | None -> ())
          | _ -> ())
     | Place_assign (target_e, _, v) | Nullish_assign (target_e, v) ->
@@ -6691,18 +7273,26 @@ let compute_borrow_writes ctx (stmts : stmt list) (tail : expr option) :
   (match tail with Some t -> scan_expr [] t | None -> ());
   (* alias propagation: writing through an alias writes the
      borrowed place, and a write to the place is a write
-     through every alias of it *)
+     through every alias of it.  slabob bob-feed: in
+     rattle-compat a write to the place does not make a
+     shared ([&]) alias itself written-through -- two
+     shared element borrows ([ls.at(i)] / [ls.at(j)] in
+     bob cli.rt say_parts) coexist; the write site still
+     checks against live borrows directly. *)
   let changed = ref true in
   while !changed do
     changed := false;
     List.iter
-      (fun (a, b) ->
+      (fun (a, b, a_mut) ->
          let wa = Hashtbl.mem writes a and wb = Hashtbl.mem writes b in
          if wa && not wb then begin
            mark b;
            changed := true
          end;
-         if wb && not wa then begin
+         if
+           wb && not wa
+           && (a_mut || not (Sla_error.is_rattle_compat ()))
+         then begin
            mark a;
            changed := true
          end)
@@ -6925,7 +7515,13 @@ let is_handle_newtype_ty ctx span (ty : ty) : bool =
 (* A new local borrow of [origin] (already resolved through
    any parent borrow) conflicts with a live borrow of an
    overlapping place when either side is written through in
-   its block.  [parent_group] exempts the reborrow parent. *)
+   its block.  [parent_group] exempts the reborrow parent.
+   slabob bob-feed: in rattle-compat two shared borrows
+   never conflict at creation (bob cli.rt say_parts holds
+   [ls.at(i)] and [ls.at(j)] together); a write through a
+   shared borrow is impossible without interior
+   mutability, whose [borrow_mut] registers as mutable,
+   and direct writes still check at the write site. *)
 let check_new_local_borrow ctx span (name : string) (origin : string)
     (parent_group : int option) (is_mut : bool) : unit =
   let w_new = borrow_written_through ctx name in
@@ -6933,16 +7529,36 @@ let check_new_local_borrow ctx span (name : string) (origin : string)
     (fun (v, oplace, g, v_mut) ->
        if Some g <> parent_group && places_overlap origin oplace
           && (is_mut || v_mut || w_new || borrow_written_through ctx v)
+          && not
+               (Sla_error.is_rattle_compat () && not is_mut
+                && not v_mut)
        then
-         err span
-           (Printf.sprintf
-              "borrow conflict in sla unit 21 \
-               (error.BorrowConflict: '%s' borrows '%s' while \
-               '%s' already borrows '%s', and at least one of \
-               them is written through — overlapping borrows \
-               would alias; borrow disjoint fields or end the \
-               earlier borrow's scope first)"
-              name origin v oplace))
+         if Sla_error.is_rattle_compat () then
+           (* slabob bob-feed: [&mut it.scene] after the
+              shared [&it.scene.render] borrow's last use
+              (bob cli.rt picture), and disjoint-field
+              [&mut] reborrows through a parent [&mut]
+              ([f.parts.iter_mut()] m beside [&mut f.why],
+              bob cli.rt load_file) -- borrow liveness /
+              disjointness is not modelled; Rattle already
+              checked the source, so this downgrades with a
+              warning in rattle-compat only. *)
+           Sla_error.warn span
+             (Printf.sprintf
+                "borrow '%s' of '%s' overlaps borrow '%s' of \
+                 '%s' in the slabob subset (downgrade: \
+                 borrow liveness is not modelled)"
+                name origin v oplace)
+         else
+           err span
+             (Printf.sprintf
+                "borrow conflict in sla unit 21 \
+                 (error.BorrowConflict: '%s' borrows '%s' while \
+                 '%s' already borrows '%s', and at least one of \
+                 them is written through — overlapping borrows \
+                 would alias; borrow disjoint fields or end the \
+                 earlier borrow's scope first)"
+                name origin v oplace))
     ctx.active_borrows
 
 (* A write to [place] (resolved) conflicts with every live
@@ -6950,10 +7566,46 @@ let check_new_local_borrow ctx span (name : string) (origin : string)
    the write goes through ([through_group]). *)
 let check_write_against_borrows ctx span (place : string)
     (through_group : int option) : unit =
+  (* slabob bob-feed: a write through a reborrow
+     ([r.shutter] with [r = &mut sc.render],
+     [sc = &mut it.scene], bob cli.rt) is also a write
+     through the ancestor borrow, not a conflict with it. *)
+  let through_origin =
+    match through_group with
+    | Some tg -> (
+        match
+          List.find_opt
+            (fun (_, _, g, _) -> g = tg)
+            ctx.active_borrows
+        with
+        | Some (_, o, _, _) -> Some o
+        | None -> None)
+    | None -> None
+  in
   List.iter
     (fun (v, oplace, g, _v_mut) ->
-       if Some g <> through_group && places_overlap place oplace then
-         err span
+       if
+         Some g <> through_group && places_overlap place oplace
+         && not
+              (match through_origin with
+               | Some to_ -> place_is_prefix oplace to_
+               | None -> false)
+       then
+         if Sla_error.is_rattle_compat () then
+           (* slabob bob-feed: a shared borrow whose last use
+              precedes the write ([let r = &it.scene.render]
+              copied into [look], then [prepare_frame(it,..)],
+              bob cli.rt) -- borrow liveness (NLL) is not
+              modelled, so this downgrades with a warning;
+              a live [&mut] borrow still conflicts. *)
+           Sla_error.warn span
+             (Printf.sprintf
+                "write to '%s' overlaps borrow '%s' of \
+                 '%s' in the slabob subset (downgrade: borrow \
+                 liveness is not modelled)"
+                place v oplace)
+         else
+           err span
            (Printf.sprintf
               "borrow conflict in sla unit 21 \
                (error.BorrowConflict: this write to '%s' \
@@ -7261,15 +7913,57 @@ and load_payload_at ctx span base off (elem : ty) : operand * ty =
    pointee type when it is known statically ([None] for a
    raw pointer, whose pointee comes from the use site). *)
 and deref_pointer ctx env (e : expr) : string * ty option =
+  (* slabob bob-feed: a [&T]/[&mut T] value produced by a
+     safe borrow shape (if/match of [&mut place], a binding,
+     a call returning a borrow) dereferences without
+     [unsafe] in rattle compat ([*(if k == 21 { &mut o.spp }
+     else ..)] = n, bob cli.rt).  Pointer-arithmetic
+     results ([as_ptr]/[.add]/[.sub]) keep the unsafe gate. *)
+  let slabob_safe_borrow_value (e : expr) =
+    Sla_error.is_rattle_compat ()
+    &&
+    match e.edesc with
+    | Method_call (_, ("as_ptr" | "add" | "sub"), _) -> false
+    | If_expr _ | Match_expr _ | Ident _ | Field _ | Index _
+    | Try _ | Call _ | Method_call _ | Assoc_call _ | Deref _
+    | Ref _ | Ref_mut _ -> true
+    | _ -> false
+  in
   match e.edesc with
   | Ident name ->
       let (reg, ty, _pinned) = lookup_env e.espan env name in
       if Hashtbl.mem ctx.ref_slots reg then (reg, Some ty)
       else if Hashtbl.mem ctx.ref_params name then (reg, Some ty)
+      else if
+        Sla_error.is_rattle_compat ()
+        && (match ty with Ref_ty _ | Mut_ref_ty _ -> true | _ -> false)
+      then
+        (* slabob bob-feed: [*m = shared(o)] with
+           [m: &mut Arc<Box<Mesh>>] match binder -- the env
+           register is the payload slot address, the pointee
+           is the Shared word itself (bob lang.rt follow) *)
+        ( reg,
+          Some
+            (match ty with
+             | Ref_ty t | Mut_ref_ty t -> t
+             | _ -> ty) )
       else begin
         let (opnd, ty) = lower_expr ctx env ~expected:None e in
-        pointer_of_value ctx e.espan opnd ty
+        pointer_of_value
+          ~gate:(not (slabob_safe_borrow_value e))
+          ctx e.espan opnd ty
       end
+  | Deref inner
+    when (match inner.edesc with
+          | Ident name -> Hashtbl.mem ctx.ref_params name
+          | _ -> false) ->
+      (* [*part] where [part] is a borrow binding: the env
+         reg already carries the pointee home. *)
+      let name =
+        match inner.edesc with Ident n -> n | _ -> assert false
+      in
+      let (reg, ty, _pinned) = lookup_env inner.espan env name in
+      (reg, Some ty)
   | Deref inner ->
       let (addr, pointee) = deref_pointer ctx env inner in
       (match pointee with
@@ -7278,7 +7972,8 @@ and deref_pointer ctx env (e : expr) : string * ty option =
            emit ctx ((r) ^ " = load " ^ (addr) ^ "+0 as ptr");
            (r, Some elem)
        | Some (Ref_ty elem) | Some (Mut_ref_ty elem) ->
-           require_unsafe ctx e.espan "typed pointer dereference";
+           if not (slabob_safe_borrow_value inner) then
+             require_unsafe ctx e.espan "typed pointer dereference";
            let r = fresh_reg ctx in
            emit ctx ((r) ^ " = load " ^ (addr) ^ "+0 as ptr");
            (r, Some elem)
@@ -7318,7 +8013,9 @@ and deref_pointer ctx env (e : expr) : string * ty option =
       (addr, Some pointee)
   | _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:None e in
-      pointer_of_value ctx e.espan opnd ty
+      pointer_of_value
+        ~gate:(not (slabob_safe_borrow_value e))
+        ctx e.espan opnd ty
 
 and pointer_of_value ?(gate = true) ctx span (opnd : operand) (ty : ty)
     : string * ty option =
@@ -7346,6 +8043,14 @@ and pointer_of_value ?(gate = true) ctx span (opnd : operand) (ty : ty)
         require_unsafe ctx span "raw pointer dereference";
       let (base, _mat) = ptr_reg_of ctx opnd in
       (base, None)
+  | (Struct_ty _ | Enum_ty _ | Array_ty _ | Vec_ty _)
+    when Sla_error.is_rattle_compat () ->
+      (* [*x] where [x] already materialised as a by-value
+         aggregate (bob ops.rt sharp ends): deref is the
+         identity on the home. *)
+      Sla_error.warn span
+        "dereference of a by-value aggregate is downgraded to the value itself in the slabob subset (proof omitted)";
+      (operand_text opnd, Some ty)
   | _ ->
       err span
         (Printf.sprintf
@@ -7379,6 +8084,14 @@ and ref_value_addr ctx env (place : expr) : string * ty =
    | Some p -> check_place_read ctx place.espan p
    | None -> ());
   match place.edesc with
+  | Ident name
+    when List.assoc_opt name env = None
+         && Hashtbl.mem ctx.const_values name ->
+      (* slabob bob-feed: [&AXES] const array address
+         (bob lang.rt fur) materialises a fresh home *)
+      let cv = Hashtbl.find ctx.const_values name in
+      let (opnd, ty) = const_operand ctx place.espan name cv in
+      (operand_text opnd, ty)
   | Ident name ->
       let (reg, ty, _pinned) = lookup_env place.espan env name in
       (* A [&] parameter's reg already is the address a [&]
@@ -8518,18 +9231,39 @@ and release_overwritten ctx name old_reg ty =
    are not explicitly released at function exit here). *)
 and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
   let (home, ity) = aggregate_home ctx env inner in
+  (* slabob bob-feed: [?] inside a closure returning
+     [Option<Vec<V3>>] (bob lang.rt inst each) exits the
+     closure through its return slot, not the function. *)
+  let closure_target =
+    match ctx.closure_ret with
+    | (slot, label, rty) :: _
+      when Sla_error.is_rattle_compat () ->
+        Some (slot, label, rty)
+    | _ -> None
+  in
+  let eff_ret =
+    match closure_target with
+    | Some (_, _, rty) -> rty
+    | None -> ctx.cur_ret
+  in
   let out_home () =
-    match ctx.cur_out with
-    | Some o -> o
-    | None ->
-        err e.espan
-          "try (?) used in a function whose return type is \
-           not an aggregate in sla unit 21 (the error edge \
-           returns from the enclosing function)"
+    match closure_target with
+    | Some (slot, _, _) -> slot
+    | None -> (
+        match ctx.cur_out with
+        | Some o -> o
+        | None ->
+            err e.espan
+              "try (?) used in a function whose return type is \
+               not an aggregate in sla unit 21 (the error edge \
+               returns from the enclosing function)")
   in
   let emit_return () =
-    release_owned_locals ctx env ~except:[];
-    emit_terminator ctx "return"
+    match closure_target with
+    | Some (_, label, _) -> emit_terminator ctx ("jmp " ^ label)
+    | None ->
+        release_owned_locals ctx env ~except:[];
+        emit_terminator ctx "return"
   in
   match ity with
   | Enum_ty tname when opt_payload_ty ctx tname <> None ->
@@ -8541,7 +9275,7 @@ and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
       let payload_off =
         match some_fields with [ (_, _, off) ] -> off | _ -> 8
       in
-      (match ctx.cur_ret with
+      (match eff_ret with
        | Enum_ty rname
          when opt_payload_ty ctx rname = Some payload
               || (Sla_error.is_rattle_compat ()
@@ -8566,7 +9300,7 @@ and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
       emit_terminator ctx ("br " ^ (c) ^ " -> " ^ (l_ok) ^ ", " ^ (l_err));
       emit_label ctx l_err;
       let out = out_home () in
-      let rel = enum_layout ctx e.espan (match ctx.cur_ret with Enum_ty n -> n | _ -> tname) in
+      let rel = enum_layout ctx e.espan (match eff_ret with Enum_ty n -> n | _ -> tname) in
       let (_, none_disc, _, _) =
         List.find (fun (n, _, _, _) -> n = "None") rel.el_variants
       in
@@ -8587,13 +9321,23 @@ and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
       let err_off =
         match err_fields with [ (_, _, off) ] -> off | _ -> 8
       in
-      let rname =
-        match ctx.cur_ret with
+      (* slabob bob-feed: [?] converts the error through
+         [From] (bob cli.rt: a [Result<_, String>] closure
+         inside a [Result<_, Fail = Box<String>>] function);
+         the modelled conversion is the [Box::new] wrap. *)
+      let (rname, err_wrap_box) =
+        match eff_ret with
         | Enum_ty rname
           when (match res_payloads_ty ctx rname with
                 | Some (_, e2) -> e2 = err_ty
                 | None -> false) ->
-            rname
+            (rname, false)
+        | Enum_ty rname
+          when Sla_error.is_rattle_compat ()
+               && (match res_payloads_ty ctx rname with
+                   | Some (_, Box_ty inner) -> inner = err_ty
+                   | _ -> false) ->
+            (rname, true)
         | ret ->
             err e.espan
               (Printf.sprintf
@@ -8610,17 +9354,31 @@ and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
       let l_err = fresh_label ctx "TRY_ERR" in
       emit_terminator ctx ("br " ^ (c) ^ " -> " ^ (l_ok) ^ ", " ^ (l_err));
       emit_label ctx l_err;
+      (* slabob bob-feed: a fresh binder name per [?] site;
+         reusing [__sla_try_err] left the first site's moved
+         mark in [place_moved] and the second [?] in the
+         same function read as use-after-move (bob cli.rt
+         parse_opts). *)
+      ctx.reg_counter <- ctx.reg_counter + 1;
+      let err_name =
+        "__sla_try_err_" ^ string_of_int ctx.reg_counter
+      in
       let env' =
         bind_payload_field ctx env e.espan home err_ty err_off
-          "__sla_try_err"
+          err_name
+      in
+      let err_payload =
+        if err_wrap_box then
+          { edesc =
+              Assoc_call
+                ( "Box", "new",
+                  [ { edesc = Ident err_name; espan = e.espan } ] );
+            espan = e.espan }
+        else { edesc = Ident err_name; espan = e.espan }
       in
       let err_expr =
         { edesc =
-            Enum_lit
-              ( rname, "Err",
-                [ ( "0",
-                    { edesc = Ident "__sla_try_err"; espan = e.espan } )
-                ] );
+            Enum_lit (rname, "Err", [ ("0", err_payload) ]);
           espan = e.espan }
       in
       let (src, _sty) = aggregate_home ctx env' err_expr in
@@ -8635,13 +9393,13 @@ and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
            List.find_opt (fun (n, _, _) -> n = "value") sl.sl_fields )
        with
        | Some (_, Prim Sa_types.I1, is_err_off), Some (_, vty, value_off) ->
-           if ctx.cur_ret <> ity then
+           if eff_ret <> ity then
              err e.espan
                (Printf.sprintf
                   "try (?) on %s in a function returning %s in \
                    sla unit 21 (the error edge returns the \
                    try-result itself)"
-                  (ty_name ity) (ty_name ctx.cur_ret));
+                  (ty_name ity) (ty_name eff_ret));
            let is_err = fresh_reg ctx in
            emit ctx
              ((is_err) ^ " = load " ^ (home) ^ "+" ^ string_of_int (is_err_off) ^ " as i1");
@@ -8670,6 +9428,26 @@ and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
 
 and lower_expr ctx env ~expected (e : expr) : operand * ty =
   match e.edesc with
+  | Int_lit (lexeme, None)
+    when Sla_error.is_rattle_compat ()
+         && (match expected with
+             | Some (Struct_ty ("u128" | "i128")) -> true
+             | _ -> false) ->
+      (* slabob bob-feed: an unsuffixed integer literal adopts
+         a [u128]/[i128] expectation (bob conv.rt
+         [self.plus(1)] in [Strict::up] for [u128]); the
+         suffixed spelling is a pair struct literal from the
+         parser, this is the same materialisation. *)
+      let name =
+        match expected with
+        | Some (Struct_ty n) -> n
+        | _ -> "u128"
+      in
+      let (lo, hi) =
+        try Sla_const_eval.u128_of_lexeme lexeme
+        with Sla_const_eval.Not_const msg -> err e.espan msg
+      in
+      make_u128 ctx name (Int64.to_string lo) (Int64.to_string hi)
   | Int_lit (lexeme, suf) ->
       let ty = int_lit_prim expected lexeme suf ~neg:false in
       check_lowerable_ty e.espan ty;
@@ -8823,6 +9601,27 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
         u128_op_parts ctx e.espan Sub ("0", "0") parts
       in
       make_u128 ctx name lo hi
+  | Unary (Neg, { edesc = Int_lit (lexeme, None); _ })
+    when Sla_error.is_rattle_compat ()
+         && (match expected with
+             | Some (Struct_ty ("u128" | "i128")) -> true
+             | _ -> false) ->
+      (* slabob bob-feed: [-1] against an [i128] expectation
+         (and wrapping negation for [u128], as Rust). *)
+      let name =
+        match expected with
+        | Some (Struct_ty n) -> n
+        | _ -> "u128"
+      in
+      let (lo, hi) =
+        try Sla_const_eval.u128_of_lexeme lexeme
+        with Sla_const_eval.Not_const msg -> err e.espan msg
+      in
+      let lo' = Int64.neg lo in
+      let hi' =
+        Int64.sub (Int64.neg hi) (if lo = 0L then 0L else 1L)
+      in
+      make_u128 ctx name (Int64.to_string lo') (Int64.to_string hi')
   | Unary (Neg, inner) ->
       (match inner.edesc with
        | Int_lit (lexeme, suf) ->
@@ -8855,7 +9654,7 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
                 let r = fresh_reg ctx in
                 emit ctx ((r) ^ " = neg " ^ ((operand_text opnd)));
                 (wrap ctx e.espan (Reg r) t, Prim t)
-            | Prim t when is_float_ty t ->
+            | Prim t when is_float_ty t || t = Sa_types.F32 ->
                 let r = fresh_reg ctx in
                 emit ctx
                   ((r) ^ " = fneg " ^ ((operand_text opnd)));
@@ -9203,6 +10002,17 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
                   ((r) ^ " = ne " ^ ((operand_text opnd)) ^ ", 0");
                 (Reg r, Prim Sa_types.I1)
             | Prim pf when pf = pt -> (opnd, Prim pt)
+            | Enum_ty _
+              when Sla_error.is_rattle_compat ()
+                   && is_integer_ty pt ->
+                (* [*op as u8] on a fieldless enum (bob
+                   csg.rt): the discriminant tag word. *)
+                let tag = fresh_reg ctx in
+                emit ctx
+                  (tag ^ " = load " ^ operand_text opnd
+                   ^ "+0 as i64");
+                ( convert ctx e.espan (Reg tag) Sa_types.I64 pt,
+                  Prim pt )
             | _ ->
                 err e.espan
                   (Printf.sprintf
@@ -9240,6 +10050,71 @@ and string_operand ctx env (e : expr) : string * string =
       Hashtbl.replace ctx.str_lens hb len;
       Hashtbl.replace ctx.str_durable hb false;
       (hb, len)
+  | _
+    when Sla_error.is_rattle_compat ()
+         && (match static_ty ctx env e with
+             | Some (Box_ty (Prim Sa_types.Ptr))
+             | Some (Refcell_ty (Prim Sa_types.Ptr))
+             | Some (Rc_ty (_, Prim Sa_types.Ptr))
+             | Some (Ref_ty (Box_ty (Prim Sa_types.Ptr)))
+             | Some (Mut_ref_ty (Box_ty (Prim Sa_types.Ptr))) ->
+                 true
+             | _ -> false) ->
+      (* slabob bob-feed: a [Box<String>] in string position
+         is Rust deref coercion ([say(&s)] with
+         [s: Words = Box<String>] against [&str], bob
+         cli.rt); read the pair inline in the block, as
+         [*box_string] does. *)
+      let addr =
+        match static_ty ctx env e with
+        | Some (Ref_ty (Box_ty (Prim Sa_types.Ptr)))
+        | Some (Mut_ref_ty (Box_ty (Prim Sa_types.Ptr))) ->
+            (* [&Box<String>] against [&str] ([Quoted(&e, ..)],
+               bob cli.rt): load the box base from its slot,
+               the pair is inline in the block. *)
+            let (opnd, _ty) = lower_expr ctx env ~expected:None e in
+            let base = fresh_reg ctx in
+            emit ctx
+              (base ^ " = load " ^ operand_text opnd
+               ^ "+0 as ptr");
+            base
+        | _ ->
+            let (addr, _pointee) = deref_pointer ctx env e in
+            addr
+      in
+      let p = fresh_reg ctx in
+      emit ctx ((p) ^ " = load " ^ (addr) ^ "+0 as ptr");
+      let l = fresh_reg ctx in
+      emit ctx ((l) ^ " = load " ^ (addr) ^ "+8 as u64");
+      Hashtbl.replace ctx.str_lens p l;
+      Hashtbl.replace ctx.str_durable p true;
+      (p, l)
+  | _
+    when Sla_error.is_rattle_compat ()
+         && (match e.edesc with Ident _ -> false | _ -> true)
+         && (match static_ty ctx env e with
+             | Some (Ref_ty (Prim Sa_types.Ptr))
+             | Some (Mut_ref_ty (Prim Sa_types.Ptr)) -> true
+             | _ ->
+                 (match e.edesc with
+                  | Ref inner | Ref_mut inner ->
+                      (match static_ty ctx env inner with
+                       | Some (Prim Sa_types.Ptr) -> true
+                       | _ -> false)
+                  | _ -> false)) ->
+      (* slabob bob-feed: a computed [&String] in string
+         position is deref coercion ([st(args.get(i)...?)]
+         against [&str], bob cli.rt); the value is the
+         address of the String pair home. *)
+      let (opnd, _ty) = lower_expr ctx env ~expected:None e in
+      let addr = operand_text opnd in
+      let p = fresh_reg ctx in
+      emit ctx ((p) ^ " = load " ^ (addr) ^ "+0 as ptr");
+      let l = fresh_reg ctx in
+      emit ctx ((l) ^ " = load " ^ (addr) ^ "+8 as u64");
+      Hashtbl.replace ctx.str_lens p l;
+      Hashtbl.replace ctx.str_durable p true;
+      (p, l)
   | Ident name ->
       (match List.assoc_opt name env with
        | Some (reg, ty, _pinned) ->
@@ -9322,7 +10197,16 @@ and string_operand ctx env (e : expr) : string * string =
       Hashtbl.replace ctx.str_durable p true;
       (p, l)
   | Deref inner -> string_operand ctx env inner
-  | If_expr _ | Match_expr _ | Unsafe_expr _ ->
+  | Ref inner | Ref_mut inner | Borrow inner
+    when (match static_ty ctx env inner with
+          | Some (Prim Sa_types.Ptr) -> true
+          | _ -> false) ->
+      (* slabob bob-feed: [&f.unit] as a [&str] branch tail
+         (bob lang.rt load) reads the field pair. *)
+      string_operand ctx env inner
+  | If_expr _ | Match_expr _ | Unsafe_expr _ | Try _ ->
+      (* slabob bob-feed: [known_unit(..)?] String payload
+         (bob lang.rt units) *)
       let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim Sa_types.Ptr)) e in
       if ty <> Prim Sa_types.Ptr then
         err e.espan "expected a string-valued if/match expression";
@@ -9454,6 +10338,7 @@ and array_elem_stride ctx span elem =
   | Ref_ty (Prim Sa_types.Ptr) -> 16 (* [&str] pair slot *)
   | Ref_ty _ -> 8 (* borrowed pointee pointer slot *)
   | Array_ty (inner, n) -> n * array_elem_stride ctx span inner
+  | Vec_ty _ -> 32
   | _ ->
       check_array_elem_ty span elem;
       err span "internal: array stride of a rejected element type"
@@ -9624,6 +10509,13 @@ and array_copy ctx span dst src elem n =
    [int; 5]] inference). *)
 and array_lit_elem ctx env ~expected (e : expr) elems =
   match expected with
+  | Some
+      ( Slice_ty elem | Ref_ty (Slice_ty elem)
+      | Mut_ref_ty (Slice_ty elem) )
+    when elems = [] && Sla_error.is_rattle_compat () ->
+      (* slabob bob-feed: [None => &[]] against [&[Value]]
+         (bob lang.rt items_or) *)
+      elem
   | Some (Array_ty (elem, m)) ->
       if m <> List.length elems then
         err e.espan
@@ -9632,6 +10524,10 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
       elem
   | _ ->
       (match elems with
+       | [] when Sla_error.is_rattle_compat () ->
+           (* [&[]] at an unpropagated expectation: neutral
+              [u8] element, length 0 (bob lang.rt items_or) *)
+           Prim Sa_types.U8
        | [] ->
            err e.espan
              "cannot infer the element type of an empty array literal \
@@ -9647,6 +10543,8 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
                 Prim Sa_types.Ptr
             | Some ((Struct_ty _ | Enum_ty _) as elem) -> elem
             | Some (Rc_ty _ as elem) -> elem
+            | Some (Vec_ty _ as elem)
+              when Sla_error.is_rattle_compat () -> elem
             | Some (Ref_ty _ as elem) -> elem
             | Some (Slice_ty _ as elem) ->
                 check_slice_elem ctx e.espan
@@ -9761,12 +10659,42 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
              lower_expr ctx env ~expected:(Some elem) el
            in
            let src = operand_text opnd in
-           if sty <> elem then
-             err el.espan
-               ("array element has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name elem)));
            let off = i * array_elem_stride ctx el.espan elem in
            let d = addr_of ctx home off in
-           copy_aggregate ctx el.espan d src elem;
+           if sty = elem then
+             copy_aggregate ctx el.espan d src elem
+           else if
+             prim_coercible_aggregate ctx el.espan sty elem
+           then begin
+             match (sty, elem) with
+             | Array_ty (Prim st, sn), Array_ty (Prim dt, dn)
+               when sn = dn ->
+                 let sstride =
+                   array_elem_stride ctx el.espan (Prim st)
+                 in
+                 let dstride =
+                   array_elem_stride ctx el.espan (Prim dt)
+                 in
+                 for k = 0 to sn - 1 do
+                   let v = fresh_reg ctx in
+                   emit ctx
+                     (Printf.sprintf "%s = load %s+%d as %s" v
+                        src (k * sstride) (prim_name st));
+                   let v =
+                     operand_text
+                       (convert ctx el.espan (Reg v) st dt)
+                   in
+                   emit ctx
+                     (Printf.sprintf "store %s+%d, %s as %s" d
+                        (k * dstride) v (prim_name dt))
+                 done
+             | _ ->
+                 err el.espan
+                   ("array element has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name elem)))
+           end
+           else
+             err el.espan
+               ("array element has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name elem)));
            if off <> 0 then emit ctx ("!" ^ (d))
        | Rc_ty (kind, _) ->
            let (opnd, ty) = lower_expr ctx env ~expected:(Some elem) el in
@@ -9842,7 +10770,9 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
                  let (opnd, ty) =
                    lower_expr ctx env ~expected:(Some elem) el
                  in
-                 if ty = elem || ty = inner then operand_text opnd
+                 if
+                   ty = elem || ty = inner || ty = Mut_ref_ty inner
+                 then operand_text opnd
                  else
                    err el.espan
                      (Printf.sprintf
@@ -9850,6 +10780,18 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
                         (ty_name ty) (ty_name elem))
            in
            store_elem ctx el.espan home elem i (Reg word)
+       | Vec_ty velem ->
+           let (src, selem) =
+             lower_vec_value ctx env ~expected:velem el
+           in
+           if selem <> velem then
+             err el.espan "array Vec element type mismatch";
+           let d = addr_of ctx home (i * 32) in
+           copy_bytes ctx d src 32;
+           if i <> 0 then emit ctx ("!" ^ d);
+           consume_place_expr ctx env el
+             "by the array literal element fill"
+             ~record_loop_ident:true
        | _ -> check_array_elem_ty el.espan elem)
     elems;
   (Reg home, Array_ty (elem, n))
@@ -9898,13 +10840,21 @@ and lower_array_repeat ctx env ~expected (e : expr) v n : operand * ty =
             | Rc_ty (k, e2) -> rc_drop_base ctx k base e2
             | _ -> ()));
       (Reg home, Array_ty (elem, n))
-  | Some ((Struct_ty _ | Enum_ty _ | Array_ty _) as elem) ->
-      (match expected with
-       | Some (Array_ty (eelem, m)) ->
-           if eelem <> elem || m <> n then
-             err e.espan
-               ("array repeat has type " ^ ((ty_name (Array_ty (elem, n)))) ^ ", expected " ^ ((ty_name (Array_ty (eelem, m)))))
-       | _ -> ());
+  | Some ((Struct_ty _ | Enum_ty _ | Array_ty _) as elem0) ->
+      let elem =
+        match expected with
+        | Some (Array_ty (eelem, m)) ->
+            if m <> n then
+              err e.espan
+                ("array repeat has type " ^ ((ty_name (Array_ty (elem0, n)))) ^ ", expected " ^ ((ty_name (Array_ty (eelem, m)))));
+            if eelem = elem0 then elem0
+            else if prim_coercible_aggregate ctx e.espan elem0 eelem
+            then eelem
+            else
+              err e.espan
+                ("array repeat has type " ^ ((ty_name (Array_ty (elem0, n)))) ^ ", expected " ^ ((ty_name (Array_ty (eelem, m)))))
+        | _ -> elem0
+      in
       let (src, sty) =
         match elem with
         | Array_ty _ ->
@@ -9912,9 +10862,9 @@ and lower_array_repeat ctx env ~expected (e : expr) v n : operand * ty =
               lower_expr ctx env ~expected:(Some elem) v
             in
             (operand_text opnd, ty)
-        | _ -> aggregate_home ctx env v
+        | _ -> aggregate_home ~expected:elem ctx env v
       in
-      if sty <> elem then
+      if sty <> elem && not (prim_coercible_aggregate ctx v.espan sty elem) then
         err v.espan
           ("array element has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name elem)));
       let home = array_home ctx e.espan elem n in
@@ -10044,6 +10994,19 @@ and lower_array_value ctx env (e : expr) : string * ty * int =
                  literals, array-valued if/match expressions \
                  and array-returning calls can be indexed or \
                  passed as arrays in sla unit 11")
+      | Some (Struct_ty sname)
+      | Some (Ref_ty (Struct_ty sname))
+      | Some (Mut_ref_ty (Struct_ty sname))
+        when Sla_error.is_rattle_compat ()
+             && String.starts_with ~prefix:"__SlaArr" sname ->
+          let sl = struct_layout ctx e.espan sname in
+          let elem =
+            match sl.sl_fields with
+            | (_, fty, _) :: _ -> fty
+            | [] -> Prim Sa_types.I64
+          in
+          let (home, _) = aggregate_home ctx env inner in
+          (home, elem, List.length sl.sl_fields)
       | _ ->
           err e.espan
             "only array variables, array fields, array \
@@ -10070,6 +11033,16 @@ and lower_array_value ctx env (e : expr) : string * ty * int =
        | Some (reg, ty, _pinned) ->
            (match ty with
             | Array_ty (elem, n) -> (reg, elem, n)
+            | Struct_ty sname
+              when Sla_error.is_rattle_compat ()
+                   && String.starts_with ~prefix:"__SlaArr" sname ->
+                let sl = struct_layout ctx e.espan sname in
+                let elem =
+                  match sl.sl_fields with
+                  | (_, fty, _) :: _ -> fty
+                  | [] -> Prim Sa_types.I64
+                in
+                (reg, elem, List.length sl.sl_fields)
             | _ ->
                 err e.espan
                   ("'" ^ (name) ^ "' has type " ^ ((ty_name ty)) ^ ", not an array")))
@@ -10121,6 +11094,39 @@ and lower_array_value ctx env (e : expr) : string * ty * int =
           (operand_text opnd, elem, n)
       | _ ->
           err e.espan "nested arrays are not in the sla unit 7 subset")
+  | _ when Sla_error.is_rattle_compat () -> (
+      (* [at[axis]] where [at] static type is a mis-inferred
+         borrow-of-slice but the lowered value is an array home *)
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      match ty with
+      | Array_ty (elem, n) -> (operand_text opnd, elem, n)
+      | Struct_ty sname
+        when String.starts_with ~prefix:"__SlaArr" sname ->
+          let sl = struct_layout ctx e.espan sname in
+          let elem =
+            match sl.sl_fields with
+            | (_, fty, _) :: _ -> fty
+            | [] -> Prim Sa_types.I64
+          in
+          (operand_text opnd, elem, List.length sl.sl_fields)
+      | Ref_ty (Array_ty (elem, n))
+      | Mut_ref_ty (Array_ty (elem, n)) ->
+          (operand_text opnd, elem, n)
+      | Ref_ty (Ref_ty (Slice_ty (Struct_ty sname)))
+        when simd_lane_ty sname <> None -> (
+          match simd_lane_ty sname with
+          | Some (elem, lanes) ->
+              (operand_text opnd, Prim elem, lanes)
+          | None -> assert false)
+      | _ ->
+          err e.espan
+            (Printf.sprintf
+               "only array variables can be indexed in sla \
+                unit 11 [static=%s lowered=%s]"
+               (match static_ty ctx env e with
+                | Some t -> ty_name t
+                | None -> "none")
+               (ty_name ty)))
   | _ ->
       err e.espan
         "only array variables, array fields, array literals, \
@@ -10167,9 +11173,13 @@ and array_elem_home ctx env (e : expr) : string * ty =
   | Index (target, idx) ->
       let (home, elem, n) = lower_array_value ctx env target in
       (match elem with
-       | Struct_ty _ | Enum_ty _ | Array_ty _ -> ()
+       | Struct_ty _ | Enum_ty _ | Array_ty _ | Vec_ty _ -> ()
        | _ -> err e.espan "internal: array element home of a non-aggregate element");
-      let size = aggregate_size ctx e.espan elem in
+      let size =
+        match elem with
+        | Vec_ty _ -> 32
+        | _ -> aggregate_size ctx e.espan elem
+      in
       let result = aggregate_alloc ctx size in
       let rec zero_go off =
         if off + 8 <= size then begin
@@ -10182,7 +11192,9 @@ and array_elem_home ctx env (e : expr) : string * ty =
       in
       zero_go 0;
       let (ptr, l_miss) = index_addr ctx env e home elem n idx in
-      copy_aggregate ctx e.espan result ptr elem;
+      (match elem with
+       | Vec_ty _ -> copy_bytes ctx result ptr 32
+       | _ -> copy_aggregate ctx e.espan result ptr elem);
       let l_end = fresh_label ctx "AIDX_END" in
       emit_terminator ctx ("jmp " ^ (l_end));
       emit_label ctx l_miss;
@@ -10241,6 +11253,29 @@ and lower_index_read_rest ctx env (e : expr) target idx : operand * ty =
       (* slabob r8c-b: index through the handle payload *)
       lower_index_read_rest ctx env e
         { target with edesc = Deref target } idx
+  | Some (Prim Sa_types.Ptr)
+    when Sla_error.is_rattle_compat () ->
+      (* [header[i]] on a byte-string literal binding
+         (bob export.rt): byte load at ptr+idx. *)
+      let (ptr, _len) = string_operand ctx env target in
+      let (oix, tix) =
+        lower_expr ctx env ~expected:(Some (Prim Sa_types.I64)) idx
+      in
+      let ix =
+        match tix with
+        | Prim t ->
+            ensure_reg ctx (convert ctx idx.espan oix t Sa_types.I64)
+              Sa_types.I64
+        | _ -> ensure_reg ctx oix Sa_types.I64
+      in
+      let addr = fresh_reg ctx in
+      (* slabob bob-feed: [b"0123..".at(i)] base is [&SLA_STR_n];
+         SA ptr_add needs a register base. *)
+      let base = ptr_slot_copy ctx ptr in
+      emit ctx (addr ^ " = ptr_add " ^ base ^ ", " ^ operand_text ix);
+      let r = fresh_reg ctx in
+      emit ctx (r ^ " = load " ^ addr ^ "+0 as u8");
+      (Reg r, Prim Sa_types.U8)
   | Some (Vec_ty elem) -> lower_vec_index_read ctx env e target idx elem
   | Some (Iter_ty elem) ->
       lower_iter_index_read ctx env e target idx elem
@@ -10250,28 +11285,78 @@ and lower_index_read_rest ctx env (e : expr) target idx : operand * ty =
       lower_vec_index_read ctx env e target idx elem
   | Some (Slice_ty elem) ->
       lower_slice_index_read ctx env e target idx elem
-  | Some (Struct_ty _) | Some (Ref_ty (Struct_ty _))
-  | Some (Mut_ref_ty (Struct_ty _)) ->
+  | Some (Ref_ty (Slice_ty elem) | Mut_ref_ty (Slice_ty elem)) ->
+      lower_slice_index_read ctx env e target idx elem
+  | Some (Struct_ty sname) | Some (Ref_ty (Struct_ty sname))
+  | Some (Mut_ref_ty (Struct_ty sname)) ->
       (* slabob P0-B: tuple-struct [.0] read is the positional
          field read; a non-literal or out-of-range index is
          loud here (the field lookup rejects unknown names). *)
       (match idx.edesc with
        | Int_lit (lexeme, _) ->
            lower_field_read ctx env e target lexeme
+       | _
+         when Sla_error.is_rattle_compat ()
+              && (String.starts_with ~prefix:"__SlaArr" sname
+                  || String.starts_with ~prefix:"__SlaTuple" sname) ->
+           (* [s[i]] with [s: &mut [u32; 4]] in container
+              struct spelling (bob csg.rt drop_flat);
+              [sums[j]] tuple-of-tuples (bob render.rt) *)
+           let sl = struct_layout ctx e.espan sname in
+           let elem =
+             match sl.sl_fields with
+             | (_, fty, _) :: _ -> fty
+             | [] -> Prim Sa_types.I64
+           in
+           let (home, _) = aggregate_home ctx env target in
+           let result = fresh_reg ctx in
+           (match elem with
+            | Prim t ->
+                emit ctx
+                  (result ^ " = " ^ zero_text t ^ " as "
+                   ^ prim_name t)
+            | _ -> emit ctx (result ^ " = 0 as ptr"));
+           let (ptr, l_miss) =
+             index_addr ctx env e home elem
+               (List.length sl.sl_fields) idx
+           in
+           (match elem with
+            | Prim t ->
+                let v = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as %s" v ptr
+                     (prim_name t));
+                emit ctx (result ^ " = " ^ v)
+            | Struct_ty _ | Enum_ty _ | Array_ty _ | Vec_ty _ ->
+                emit ctx (result ^ " = " ^ ptr)
+            | _ ->
+                let v = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as ptr" v ptr);
+                emit ctx (result ^ " = " ^ v));
+           let l_end = fresh_label ctx "IDX_END" in
+           emit_terminator ctx ("jmp " ^ l_end);
+           emit_label ctx l_miss;
+           emit_label ctx l_end;
+           (Reg result, elem)
        | _ ->
            err e.espan
-             "indexing a struct value is not in the sla subset \
-              (tuple-struct fields are read as .0, .1, ... with \
-              a literal index)")
+             (Printf.sprintf
+                "indexing a struct value '%s' is not in the sla subset \
+                 (tuple-struct fields are read as .0, .1, ... with \
+                 a literal index)" sname))
   | Some (Map_ty _) | Some (Set_ty _) ->
       err e.espan
         "indexing a map or set is not in the sla unit 10 \
          subset (use m.get(k).copied().unwrap_or_default() or \
          .unwrap_or(v))"
-  | Some (Array_ty ((Struct_ty _ | Enum_ty _ | Array_ty _) as elem, _)) ->
+  | Some (Array_ty ((Struct_ty _ | Enum_ty _ | Array_ty _ | Vec_ty _) as elem, _)) ->
       let (ptr, _elem) = array_elem_home ctx env e in
       (Reg ptr, elem)
-  | Some (Array_ty (Rc_ty _ as elem, n)) ->
+  | Some
+      (Array_ty
+         (((Rc_ty _ | Ref_ty _ | Mut_ref_ty _ | Box_ty _
+           | Refcell_ty _) as elem), n)) ->
       let (home, _selem, _n) = lower_array_value ctx env target in
       let result = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = 0 as ptr" result);
@@ -10447,12 +11532,36 @@ and flush_packed_mut_views ctx =
     ctx.packed_mut_views
 
 and slice_pair_load ctx home =
-  let p = fresh_reg ctx in
-  emit ctx ((p) ^ " = load " ^ (home) ^ "+0 as ptr");
-  let l = fresh_reg ctx in
-  emit ctx ((l) ^ " = load " ^ (home) ^ "+8 as u64");
-  Hashtbl.replace ctx.str_lens p l;
-  (p, l)
+  (* slabob bob-feed: a const [&str] viewed as [&[u8]]
+     ([FONT_CHARS.as_bytes()] bob mesh.rt) lowers to the
+     [&SLA_STR_n] bytes pointer itself, not a pair home;
+     its length is registered, and [load &SLA_STR_n+0] is
+     invalid SA. *)
+  if
+    String.length home > 9
+    && String.sub home 0 9 = "&SLA_STR_"
+  then
+    match str_len_opt ctx home with
+    | Some l ->
+        let p = fresh_reg ctx in
+        emit ctx ((p) ^ " = " ^ (home));
+        Hashtbl.replace ctx.str_lens p l;
+        (p, l)
+    | None ->
+        let p = fresh_reg ctx in
+        emit ctx ((p) ^ " = load " ^ (home) ^ "+0 as ptr");
+        let l = fresh_reg ctx in
+        emit ctx ((l) ^ " = load " ^ (home) ^ "+8 as u64");
+        Hashtbl.replace ctx.str_lens p l;
+        (p, l)
+  else begin
+    let p = fresh_reg ctx in
+    emit ctx ((p) ^ " = load " ^ (home) ^ "+0 as ptr");
+    let l = fresh_reg ctx in
+    emit ctx ((l) ^ " = load " ^ (home) ^ "+8 as u64");
+    Hashtbl.replace ctx.str_lens p l;
+    (p, l)
+  end
 
 (* Resolve a slice-typed expression to (ptr text, len text,
    element type).  Strings coerce to [&[u8]], arrays and Vecs
@@ -10527,6 +11636,8 @@ and vec_slice_pair ctx home elem : string * string * ty =
          [packed_mut_views]).  Readonly views keep the
          plain copy: flushing one would revert a direct
          receiver write made while it is in scope. *)
+      if not mut_view then
+        ctx.packed_slice_copies <- dst :: ctx.packed_slice_copies;
       if mut_view then
         (match ctx.packed_slots with
          | slot :: _ ->
@@ -10611,6 +11722,15 @@ and slice_pair ctx env (e : expr) : string * string * ty =
        | Ref_ty (Array_ty (elem, n)) | Mut_ref_ty (Array_ty (elem, n)) ->
            check_slice_elem ctx e.espan elem;
            (reg, string_of_int n, elem)
+       | (Box_ty (Vec_ty elem) | Refcell_ty (Vec_ty elem))
+         when Sla_error.is_rattle_compat () ->
+           check_slice_elem ctx e.espan elem;
+           vec_slice_pair ctx reg elem
+       | Rc_ty (_, Vec_ty elem) when Sla_error.is_rattle_compat () ->
+           check_slice_elem ctx e.espan elem;
+           let home = fresh_reg ctx in
+           emit ctx (home ^ " = ptr_add " ^ reg ^ ", 16");
+           vec_slice_pair ctx home elem
        | _ ->
            err e.espan
              ("expected a slice value, but '" ^ (name) ^ "' has type " ^ ((ty_name ty))))
@@ -10618,6 +11738,20 @@ and slice_pair ctx env (e : expr) : string * string * ty =
       let (p, l) = string_operand ctx env e in
       (p, l, Prim Sa_types.U8)
   | Call (("__slice_view" | "VEC_AS_SLICE"), args) -> slice_view_pair ctx env e args None
+  | Call ("__sla_slice_from_ref", [ a ]) -> (
+      match static_ty ctx env a with
+      | Some (Ref_ty elem | Mut_ref_ty elem) | Some elem ->
+          let (opnd, _ty) =
+            lower_expr ctx env ~expected:(Some (Ref_ty elem)) a
+          in
+          let ptr = operand_text opnd in
+          Hashtbl.replace ctx.str_lens ptr "1";
+          Hashtbl.replace ctx.str_durable ptr false;
+          (ptr, "1", elem)
+      | _ ->
+          err e.espan
+            "slice::from_ref needs a reference argument in the \
+             slabob subset")
   | Call ("__derive_empty_slice", []) ->
       (* The [@derive(Default)] empty slice (unit 21 S4d): a
          null (ptr, 0) pair; the element type comes from the
@@ -10630,6 +11764,10 @@ and slice_pair ctx env (e : expr) : string * string * ty =
       (p, "0", Prim Sa_types.U8)
   | Field _ -> (
       match static_ty ctx env e with
+      | Some (Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem)) ->
+          check_slice_elem ctx e.espan elem;
+          let (home, _e) = lower_vec_value ctx env e in
+          vec_slice_pair ctx home elem
       | Some (Vec_ty elem) ->
           (* VEC_AS_SLICE(chunk.data): a Vec field views like a
              Vec binding (the generic branch below). *)
@@ -10651,6 +11789,24 @@ and slice_pair ctx env (e : expr) : string * string * ty =
            | Some l -> (text, l, elem)
            | None ->
                err e.espan "slice field lost its length in sla unit 21")
+      | Some
+          ( Ref_ty (Slice_ty elem) | Mut_ref_ty (Slice_ty elem)
+          | Ref_ty (Ref_ty (Slice_ty elem))
+          | Ref_ty (Mut_ref_ty (Slice_ty elem))
+          | Mut_ref_ty (Ref_ty (Slice_ty elem)) )
+        when Sla_error.is_rattle_compat () ->
+          (* slabob bob-feed: stored [&mut [Bin]] field reborrowed
+             [&mut *job.0] (bob render.rt split jobs); the borrow
+             word points at the slice pair home. *)
+          check_slice_elem ctx e.espan elem;
+          let (opnd, _ty) =
+            lower_expr ctx env
+              ~expected:(Some (Ref_ty (Slice_ty elem))) e
+          in
+          let text = operand_text opnd in
+          let (ptr, len) = slice_pair_load ctx text in
+          Hashtbl.replace ctx.str_durable ptr true;
+          (ptr, len, elem)
       | _ ->
           let (opnd, ty) = lower_expr ctx env ~expected:None e in
           (match ty with
@@ -10665,6 +11821,13 @@ and slice_pair ctx env (e : expr) : string * string * ty =
                err e.espan
                  ("expected a slice value, got " ^ ((ty_name ty)))))
   | Call ("__str_slice", args) -> str_slice_pair ctx env e args
+  | Array_lit [] when Sla_error.is_rattle_compat () ->
+      (* [&[]] empty slice (bob lang.rt items_or) *)
+      let p = fresh_reg ctx in
+      emit ctx ((p) ^ " = 0 as ptr");
+      Hashtbl.replace ctx.str_lens p "0";
+      Hashtbl.replace ctx.str_durable p true;
+      (p, "0", Prim Sa_types.U8)
   | Deref inner -> slice_pair ctx env inner
   | Ref inner | Ref_mut inner -> slice_pair ctx env inner
   | Array_lit (_ :: _) ->
@@ -10697,6 +11860,33 @@ and slice_pair ctx env (e : expr) : string * string * ty =
            check_slice_elem ctx e.espan elem;
            let (home, _e) = lower_vec_value ctx env e in
            vec_slice_pair ctx home elem
+       | Some (Slice_ty elem)
+       | Some (Ref_ty (Slice_ty elem))
+       | Some (Mut_ref_ty (Slice_ty elem))
+         when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: match returning [&[Value]]
+              (bob lang.rt items_or) *)
+           let (opnd, _ty) =
+             lower_expr ctx env
+               ~expected:(Some (Ref_ty (Slice_ty elem))) e
+           in
+           let text = operand_text opnd in
+           (* A method-call slice ([lens.span(0, nl)] bob
+              uv.rt) already lowers to the data pointer with
+              its length registered; loading a pair from it
+              again reads the first elements as (ptr, len)
+              and the repack alloc explodes.  Only a pair
+              home (no registered length) needs the load. *)
+           (match str_len_opt ctx text with
+            | Some len ->
+                let ptr = ptr_slot_copy ctx text in
+                Hashtbl.replace ctx.str_lens ptr len;
+                Hashtbl.replace ctx.str_durable ptr true;
+                (ptr, len, elem)
+            | None ->
+                let (ptr, len) = slice_pair_load ctx text in
+                Hashtbl.replace ctx.str_durable ptr true;
+                (ptr, len, elem))
        | _ ->
            let (opnd, ty) = lower_expr ctx env ~expected:None e in
            (match ty with
@@ -10819,6 +12009,13 @@ and str_slice_pair ctx env (e : expr) args : string * string * ty =
         | Some (Ref_ty (Array_ty (_, _)))
         | Some (Mut_ref_ty (Array_ty (_, _))) ->
             slice_pair ctx env base
+        | Some (Box_ty (Vec_ty _) | Rc_ty (_, Vec_ty _)
+               | Refcell_ty (Vec_ty _))
+          when Sla_error.is_rattle_compat () ->
+            (* slabob bob-feed: [ends.as_slice()] on
+               [Box<Vec<Value>>] (bob lang.rt index slice). *)
+            slice_pair ctx env
+              { edesc = Deref base; espan = base.espan }
         | Some (Struct_ty _ as ty) when is_str_view_ty ctx base.espan ty ->
             let (home, _ty) = aggregate_home ctx env base in
             let p = fresh_reg ctx in
@@ -11216,8 +12413,22 @@ and lower_slice_return ctx env (e : expr) elem =
    run on the hit path right after the call, then each miss
    label panics 87 (the index-assign write code). *)
 and drain_pending ctx =
-  let wbs = List.rev ctx.pending_writebacks in
-  ctx.pending_writebacks <- [];
+  let floor =
+    match ctx.pending_writeback_floors with
+    | f :: rest ->
+        ctx.pending_writeback_floors <- rest;
+        f
+    | [] -> 0
+  in
+  let added = List.length ctx.pending_writebacks - floor in
+  let rec take n acc = function
+    | [] -> (List.rev acc, [])
+    | rest when n = 0 -> (List.rev acc, rest)
+    | x :: xs -> take (n - 1) (x :: acc) xs
+  in
+  let (wbs_rev, rest) = take added [] ctx.pending_writebacks in
+  let wbs = List.rev wbs_rev in
+  ctx.pending_writebacks <- rest;
   List.iter (fun f -> f ()) wbs;
   (* A [&mut [T]] / [&mut [T; N]] callee may have written
      through a packed mutable view's copy; land it in the
@@ -11248,6 +12459,33 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
    | Some place -> check_place_read ctx inner.espan place
    | None -> ());
   match inner.edesc with
+  | Ident name
+    when p.pty = Prim Sa_types.Ptr
+         && List.assoc_opt name env = None
+         && Hashtbl.mem ctx.const_values name ->
+      (* slabob bob-feed: [&WRITES] against an
+         [impl Piece for &String] self -- the const string
+         pair materialises in a caller slot. *)
+      let (ptr, len) = string_operand ctx env inner in
+      let slot = fresh_reg ctx in
+      emit ctx (slot ^ " = stack_alloc 16");
+      emit ctx ("store " ^ slot ^ "+0, " ^ ptr ^ " as ptr");
+      emit ctx ("store " ^ slot ^ "+8, " ^ len ^ " as u64");
+      slot
+  | Ident name
+    when List.assoc_opt name env = None
+         && Hashtbl.mem ctx.const_values name ->
+      (* slabob bob-feed: [&AXES] against [&[V3; 3]] (bob
+         lang.rt fur) *)
+      let cv = Hashtbl.find ctx.const_values name in
+      if cv.cv_ty <> p.pty && not (arr_ty_compat ctx cv.cv_ty p.pty)
+      then
+        err inner.espan
+          ("argument for '" ^ (p.pname) ^ "' has type &"
+           ^ ((ty_name cv.cv_ty)) ^ ", expected &"
+           ^ ((ty_name p.pty)));
+      let (opnd, _ty) = const_operand ctx inner.espan name cv in
+      operand_text opnd
   | Ident name ->
       let (reg, ty, _pinned) = lookup_env inner.espan env name in
       if ty <> p.pty then
@@ -11279,11 +12517,40 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
                end else reg
              in
              addr_of ctx base 16
+         | (Ref_ty _ | Mut_ref_ty _), _
+           when Sla_error.is_rattle_compat ()
+                && (let rec strip = function
+                      | Rc_ty (_, t) | Box_ty t | Refcell_ty t
+                      | Ref_ty t | Mut_ref_ty t -> strip t
+                      | t -> t
+                    in
+                    strip ty = p.pty) ->
+             (* slabob bob-feed: [boolean(x, y)] with
+                [x: &mut Arc<Box<Mesh>>] against [&Mesh]
+                (bob lang.rt binop) *)
+             let rec go addr = function
+               | Ref_ty t | Mut_ref_ty t -> go addr t
+               | Rc_ty (_, t) ->
+                   let base = fresh_reg ctx in
+                   emit ctx
+                     (Printf.sprintf "%s = load %s+0 as ptr" base
+                        addr);
+                   go (addr_of ctx base 16) t
+               | Box_ty t | Refcell_ty t ->
+                   let home = fresh_reg ctx in
+                   emit ctx
+                     (Printf.sprintf "%s = load %s+0 as ptr" home
+                        addr);
+                   go home t
+               | _ -> addr
+             in
+             go reg ty
          | Prim pf, Prim pt
            when is_integer_ty pf && is_integer_ty pt
-                && is_signed_ty pf = is_signed_ty pt
-                && elem_stride pt > elem_stride pf
-                && Hashtbl.mem ctx.lit_slots reg ->
+                && ((is_signed_ty pf = is_signed_ty pt
+                     && elem_stride pt > elem_stride pf
+                     && Hashtbl.mem ctx.lit_slots reg)
+                    || Sla_error.is_rattle_compat ()) ->
              (* Literal slot widening (unit 21 S3b L4): an
                 unannotated integer-literal binding took the
                 i32 default, but the referee infers the slot
@@ -11350,6 +12617,14 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
                     emit ctx ((reg) ^ " = " ^ (v)))
                :: ctx.pending_writebacks;
              slot
+         | _, Prim (Sa_types.Void | Sa_types.I1)
+           when Sla_error.is_rattle_compat () ->
+             Sla_error.warn inner.espan
+               "ref argument against an unresolved generic \
+                void parameter in the slabob subset \
+                (downgrade: address passed, callee body is \
+                the void instantiation; proof omitted)";
+             reg
          | _ ->
              err inner.espan
                ("argument for '" ^ (p.pname) ^ "' has type &" ^ ((ty_name ty)) ^ ", expected &" ^ ((ty_name p.pty))))
@@ -11415,7 +12690,10 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
                            emit ctx ((reg) ^ " = " ^ (r)))
                   :: ctx.pending_writebacks;
                 slot
-            | Raw_ptr | Box_ty _ | Refcell_ty _ ->
+            | Raw_ptr | Box_ty _ | Refcell_ty _ | Rc_ty _ ->
+                (* slabob bob-feed: [&mut Rc<Vec<Stmt>>] into
+                   [empty<T>] -- the handle word travels in a
+                   slot like [Box]. *)
                 let slot = fresh_reg ctx in
                 emit ctx ((slot) ^ " = stack_alloc 8");
                 emit ctx
@@ -11465,13 +12743,49 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
       else
         (match (fty, p.pty) with
          | (Box_ty elem | Refcell_ty elem), _
-           when elem = p.pty ->
+           when elem = p.pty -> (
              (* slabob r9r: [&*box] shadowed binding -- addr
                 already is the payload home; only the
-                recorded pointee type lagged. *)
-             addr
+                recorded pointee type lagged.  But [&*f]
+                with [f: &Box<T>] (iter binder over
+                [Vec<Box<dyn Fn>>]) resolves to the slot
+                holding the box base, so load it. *)
+             match inner.edesc with
+             | Deref { edesc = Deref { edesc = Ident _; _ }; _ } ->
+                 let r = fresh_reg ctx in
+                 emit ctx
+                   (Printf.sprintf "%s = load %s+0 as ptr" r addr);
+                 r
+             | _ -> addr)
          | Rc_ty (_, elem), _ when elem = p.pty ->
              addr_of ctx addr 16
+         | _, _
+           when Sla_error.is_rattle_compat ()
+                && (let rec strip = function
+                      | Rc_ty (_, t) | Box_ty t | Refcell_ty t
+                      | Ref_ty t | Mut_ref_ty t -> strip t
+                      | t -> t
+                    in
+                    strip fty = p.pty) ->
+             (* slabob bob-feed: [boolean(x, y)] deref form
+                [x: &mut Arc<Box<Mesh>>] against [&Mesh] *)
+             let rec go addr = function
+               | Ref_ty t | Mut_ref_ty t -> go addr t
+               | Rc_ty (_, t) ->
+                   let base = fresh_reg ctx in
+                   emit ctx
+                     (Printf.sprintf "%s = load %s+0 as ptr" base
+                        addr);
+                   go (addr_of ctx base 16) t
+               | Box_ty t | Refcell_ty t ->
+                   let home = fresh_reg ctx in
+                   emit ctx
+                     (Printf.sprintf "%s = load %s+0 as ptr" home
+                        addr);
+                   go home t
+               | _ -> addr
+             in
+             go addr fty
          | Prim pf, Prim pt
            when is_integer_ty pf && is_integer_ty pt ->
              (* Integer pointee width mismatch through a
@@ -11507,15 +12821,59 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
          | _ ->
              err inner.espan
                ("argument for '" ^ (p.pname) ^ "' has type &" ^ ((ty_name fty)) ^ ", expected &" ^ ((ty_name p.pty))))
-  | _ when Sla_error.is_rattle_compat () ->
+  | _ when Sla_error.is_rattle_compat () -> (
       (* slabob r9r: [&temporary] argument -- materialise
-         through [ref_value_addr]. *)
-      let (addr, fty) = ref_value_addr ctx env inner in
-      if not (arr_ty_compat ctx fty p.pty) then
-        err inner.espan
-          ("argument for '" ^ p.pname ^ "' has type &"
-           ^ ty_name fty ^ ", expected &" ^ ty_name p.pty);
-      addr
+         through [ref_value_addr].  slabob bob-feed:
+         [&mut Vec::new()] against [&mut Vec<T>] takes the
+         element type from the parameter. *)
+      match p.pty with
+      | Vec_ty elem ->
+          let (home, selem) =
+            lower_vec_value ctx env ~expected:elem inner
+          in
+          if Vec_ty selem <> p.pty then
+            err inner.espan
+              ("argument for '" ^ p.pname ^ "' has type &"
+               ^ ty_name (Vec_ty selem) ^ ", expected &"
+               ^ ty_name p.pty);
+          home
+      | Array_ty _ ->
+          (* slabob bob-feed: [&mut [0; 16]] against
+             [&mut [u8; 16]] (bob lang.rt Word::on) takes
+             the element type from the parameter. *)
+          let (opnd, ty) =
+            lower_expr ctx env ~expected:(Some p.pty) inner
+          in
+          if ty <> p.pty then
+            err inner.espan
+              ("argument for '" ^ p.pname ^ "' has type &"
+               ^ ty_name ty ^ ", expected &" ^ ty_name p.pty);
+          operand_text opnd
+      | Struct_ty _ | Enum_ty _ ->
+          let (home, sty) =
+            aggregate_home ~expected:p.pty ctx env inner
+          in
+          if
+            sty <> p.pty
+            && sty <> Ref_ty p.pty
+            && sty <> Mut_ref_ty p.pty
+            && not
+                 (match (sty, p.pty) with
+                  | Struct_ty a, Enum_ty b | Enum_ty a, Struct_ty b ->
+                      a = b
+                  | _ -> false)
+          then
+            err inner.espan
+              ("argument for '" ^ p.pname ^ "' has type &"
+               ^ ty_name sty ^ ", expected &" ^ ty_name p.pty);
+          home
+      | _ ->
+          let (addr, fty) = ref_value_addr ctx env inner in
+          if not (arr_ty_compat ctx fty p.pty) then
+            err inner.espan
+              ("argument for '" ^ p.pname ^ "' has type &"
+               ^ ty_name fty ^ ", expected &" ^ ty_name p.pty);
+          addr)
   | _ ->
       err inner.espan
         "ref argument must be a place (a variable, field path, \
@@ -12257,6 +13615,12 @@ and packed_iter_make ctx span src len_text elem src_stride =
        emit ctx
          ("store " ^ (daddr) ^ "+0, " ^ (operand_text v)
           ^ " as " ^ (prim_name store_ty))
+   | Box_ty _ | Rc_ty _ | Ref_ty _ | Mut_ref_ty _ | Raw_ptr ->
+       let ev = fresh_reg ctx in
+       emit ctx
+         ((ev) ^ " = load " ^ (saddr) ^ "+0 as ptr");
+       emit ctx
+         ("store " ^ (daddr) ^ "+0, " ^ (ev) ^ " as ptr")
    | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
        let words = max 1 (dst_stride / 8) in
        for w = 0 to words - 1 do
@@ -12604,7 +13968,11 @@ and iter_walk ctx (e : expr) src elem body_fn =
    fresh [Option] home (tag 0 = [None] until a match). *)
 and iter_find ctx env (e : expr) src elem c : operand * ty =
   let stride = vec_elem_stride ctx e.espan elem in
-  let rname = opt_enum_name elem in
+  let rname =
+    if Sla_error.is_rattle_compat () then
+      opt_enum_name (match elem with Ref_ty _ | Mut_ref_ty _ -> elem | _ -> Ref_ty elem)
+    else opt_enum_name elem
+  in
   let rel = enum_layout ctx e.espan rname in
   let (_, some_disc, some_fields, _) =
     List.find (fun (n, _, _, _) -> n = "Some") rel.el_variants
@@ -12668,8 +14036,23 @@ and iter_find ctx env (e : expr) src elem c : operand * ty =
   emit_terminator ctx
     ("br " ^ ((operand_text popnd)) ^ " -> " ^ (l_found) ^ ", " ^ (l_next));
   emit_label ctx l_found;
-  store_value_at ctx env' e.espan result_home payload_off elem
-    { edesc = Ident pname; espan = e.espan };
+  if Sla_error.is_rattle_compat () then begin
+    let word =
+      match elem with
+      | Ref_ty _ | Mut_ref_ty _ ->
+          let w = fresh_reg ctx in
+          emit ctx
+            (Printf.sprintf "%s = load %s+0 as ptr" w addr);
+          w
+      | _ -> addr
+    in
+    emit ctx
+      (Printf.sprintf "store %s+%d, %s as ptr" result_home
+         payload_off word)
+  end
+  else
+    store_value_at ctx env' e.espan result_home payload_off elem
+      { edesc = Ident pname; espan = e.espan };
   emit ctx
     ("store " ^ (result_home) ^ "+0, " ^ Int64.to_string (some_disc) ^ " as i64");
   emit ctx ("!" ^ (addr));
@@ -12968,6 +14351,68 @@ and iter_filter ctx env (e : expr) src elem c : operand * ty =
   ctx.closure_depth <- ctx.closure_depth - 1;
   (Reg dst, Vec_ty elem)
 
+(* slabob bob-feed: take_while stops at first false. *)
+and iter_take_while ctx env (e : expr) src elem c : operand * ty =
+  vec_check_elem ctx e.espan elem;
+  let (params, body, denv) = iter_closure ctx env "take_while" c in
+  let (pname, bind_ty) =
+    match params with
+    | [ p ] ->
+        (p.cpname, iter_param_bind_ty e.espan "take_while" elem p.cpty)
+    | _ ->
+        err e.espan
+          "iterator take_while takes a one-parameter closure in sla \
+           unit 20"
+  in
+  if ctx.closure_depth >= 64 then
+    err e.espan
+      "closure expansion nested too deeply in sla unit 20 \
+       (inline expansion limit 64)";
+  ctx.closure_depth <- ctx.closure_depth + 1;
+  let dst = vec_home_alloc ctx in
+  let stopped = fresh_reg ctx in
+  emit ctx (stopped ^ " = stack_alloc 8");
+  emit ctx ("store " ^ stopped ^ "+0, 0 as i64");
+  iter_walk ctx e src elem (fun addr _i ->
+      let env' = iter_bind_elem ctx e addr bind_ty pname denv in
+      let l_body = fresh_label ctx "ITAKEW_BODY" in
+      let l_next0 = fresh_label ctx "ITAKEW_NEXT0" in
+      let sv = fresh_reg ctx in
+      emit ctx (sv ^ " = load " ^ stopped ^ "+0 as i64");
+      let live = fresh_reg ctx in
+      emit ctx (live ^ " = eq " ^ sv ^ ", 0");
+      emit_terminator ctx
+        ("br " ^ live ^ " -> " ^ l_body ^ ", " ^ l_next0);
+      emit_label ctx l_body;
+      let (popnd, pty) =
+        lower_expr ctx env' ~expected:(Some (Prim Sa_types.I1)) body
+      in
+      if pty <> Prim Sa_types.I1 then
+        err body.espan
+          (Printf.sprintf
+             "iterator take_while closure returns %s; it must return \
+              bool in sla unit 20"
+             (ty_name pty));
+      let l_push = fresh_label ctx "ITAKEW_PUSH" in
+      let l_stop = fresh_label ctx "ITAKEW_STOP" in
+      let l_next = fresh_label ctx "ITAKEW_NEXT" in
+      emit_terminator ctx
+        ("br " ^ (operand_text popnd) ^ " -> " ^ (l_push)
+         ^ ", " ^ (l_stop));
+      emit_label ctx l_push;
+      ignore
+        (vec_push ctx env' e dst elem
+           { edesc = Ident pname; espan = e.espan });
+      emit_terminator ctx ("jmp " ^ (l_next));
+      emit_label ctx l_stop;
+      emit ctx ("store " ^ stopped ^ "+0, 1 as i64");
+      emit_terminator ctx ("jmp " ^ (l_next));
+      emit_label ctx l_next;
+      emit_terminator ctx ("jmp " ^ (l_next0));
+      emit_label ctx l_next0);
+  ctx.closure_depth <- ctx.closure_depth - 1;
+  (Reg dst, Vec_ty elem)
+
 (* slabob r9b: pair struct name for enumerate/zip elements,
    the same generated name mono's [register_pair] uses. *)
 and iter_pair_ty a b =
@@ -13075,7 +14520,7 @@ and iter_any_all ctx env (e : expr) src elem mname c
    in iteration order of the first element the predicate
    accepts, as [Option<usize>]; [None] when no element
    matches.  Short-circuits like [find]. *)
-and iter_position ctx env (e : expr) src elem c : operand * ty =
+and iter_position ?(reverse = false) ctx env (e : expr) src elem c : operand * ty =
   let stride = vec_elem_stride ctx e.espan elem in
   let rname = opt_enum_name (Prim Sa_types.U64) in
   let rel = enum_layout ctx e.espan rname in
@@ -13149,7 +14594,9 @@ and iter_position ctx env (e : expr) src elem c : operand * ty =
     ("store " ^ (result_home) ^ "+0, "
      ^ Int64.to_string some_disc ^ " as i64");
   emit ctx ("!" ^ (addr));
-  emit_terminator ctx ("jmp " ^ (l_end));
+  (* [rposition] keeps scanning so the last match wins
+     (bob lang.rt del) *)
+  emit_terminator ctx ("jmp " ^ (if reverse then l_next else l_end));
   emit_label ctx l_next;
   emit ctx ("!" ^ (addr));
   emit ctx ((i) ^ " = add " ^ (i) ^ ", 1");
@@ -13883,13 +15330,32 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
   | Deref inner
     when (match static_ty ctx env inner with
           | Some (Box_ty (Vec_ty _)) | Some (Refcell_ty (Vec_ty _))
-          | Some (Rc_ty (_, Vec_ty _)) -> true
+          | Some (Rc_ty (_, Vec_ty _))
+          | Some (Ref_ty (Box_ty (Vec_ty _)))
+          | Some (Mut_ref_ty (Box_ty (Vec_ty _)))
+          | Some (Ref_ty (Refcell_ty (Vec_ty _)))
+          | Some (Mut_ref_ty (Refcell_ty (Vec_ty _)))
+          | Some (Ref_ty (Rc_ty (_, Vec_ty _)))
+          | Some (Mut_ref_ty (Rc_ty (_, Vec_ty _))) -> true
           | _ -> false) ->
       (* slabob r8c-b: [*box_vec] home is the payload home
-         inside the block (Rc: base+16). *)
+         inside the block (Rc: base+16); bob-feed
+         [&mut Box<Vec<Value>>] match binder [x.iter_mut()]
+         (bob lang.rt binop) *)
       let (addr, pointee) = deref_pointer ctx env inner in
       (match pointee with
        | Some (Vec_ty elem) -> (addr, elem)
+       | Some (Box_ty (Vec_ty elem))
+       | Some (Refcell_ty (Vec_ty elem)) ->
+           let home = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+0 as ptr" home addr);
+           (home, elem)
+       | Some (Rc_ty (_, Vec_ty elem)) ->
+           let base = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+0 as ptr" base addr);
+           (addr_of ctx base 16, elem)
        | _ -> err e.espan "internal: deref Vec home of a non-Vec payload")
   | Deref inner
     when (match static_ty ctx env inner with
@@ -14012,6 +15478,18 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
                 "field access on a value of type %s; only structs \
                  have fields in sla unit 7"
                 (ty_name bty)))
+  | Index (base, { edesc = Int_lit (lexeme, _); _ })
+    when Sla_error.is_rattle_compat ()
+         && (match static_ty ctx env base with
+             | Some (Struct_ty _ | Ref_ty (Struct_ty _) | Mut_ref_ty (Struct_ty _) | Box_ty (Struct_ty _) | Ref_ty (Box_ty (Struct_ty _)) | Mut_ref_ty (Box_ty (Struct_ty _)) | Rc_ty (_, Struct_ty _) | Refcell_ty (Struct_ty _)) -> true
+             | _ -> false)
+         && (match static_ty ctx env e with
+             | Some (Vec_ty _) -> true
+             | _ -> false) ->
+      (* slabob bob-feed: [t.1] Vec field in mono index
+         form (bob csg.rt [for t in &t.1]). *)
+      lower_vec_value ctx env ?expected
+        { e with edesc = Field (base, lexeme) }
   | Index _ ->
       (match static_ty ctx env e with
        | Some (Vec_ty elem) ->
@@ -14034,13 +15512,37 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
              "Vec::new() needs a Vec<T> type annotation at this \
               position in sla unit 8")
   | Call _ | Method_call _ | Assoc_call _ | If_expr _ | Match_expr _
-  | Unsafe_expr _ ->
+  | Unsafe_expr _ | Try _ ->
+      (* slabob bob-feed: [read_bytes(..)?] is a Vec value
+         (bob cli.rt read_script). *)
       let (opnd, ty) = lower_expr ctx env ~expected:None e in
       (match ty with
        | Vec_ty elem -> (operand_text opnd, elem)
+       | (Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem))
+         when Sla_error.is_rattle_compat () ->
+           (* [if runs { &mut along } else { &mut segs }
+              .put(..)] (bob csg.rt): the branch word is
+              the Vec home. *)
+           (operand_text opnd, elem)
        | _ ->
            err e.espan
              ("expected a Vec value, got " ^ ((ty_name ty))))
+  | (Deref _ | Ref _ | Ref_mut _)
+    when Sla_error.is_rattle_compat ()
+         && (match static_ty ctx env e with
+             | Some (Vec_ty _ | Ref_ty (Vec_ty _)
+                     | Mut_ref_ty (Vec_ty _)) -> true
+             | _ -> false) ->
+      (* [*m.faces.at_mut(fi)] as the inner Vec place
+         (bob csg.rt): the deref word is the Vec home. *)
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      (match ty with
+       | Vec_ty elem -> (operand_text opnd, elem)
+       | Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem) ->
+           (operand_text opnd, elem)
+       | _ ->
+           err e.espan
+             ("expected a Vec value, got " ^ ty_name ty))
   | _ ->
       err e.espan
         "expected a Vec value (a Vec variable, a nested Vec \
@@ -14151,6 +15653,39 @@ and iter_elem_home ctx env (e : expr) : string * ty =
 
 and vec_elem_home ctx env (e : expr) : string * ty =
   match e.edesc with
+  | Index
+      ( ({ edesc =
+             Index (base, { edesc = Int_lit (lexeme, _); _ });
+           _ } as target),
+        idx )
+    when Sla_error.is_rattle_compat ()
+         && (match static_ty ctx env base with
+             | Some (Struct_ty _ | Ref_ty (Struct_ty _) | Mut_ref_ty (Struct_ty _) | Box_ty (Struct_ty _) | Ref_ty (Box_ty (Struct_ty _)) | Mut_ref_ty (Box_ty (Struct_ty _)) | Rc_ty (_, Struct_ty _) | Refcell_ty (Struct_ty _)) -> true
+             | _ -> false)
+         && (match static_ty ctx env target with
+             | Some (Vec_ty _) -> true
+             | _ -> false) ->
+      (* slabob bob-feed: [t.1[0]] arrives as [t[1][0]]
+         (mono numeric-field index form, bob csg.rt
+         [for t in &t.1]); home through the field. *)
+      vec_elem_home ctx env
+        { e with
+          edesc =
+            Index
+              ( { target with edesc = Field (base, lexeme) },
+                idx ) }
+  | Index (target, _idx)
+    when (match static_ty ctx env target with
+          | Some (Array_ty (Vec_ty _, _)) -> true
+          | _ -> false) ->
+      (* [sides[0]] Vec element of a fixed array *)
+      let (ptr, _ty) = array_elem_home ctx env e in
+      let elem =
+        match static_ty ctx env e with
+        | Some (Vec_ty elem) -> elem
+        | _ -> Prim Sa_types.I64
+      in
+      (ptr, elem)
   | Index (target, idx) ->
       (match static_ty ctx env target with
        | Some
@@ -14496,11 +16031,20 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
             is_str_view_ty ctx arg.espan elem
             && is_string_like ctx env arg
           then (str_view_home ctx env arg, elem, true)
-          else aggregate_home_mv ctx env arg
+          else aggregate_home_mv ~expected:elem ctx env arg
         in
         if sty <> elem then
-          err arg.espan
-            ("push argument has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name elem)));
+          if prim_coercible_aggregate ctx arg.espan sty elem
+          then
+            Sla_error.warn arg.espan
+              (Printf.sprintf
+                 "push argument has type %s, expected %s in \
+                  the slabob subset (downgrade: same-layout \
+                  tuple/array spelling)"
+                 (ty_name sty) (ty_name elem))
+          else
+            err arg.espan
+              ("push argument has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name elem)));
         (* hark sla-size phase 2: the staging copy [tmp] (it
            guards against [src] aliasing the pushed Vec's own
            buffer across a grow) is dead after the store, so the
@@ -15092,7 +16636,31 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
 and vec_pop_option ctx (e : expr) home elem : operand * ty =
   let stride = vec_elem_stride ctx e.espan elem in
   let rname = opt_enum_name elem in
-  let rel = enum_layout ctx e.espan rname in
+  let rel =
+    match Hashtbl.find_opt ctx.enums rname with
+    | Some el -> el
+    | None ->
+        (* slabob bob-feed: a discarded [pop()] statement
+           never registered its Option instantiation in mono
+           (bob lang.rt [self.done.pop()]); synthesise the
+           layout from the element type. *)
+        let payload_size =
+          match elem with
+          | Struct_ty _ | Enum_ty _ | Array_ty _ ->
+              aggregate_size ctx e.espan elem
+          | Vec_ty _ | Map_ty _ | Set_ty _ -> 32
+          | Prim Sa_types.Ptr | Slice_ty _ -> 16
+          | _ -> 8
+        in
+        let el =
+          { el_variants =
+              [ ("None", 0L, [], false);
+                ("Some", 1L, [ ("0", elem, 8) ], true) ];
+            el_size = 8 + align_up payload_size 8 }
+        in
+        Hashtbl.replace ctx.enums rname el;
+        el
+  in
   let (_, some_disc, some_fields, _) =
     List.find (fun (n, _, _, _) -> n = "Some") rel.el_variants
   in
@@ -17438,9 +19006,9 @@ and fresh_value_kind (e : expr) =
    temporary: a fresh-value form whose home register was
    allocated while lowering [e] itself. Fresh ownership is independent
    of optional move optimisation: a copied temporary must also drop. *)
-and aggregate_home_mv ctx env (e : expr) : string * ty * bool =
+and aggregate_home_mv ?expected ctx env (e : expr) : string * ty * bool =
   let c0 = !fresh_home_ctr in
-  let (src, ty) = aggregate_home ctx env e in
+  let (src, ty) = aggregate_home ?expected ctx env e in
   let fresh =
     fresh_value_kind e
     && (match Hashtbl.find_opt fresh_home_seq src with
@@ -17500,6 +19068,124 @@ and move_home ctx kind dst src size =
 
 and move_aggregate ctx span kind dst src ty =
   move_home ctx kind dst src (aggregate_size ctx span ty)
+
+(* slabob bob-feed: two aggregate layouts differing only in
+   integer/float primitive field widths (bob [num =
+   parse_usize(..).map(|n| (k, n))] -- [k] inferred [i32]
+   from the native string-[len] surface while the binding
+   is [Option<(usize, usize)>]).  Same size and field
+   offsets, so the byte copy is exact for the values the
+   narrower slot held. *)
+and prim_coercible_aggregate ctx span a b =
+  let rec go a b =
+    match (a, b) with
+    | _ when a = b -> true
+    | Prim x, Prim y ->
+        (is_integer_ty x && is_integer_ty y)
+        || (is_float_ty x && is_float_ty y)
+    | Struct_ty x, Struct_ty y ->
+        let lx = struct_layout ctx span x in
+        let ly = struct_layout ctx span y in
+        lx.sl_size = ly.sl_size
+        && List.length lx.sl_fields = List.length ly.sl_fields
+        && List.for_all2
+             (fun (_, tx, ox) (_, ty, oy) -> ox = oy && go tx ty)
+             lx.sl_fields ly.sl_fields
+    | Enum_ty x, Enum_ty y
+      when opt_payload_ty ctx x <> None
+           && opt_payload_ty ctx y <> None ->
+        go (Option.get (opt_payload_ty ctx x))
+          (Option.get (opt_payload_ty ctx y))
+    | Enum_ty x, Enum_ty y ->
+        let lx = enum_layout ctx span x in
+        let ly = enum_layout ctx span y in
+        lx.el_size = ly.el_size
+        && List.length lx.el_variants = List.length ly.el_variants
+        && List.for_all
+             (fun (name, dx, fx, _) ->
+                match
+                  List.find_opt
+                    (fun (n, _, _, _) -> n = name)
+                    ly.el_variants
+                with
+                | Some (_, dy, fy, _) ->
+                    dx = dy && List.length fx = List.length fy
+                    && List.for_all2
+                         (fun (_, tx, ox) (_, ty, oy) ->
+                            ox = oy && go tx ty)
+                         fx fy
+                | None -> false)
+             lx.el_variants
+    | Vec_ty x, Vec_ty y -> go x y
+    | Box_ty x, Box_ty y -> go x y
+    | Ref_ty x, Ref_ty y -> go x y
+    | Mut_ref_ty x, Mut_ref_ty y -> go x y
+    | Array_ty (x, n), Array_ty (y, m) -> n = m && go x y
+    | Array_ty (x, n), Struct_ty y ->
+        let ly = struct_layout ctx span y in
+        List.length ly.sl_fields = n
+        && List.for_all (fun (_, ty, _oy) -> go x ty) ly.sl_fields
+    | Struct_ty x, Array_ty (y, n) -> go (Array_ty (y, n)) (Struct_ty x)
+    | _ -> false
+  in
+  Sla_error.is_rattle_compat () && a <> b && go a b
+
+and prim_convert_copy ctx span dst src sty dty =
+  match (sty, dty) with
+  | Prim st, Prim dt ->
+      let v = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+0 as %s" v src
+           (prim_name st));
+      let v = operand_text (convert ctx span (Reg v) st dt) in
+      emit ctx
+        (Printf.sprintf "store %s+0, %s as %s" dst v
+           (prim_name dt))
+  | Array_ty (se, sn), Array_ty (de, dn) when sn = dn ->
+      let ss = array_elem_stride ctx span se in
+      let ds = array_elem_stride ctx span de in
+      for i = 0 to sn - 1 do
+        prim_convert_copy ctx span (addr_of ctx dst (i * ds))
+          (addr_of ctx src (i * ss)) se de
+      done
+  | Array_ty (se, sn), Struct_ty dname ->
+      let dl = struct_layout ctx span dname in
+      if List.length dl.sl_fields <> sn then
+        err span "prim convert copy arity mismatch";
+      let ss = array_elem_stride ctx span se in
+      List.iteri
+        (fun i (_, dfty, doff) ->
+           prim_convert_copy ctx span (addr_of ctx dst doff)
+             (addr_of ctx src (i * ss)) se dfty)
+        dl.sl_fields
+  | Struct_ty sname, Array_ty (de, dn) ->
+      let sl = struct_layout ctx span sname in
+      if List.length sl.sl_fields <> dn then
+        err span "prim convert copy arity mismatch";
+      let ds = array_elem_stride ctx span de in
+      List.iteri
+        (fun i (_, sfty, soff) ->
+           prim_convert_copy ctx span (addr_of ctx dst (i * ds))
+             (addr_of ctx src soff) sfty de)
+        sl.sl_fields
+  | Struct_ty sname, Struct_ty dname ->
+      let sl = struct_layout ctx span sname in
+      let dl = struct_layout ctx span dname in
+      List.iter2
+        (fun (_, sfty, soff) (_, dfty, doff) ->
+           prim_convert_copy ctx span (addr_of ctx dst doff)
+             (addr_of ctx src soff) sfty dfty)
+        sl.sl_fields dl.sl_fields
+  | Enum_ty sname, Enum_ty dname -> (
+      match (opt_payload_ty ctx sname, opt_payload_ty ctx dname) with
+      | Some sp, Some dp ->
+          let tag = fresh_reg ctx in
+          emit ctx (tag ^ " = load " ^ src ^ "+0 as i64");
+          emit ctx ("store " ^ dst ^ "+0, " ^ tag ^ " as i64");
+          prim_convert_copy ctx span (addr_of ctx dst 8)
+            (addr_of ctx src 8) sp dp
+      | _ -> copy_aggregate ctx span dst src dty)
+  | _ -> copy_aggregate ctx span dst src dty
 
 and copy_or_move_aggregate ctx span kind dst src ty fresh =
   if fresh && (move_on || ty = Struct_ty "__SlaDynFn") then
@@ -18008,7 +19694,61 @@ and deep_fixup ctx span dst src ty =
    and type.  Field chains yield sub-home addresses into the
    base home; literals, calls and value-producing branches
    yield fresh homes. *)
-and aggregate_home ctx env (e : expr) : string * ty =
+(* slabob bob-feed: a field slot holding nested smart
+   layers ([Arc<Box<Mesh>>] in a pair field) -- load the
+   handle word and strip layers to the aggregate home. *)
+and smart_slot_home_pure fty =
+  let rec strip_ty = function
+    | Rc_ty (_, t) | Box_ty t | Refcell_ty t | Ref_ty t
+    | Mut_ref_ty t ->
+        strip_ty t
+    | t -> t
+  in
+  match (fty, strip_ty fty) with
+  | (Rc_ty _ | Box_ty _ | Refcell_ty _), (Struct_ty _ | Enum_ty _) ->
+      true
+  | _ -> false
+
+and smart_slot_home ctx slot fty : (string * ty) option =
+  let rec strip_ty = function
+    | Rc_ty (_, t) | Box_ty t | Refcell_ty t | Ref_ty t
+    | Mut_ref_ty t ->
+        strip_ty t
+    | t -> t
+  in
+  match (fty, strip_ty fty) with
+  | (Rc_ty _ | Box_ty _ | Refcell_ty _),
+    (Struct_ty _ | Enum_ty _) ->
+      let rec strip home = function
+        | Rc_ty (_, t) -> (
+            match t with
+            | Struct_ty _ | Enum_ty _ ->
+                let h = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = ptr_add %s, 16" h home);
+                strip h t
+            | _ ->
+                let h = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+16 as ptr" h home);
+                strip h t)
+        | Box_ty t | Refcell_ty t | Ref_ty t | Mut_ref_ty t -> (
+            match t with
+            | Struct_ty _ | Enum_ty _ -> strip home t
+            | _ ->
+                let h = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as ptr" h home);
+                strip h t)
+        | t -> (home, t)
+      in
+      let base = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+0 as ptr" base slot);
+      Some (strip base fty)
+  | _ -> None
+
+and aggregate_home ?expected ctx env (e : expr) : string * ty =
   match e.edesc with
   | Binary _ | Unary _ | Cast _
     when is_u128_ty (static_ty ctx env e) ->
@@ -18088,45 +19828,122 @@ and aggregate_home ctx env (e : expr) : string * ty =
            emit ctx
              (Printf.sprintf "%s = ptr_add %s, 16" home base);
            (home, elem)
+       | Array_ty _ when Sla_error.is_rattle_compat () ->
+           (* [n.0.times(..)] with [n = (1, 1, 1)] a fixed
+              array tuple (bob csg.rt Grid::new): the home
+              is the array slot base. *)
+           if Hashtbl.mem ctx.ref_slots reg then begin
+             let home = fresh_reg ctx in
+             emit ctx
+               (Printf.sprintf "%s = load %s+0 as ptr" home reg);
+             (home, ty)
+           end else (reg, ty)
+       | _ when Sla_error.is_rattle_compat ()
+                && smart_slot_home_pure ty ->
+           (* slabob bob-feed: a destructured [m: Shared =
+              Arc<Box<Mesh>>] binding homes through its
+              nested smart layers (bob cli.rt film). *)
+           let base =
+             if Hashtbl.mem ctx.ref_slots reg then begin
+               let b = fresh_reg ctx in
+               emit ctx
+                 (Printf.sprintf "%s = load %s+0 as ptr" b reg);
+               b
+             end else reg
+           in
+           let rec strip_home home = function
+             | Rc_ty (_, t) -> (
+                 match t with
+                 | Struct_ty _ | Enum_ty _ ->
+                     let h = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = ptr_add %s, 16" h
+                          home);
+                     strip_home h t
+                 | _ ->
+                     let h = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+16 as ptr" h
+                          home);
+                     strip_home h t)
+             | Box_ty t | Refcell_ty t -> (
+                 match t with
+                 | Struct_ty _ | Enum_ty _ -> strip_home home t
+                 | _ ->
+                     let h = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+0 as ptr" h
+                          home);
+                     strip_home h t)
+             | Ref_ty t | Mut_ref_ty t -> (
+                 match t with
+                 | Struct_ty _ | Enum_ty _ -> strip_home home t
+                 | _ ->
+                     let h = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+0 as ptr" h
+                          home);
+                     strip_home h t)
+             | t -> (home, t)
+           in
+           strip_home base ty
        | _ ->
            err e.espan
              (Printf.sprintf
                 "'%s' has type %s, not a struct/enum value" name
                 (ty_name ty))))
   | Field (base, fname)
-    when (match static_ty ctx env base with
-          | Some (Rc_ty (_, (Struct_ty _ | Enum_ty _)))
-          | Some (Box_ty (Struct_ty _ | Enum_ty _))
-          | Some (Ref_ty (Box_ty (Struct_ty _ | Enum_ty _)))
-          | Some (Mut_ref_ty (Box_ty (Struct_ty _ | Enum_ty _)))
-          | Some (Ref_ty (Struct_ty _ | Enum_ty _))
-          | Some (Mut_ref_ty (Struct_ty _ | Enum_ty _)) ->
-              true
+    when (let rec strip = function
+            | Rc_ty (_, t) | Box_ty t | Refcell_ty t | Ref_ty t
+            | Mut_ref_ty t ->
+                strip t
+            | t -> t
+          in
+          match static_ty ctx env base with
+          | Some ((Rc_ty _ | Box_ty _ | Refcell_ty _ | Ref_ty _
+                  | Mut_ref_ty _) as t) -> (
+              match strip t with
+              | Struct_ty _ | Enum_ty _ -> true
+              | _ -> false)
           | _ -> false) ->
+      (* slabob bob-feed: nested smart layers strip one by
+         one ([Arc<Box<Mesh>>.mat], bob cli.rt): an [Rc]
+         payload is inline at +16, a [Box] payload at the
+         block base, a borrow word addresses its pointee;
+         a further smart layer is a handle word to load. *)
       let (opnd, bty) = lower_expr ctx env ~expected:None base in
-      let payload_ty =
-        match bty with
-        | Rc_ty (_, t) | Box_ty t | Ref_ty (Box_ty t)
-        | Mut_ref_ty (Box_ty t) | Ref_ty t | Mut_ref_ty t ->
-            t
-        | _ -> bty
+      let rec strip_home home = function
+        | Rc_ty (_, t) -> (
+            match t with
+            | Struct_ty _ | Enum_ty _ ->
+                let h = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = ptr_add %s, 16" h home);
+                strip_home h t
+            | _ ->
+                let h = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+16 as ptr" h home);
+                strip_home h t)
+        | Box_ty t | Refcell_ty t -> (
+            match t with
+            | Struct_ty _ | Enum_ty _ -> strip_home home t
+            | _ ->
+                let h = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as ptr" h home);
+                strip_home h t)
+        | Ref_ty t | Mut_ref_ty t -> (
+            match t with
+            | Struct_ty _ | Enum_ty _ -> strip_home home t
+            | _ ->
+                let h = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as ptr" h home);
+                strip_home h t)
+        | t -> (home, t)
       in
-      let home =
-        match bty with
-        | Rc_ty _ ->
-            let home = fresh_reg ctx in
-            emit ctx
-              (Printf.sprintf "%s = ptr_add %s, 16" home
-                 (operand_text opnd));
-            home
-        | Ref_ty (Box_ty _) | Mut_ref_ty (Box_ty _) ->
-            let home = fresh_reg ctx in
-            emit ctx
-              (Printf.sprintf "%s = load %s+0 as ptr" home
-                 (operand_text opnd));
-            home
-        | _ -> operand_text opnd
-      in
+      let (home, payload_ty) = strip_home (operand_text opnd) bty in
       (match payload_ty with
        | Struct_ty sname ->
            let sl = struct_layout ctx e.espan sname in
@@ -18137,6 +19954,20 @@ and aggregate_home ctx env (e : expr) : string * ty =
                 (match fty with
                  | Struct_ty _ | Enum_ty _ ->
                      (addr_of ctx home off, fty)
+                 | (Box_ty _ | Refcell_ty _ | Rc_ty _)
+                   when Sla_error.is_rattle_compat ()
+                        && smart_slot_home_pure fty ->
+                     Option.get
+                       (smart_slot_home ctx (addr_of ctx home off)
+                          fty)
+                 | (Ref_ty ((Struct_ty _ | Enum_ty _) as elem)
+                   | Mut_ref_ty ((Struct_ty _ | Enum_ty _) as elem))
+                   when Sla_error.is_rattle_compat () ->
+                     let h = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+%d as ptr"
+                          h home off);
+                     (h, elem)
                  | _ ->
                      err e.espan
                        (Printf.sprintf
@@ -18167,6 +19998,16 @@ and aggregate_home ctx env (e : expr) : string * ty =
       if fresh_value_kind base then
         ctx.pending_temp_roots <- (home, bty) :: ctx.pending_temp_roots;
       (match bty with
+       | Array_ty (elem, n)
+         when Sla_error.is_rattle_compat ()
+              && String.length fname > 0
+              && String.for_all
+                   (fun c -> c >= '0' && c <= '9') fname
+              && int_of_string fname < n ->
+           (* tuple-shaped array home ([at.0] where [at] is
+              [&mut (Bin, Bin)] lowered as [Bin; 2]) *)
+           let stride = array_elem_stride ctx e.espan elem in
+           (addr_of ctx home (int_of_string fname * stride), elem)
        | Struct_ty sname ->
            let sl = struct_layout ctx e.espan sname in
            (match
@@ -18175,6 +20016,27 @@ and aggregate_home ctx env (e : expr) : string * ty =
             | Some (_, fty, off) ->
                 (match fty with
                  | Struct_ty _ | Enum_ty _ -> (addr_of ctx home off, fty)
+                 | (Box_ty _ | Refcell_ty _ | Rc_ty _)
+                   when Sla_error.is_rattle_compat ()
+                        && smart_slot_home_pure fty ->
+                     (* slabob bob-feed: [&m.mat.name] -- a
+                        [Box<Material>] field auto-derefs to
+                        the payload home; nested layers
+                        ([Arc<Box<Mesh>>]) strip likewise. *)
+                     Option.get
+                       (smart_slot_home ctx (addr_of ctx home off)
+                          fty)
+                 | (Ref_ty ((Struct_ty _ | Enum_ty _) as elem)
+                   | Mut_ref_ty ((Struct_ty _ | Enum_ty _) as elem))
+                   when Sla_error.is_rattle_compat () ->
+                     (* [t.1] [&Mesh] tuple field (bob csg.rt
+                        at_once): home is the stored borrow
+                        word. *)
+                     let h = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+%d as ptr"
+                          h home off);
+                     (h, elem)
                  | _ ->
                      err e.espan
                        (Printf.sprintf
@@ -18196,30 +20058,177 @@ and aggregate_home ctx env (e : expr) : string * ty =
                 "field access on a value of type %s; only structs \
                  have fields in sla unit 7"
                 (ty_name bty)))
-  | Ref _ | Ref_mut _ | Borrow _ ->
+  | Ref inner | Ref_mut inner | Borrow inner ->
       (* slabob r9r: [&mut v[i]] place borrow (the [at_mut]
          inline) homes at the element address. *)
       let (addr, pointee) = deref_pointer ctx env e in
       (match pointee with
        | Some ((Struct_ty _ | Enum_ty _) as elem) -> (addr, elem)
+       | Some ty when Sla_error.is_rattle_compat () -> (addr, ty)
        | Some ty ->
            err e.espan
              ("expected a struct/enum value, got " ^ ty_name ty)
+       | None
+         when Sla_error.is_rattle_compat ()
+              && (match static_ty ctx env inner with
+                  | Some (Struct_ty _ | Enum_ty _) -> true
+                  | Some t -> smart_slot_home_pure t
+                  | None -> false) ->
+           (* slabob bob-feed: [&p.1.mat] through
+              [Arc<Box<Mesh>>] -- [deref_pointer] cannot name
+              the pointee, but the field chain homes. *)
+           aggregate_home ctx env inner
        | None ->
            err e.espan
              "expected a struct/enum value (a variable, \
               literal, field path, Vec element, call, or value \
               branch) in sla unit 8")
+  | Array_lit elems
+    when Sla_error.is_rattle_compat ()
+         && (match (static_ty ctx env e, expected) with
+             | Some (Struct_ty _), _ -> true
+             | _, Some (Struct_ty expname) -> (
+                 match Hashtbl.find_opt ctx.structs expname with
+                 | Some sl ->
+                     List.length sl.sl_fields = List.length elems
+                     && List.for_all
+                          (fun (fname, _, _) ->
+                             String.length fname > 0
+                             && String.for_all
+                                  (fun c -> c >= '0' && c <= '9')
+                                  fname)
+                          sl.sl_fields
+                 | None -> false)
+             | Some (Array_ty (_, n)), None -> n >= 2
+             | _ -> false) ->
+      (* Tuple literal element of an array of tuples
+         ([("warnings", warns), ..], bob cli.rt tell);
+         [tris.push((Vec::new(), Vec::new()))] against the
+         expected pair (bob lang.rt warnings). *)
+      let sname =
+        match (static_ty ctx env e, expected) with
+        | Some (Struct_ty n), _ -> n
+        | _, Some (Struct_ty n) -> n
+        | Some (Array_ty (elem, n)), None ->
+            (* slabob bob-feed: homogeneous tuple
+               [(count_of(..)?, count_of(..)?)] statics as
+               [[u64; 2]] (bob lang.rt nurbs degree) *)
+            let tys = List.init n (fun _ -> elem) in
+            let name =
+              match tys with
+              | [ a; b ] ->
+                  "__SlaPair2_" ^ ty_mangle a ^ "_" ^ ty_mangle b
+              | _ ->
+                  Printf.sprintf "__SlaTuple%d_%s" n
+                    (String.concat "_" (List.map ty_mangle tys))
+            in
+            if not (Hashtbl.mem ctx.structs name) then begin
+              let off = ref 0 in
+              let laid =
+                List.mapi
+                  (fun i t ->
+                     let (size, align) =
+                       match t with
+                       | Struct_ty _ | Enum_ty _ ->
+                           (aggregate_size ctx e.espan t, 8)
+                       | _ -> scalar_size_align e.espan t
+                     in
+                     off := align_up !off align;
+                     let o = !off in
+                     off := !off + size;
+                     (string_of_int i, t, o))
+                  tys
+              in
+              Hashtbl.add ctx.structs name
+                { sl_fields = laid; sl_size = !off;
+                  sl_union = false }
+            end;
+            name
+        | _ -> assert false
+      in
+      aggregate_home ?expected ctx env
+        { e with
+          edesc =
+            Struct_lit
+              ( sname,
+                List.mapi
+                  (fun i el -> (string_of_int i, el))
+                  elems,
+                None ) }
   | Struct_lit _ | Enum_lit _ | Call _ | Method_call _
   | Assoc_call _ | If_expr _ | Match_expr _ | Deref _ | Try _
   | Opt_chain _ | Nullish _ | Unsafe_expr _ ->
-      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      (* slabob bob-feed: [tris.push((Vec::new(), Vec::new()))]
+         tuple literal fields defaulted to ptr in mono; the
+         expected element pair layout wins (bob lang.rt
+         warnings) *)
+      let e =
+        match (expected, e.edesc) with
+        | Some (Struct_ty expname), Struct_lit (name, fields, None)
+          when Sla_error.is_rattle_compat () && expname <> name
+               && List.for_all
+                    (fun (fname, _) ->
+                       String.length fname > 0
+                       && String.for_all
+                            (fun c -> c >= '0' && c <= '9')
+                            fname)
+                    fields -> (
+            match Hashtbl.find_opt ctx.structs expname with
+            | Some sl when List.length sl.sl_fields = List.length fields ->
+                { e with edesc = Struct_lit (expname, fields, None) }
+            | _ -> e)
+        | _ -> e
+      in
+      let (opnd, ty) = lower_expr ctx env ~expected e in
       (match ty with
+       | _ when expected = Some ty -> (operand_text opnd, ty)
        | Struct_ty _ | Enum_ty _ -> (operand_text opnd, ty)
-       | Ref_ty ((Struct_ty _ | Enum_ty _) as elem) ->
+       | (Ref_ty ((Struct_ty _ | Enum_ty _) as elem)
+         | Mut_ref_ty ((Struct_ty _ | Enum_ty _) as elem)) ->
            (* A [&] aggregate value (a RefCell borrow) homes
               at its payload pointer. *)
            (operand_text opnd, elem)
+       | (Box_ty ((Struct_ty _ | Enum_ty _) as elem)
+         | Refcell_ty ((Struct_ty _ | Enum_ty _) as elem))
+         when Sla_error.is_rattle_compat () ->
+           (* [tri_copy(&r).faces] (bob csg.rt): a fresh
+              [Box<Mesh>] call result homes at its block
+              base for the field read. *)
+           (operand_text opnd, elem)
+       | (Ref_ty (Box_ty ((Struct_ty _ | Enum_ty _) as elem))
+         | Mut_ref_ty (Box_ty ((Struct_ty _ | Enum_ty _) as elem)))
+         when Sla_error.is_rattle_compat () ->
+           (* [arc.as_ref().n]: the borrow slot holds the
+              Box word; load it for the payload home. *)
+           let home = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+0 as ptr" home
+                (operand_text opnd));
+           (home, elem)
+       | Rc_ty (_, ((Struct_ty _ | Enum_ty _) as elem))
+         when Sla_error.is_rattle_compat () ->
+           let home = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = ptr_add %s, 16" home
+                (operand_text opnd));
+           (home, elem)
+       | Array_ty _
+         when Sla_error.is_rattle_compat ()
+              && (match expected with
+                  | Some exp ->
+                      prim_coercible_aggregate ctx e.espan ty exp
+                  | None -> false) ->
+           (* [at(a)] closure tuple3 in array spelling
+              filling a Cells field (bob csg.rt RayGrid). *)
+           (operand_text opnd, Option.get expected)
+       | Array_ty _ when Sla_error.is_rattle_compat () ->
+           (operand_text opnd, ty)
+       | Prim pt when Sla_error.is_rattle_compat () ->
+           let slot = aggregate_alloc ctx 8 in
+           emit ctx
+             ("store " ^ slot ^ "+0, " ^ operand_text opnd
+              ^ " as " ^ prim_name pt);
+           (slot, ty)
        | _ ->
            err e.espan
              ("expected a struct/enum value, got " ^ ((ty_name ty))))
@@ -18257,10 +20266,7 @@ and aggregate_home ctx env (e : expr) : string * ty =
                      let (ptr, _elem) = iter_elem_home ctx env e in
                      (ptr, elem)
                  | Some
-                     ( Struct_ty _ | Ref_ty (Struct_ty _)
-                     | Mut_ref_ty (Struct_ty _)
-                     | Box_ty (Struct_ty _)
-                     | Rc_ty (_, Struct_ty _) ) -> (
+                     ( Struct_ty _ | Ref_ty (Struct_ty _) | Mut_ref_ty (Struct_ty _) | Box_ty (Struct_ty _) | Ref_ty (Box_ty (Struct_ty _)) | Mut_ref_ty (Box_ty (Struct_ty _)) | Rc_ty (_, Struct_ty _) | Refcell_ty (Struct_ty _) ) -> (
                      (* slabob r8a GHA fix: tuple-pattern
                         desugar indexes the scrutinee
                         ([__sla_pat[0]]); a heterogeneous
@@ -18280,16 +20286,126 @@ and aggregate_home ctx env (e : expr) : string * ty =
                      let (ptr, _elem) = vec_elem_home ctx env e in
                      (ptr, elem))
             | _ -> err e.espan "internal: aggregate home of a non-index")
+       | Some (Array_ty _ as elem)
+         when Sla_error.is_rattle_compat () -> (
+           (* slabob bob-feed: [&t.1[0]] -- a fixed-array
+              element of a Vec field (bob csg.rt
+              [for t in &t.1 { t.at(0) }]); the home is the
+              element slot. *)
+           match e.edesc with
+           | Index (target, _) -> (
+               match static_ty ctx env target with
+               | Some (Vec_ty _ | Ref_ty (Vec_ty _)
+                       | Mut_ref_ty (Vec_ty _)) ->
+                   let (ptr, _elem) = vec_elem_home ctx env e in
+                   (ptr, elem)
+               | Some (Array_ty _) ->
+                   let (ptr, _elem) = array_elem_home ctx env e in
+                   (ptr, elem)
+               | Some (Slice_ty _) ->
+                   let (ptr, _elem) = slice_elem_home ctx env e in
+                   (ptr, elem)
+               | _ ->
+                   err e.espan
+                     "internal: aggregate home of an array index")
+           | _ -> err e.espan "internal: aggregate home of a non-index")
+       | Some t
+         when Sla_error.is_rattle_compat ()
+              && smart_slot_home_pure t -> (
+           (* slabob bob-feed: [p.1] index form of a pair
+              field holding [Arc<Box<Mesh>>]. *)
+           match e.edesc with
+           | Index (target, { edesc = Int_lit (lexeme, _); _ })
+             when (match static_ty ctx env target with
+                   | Some (Struct_ty _ | Ref_ty (Struct_ty _) | Mut_ref_ty (Struct_ty _) | Box_ty (Struct_ty _) | Ref_ty (Box_ty (Struct_ty _)) | Mut_ref_ty (Box_ty (Struct_ty _)) | Rc_ty (_, Struct_ty _) | Refcell_ty (Struct_ty _)) -> true
+                   | _ -> false) ->
+               aggregate_home ctx env
+                 { e with edesc = Field (target, lexeme) }
+           | _ ->
+               let (ptr, _elem) = vec_elem_home ctx env e in
+               Option.get (smart_slot_home ctx ptr t))
        | _ ->
            err e.espan
              "expected a struct/enum value (a variable, \
               literal, field path, Vec element, call, or value \
               branch) in sla unit 8")
+  | (Int_lit _ | Unary (Neg, { edesc = Int_lit _; _ }))
+    when Sla_error.is_rattle_compat ()
+         && (match expected with
+             | Some (Struct_ty ("u128" | "i128")) -> true
+             | _ -> false) ->
+      (* slabob bob-feed: [self.plus(1)] -- the by-value
+         aggregate argument path homes through here, so the
+         literal materialises against the parameter type. *)
+      let (opnd, ty) = lower_expr ctx env ~expected e in
+      (operand_text opnd, ty)
+  | Binary _ | Unary _ | Cast _
+    when Sla_error.is_rattle_compat () ->
+      (* slabob bob-feed: an aggregate-valued operator
+         expression in home position (tail [x + other]
+         returning [u128], [!mask], a cast to [u128])
+         lowers through [lower_expr]; a scalar result keeps
+         the loud unit-8 rejection. *)
+      let (opnd, ty) = lower_expr ctx env ~expected e in
+      (match ty with
+       | Struct_ty _ | Enum_ty _ -> (operand_text opnd, ty)
+       | _ ->
+           err e.espan
+             "expected a struct/enum value (a variable, \
+              literal, field path, Vec element, call, or \
+              value branch) in sla unit 8")
+  | _ when Sla_error.is_rattle_compat ()
+           && (match expected with
+               | Some (Struct_ty name) -> (
+                   match Hashtbl.find_opt ctx.structs name with
+                   | Some sl -> (
+                       match sl.sl_fields with
+                       | [ (_, Prim _, 0) ] -> true
+                       | _ -> false)
+                   | None -> false)
+               | _ -> false)
+           && (match static_ty ctx env e with
+               | Some (Prim _) -> true
+               | _ -> (
+                   match e.edesc with
+                   | Float_lit _ | Int_lit _ -> true
+                   | _ -> false)) ->
+      (* [V3 { x, .. }] with [x: f64] filling a [Real(pub
+         f64)] field (bob math.rt vf): wrap the scalar in
+         the single-field struct home. *)
+      let name =
+        match expected with
+        | Some (Struct_ty n) -> n
+        | _ -> assert false
+      in
+      let sl = struct_layout ctx e.espan name in
+      let fty =
+        match sl.sl_fields with
+        | [ (_, Prim t, _) ] -> Prim t
+        | _ -> assert false
+      in
+      let (opnd, ty) =
+        lower_expr ctx env ~expected:(Some fty) e
+      in
+      let opnd = coerce ctx e.espan opnd ty fty in
+      let home = aggregate_alloc ctx sl.sl_size in
+      emit ctx
+        (Printf.sprintf "store %s+0, %s as %s" home
+           (operand_text opnd)
+           (match fty with Prim t -> prim_name t | _ -> "u64"));
+      (home, Struct_ty name)
   | _ ->
       err e.espan
-        "expected a struct/enum value (a variable, literal, \
-         field path, Vec element, call, or value branch) in \
-         sla unit 8"
+        (Printf.sprintf
+           "expected a struct/enum value (a variable, literal, \
+            field path, Vec element, call, or value branch) in \
+            sla unit 8 [expected=%s static=%s]"
+           (match expected with
+            | Some t -> ty_name t
+            | None -> "none")
+           (match static_ty ctx env e with
+            | Some t -> ty_name t
+            | None -> "none"))
 
 (* Store [value] into memory at [home + off] as field type
    [fty]: scalars coerce and store at their width, strings
@@ -18353,17 +20469,30 @@ and store_value_at ctx env span home off fty (value : expr) =
         copy_aggregate ctx span (addr_of ctx home off)
           (str_view_home ctx env value) fty
       else begin
-        let (src, sty, fresh) = aggregate_home_mv ctx env value in
+        let (src, sty, fresh) =
+          aggregate_home_mv ~expected:fty ctx env value
+        in
         if sty <> fty then
-          err span
-            ("value has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name fty)));
+          if prim_coercible_aggregate ctx span sty fty then
+            Sla_error.warn span
+              "aggregate field fill coerces primitive field \
+               widths in the slabob subset (downgrade: \
+               inferred integer widths differ from the field \
+               type)"
+          else
+            err span
+              ("value has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name fty)));
         copy_or_move_aggregate ctx span "fill" (addr_of ctx home off) src fty fresh
       end
   | Vec_ty elem ->
       let (src, selem, fresh) = lower_vec_value_mv ctx env ~expected:elem value in
       if Vec_ty selem <> fty then
-        err span
-          ("value has type " ^ ((ty_name (Vec_ty selem))) ^ ", expected " ^ ((ty_name fty)));
+        if prim_coercible_aggregate ctx span (Vec_ty selem) fty then
+          Sla_error.warn span
+            "Vec field fill coerces same-layout element              spellings in the slabob subset (downgrade:              element type names differ, layout identical)"
+        else
+          err span
+            ("value has type " ^ ((ty_name (Vec_ty selem))) ^ ", expected " ^ ((ty_name fty)));
       copy_or_move_vec ctx span "fill_vec" (addr_of ctx home off) src elem fresh
   | Box_ty elem ->
       (* Box field: store the alloc-base register in the
@@ -18453,13 +20582,58 @@ and store_value_at ctx env span home off fty (value : expr) =
               captured into a [dyn Fn] environment slot --
               its register already is the borrow word. *)
            ()
+       | (Ref_ty (Prim a) | Mut_ref_ty (Prim a))
+         when (match elem with
+               | Prim b -> is_integer_ty a && is_integer_ty b
+               | _ -> false)
+              && Sla_error.is_rattle_compat () ->
+           Sla_error.warn span
+             (Printf.sprintf
+                "value has type %s, expected %s in the slabob subset (downgrade: integer width reinterpreted through the borrow word)"
+                (ty_name vty) (ty_name fty))
+       | Slice_ty _
+         when (match elem with Slice_ty _ -> true | _ -> false)
+              && Sla_error.is_rattle_compat () ->
+           (* [b1] slice filling a [&mut [Bin]] tuple field:
+              pair home below *)
+           ()
+       | (Ref_ty (Box_ty e) | Mut_ref_ty (Box_ty e)
+         | Box_ty e)
+         when e = elem && Sla_error.is_rattle_compat () ->
+           (* [(to, t, ..)] with [t: &Box<Mesh>] filling a
+              [&Mesh] tuple field (bob csg.rt at_once):
+              deref coercion, the stored word is the box
+              base. *)
+           Sla_error.warn span
+             (Printf.sprintf
+                "value has type %s, expected %s in the \
+                 slabob subset (downgrade: Box deref \
+                 coercion)"
+                (ty_name vty) (ty_name fty))
        | _ ->
            err span
              ("value has type " ^ (ty_name vty) ^ ", expected "
               ^ (ty_name fty)));
+      let text =
+        match (vty, elem) with
+        | Slice_ty _, Slice_ty _ ->
+            let ptr = operand_text opnd in
+            let len =
+              match str_len_opt ctx ptr with
+              | Some l -> l
+              | None -> "0"
+            in
+            let pair = aggregate_alloc ctx 16 in
+            emit ctx
+              (Printf.sprintf "store %s+0, %s as ptr" pair ptr);
+            emit ctx
+              (Printf.sprintf "store %s+8, %s as u64" pair len);
+            pair
+        | _ -> operand_text opnd
+      in
       emit ctx
         ("store " ^ (home) ^ "+" ^ string_of_int (off) ^ ", "
-         ^ (operand_text opnd) ^ " as ptr")
+         ^ text ^ " as ptr")
   | Map_ty _ | Set_ty _ ->
       (* Map/set field (unit 21 S4d): deep-copy the source
          collection into the field home (fresh entry buffer,
@@ -18634,8 +20808,15 @@ and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
                        fty value)
             | None ->
                 store_value_at ctx env value.espan home off fty value);
-           consume_literal_fill_ident ctx env value
-             "by the struct literal field fill")
+           if
+             Sla_error.is_rattle_compat ()
+             && String.starts_with ~prefix:"__SlaDynEnv_" name
+           then
+             Sla_error.warn value.espan
+               "dyn Fn environment captures a copy of an owned binding in the slabob subset (downgrade: capture is not a proven borrow; proof omitted)"
+           else
+             consume_literal_fill_ident ctx env value
+               "by the struct literal field fill")
     fields;
   (match update with
    | None when not sl.sl_union ->
@@ -18700,6 +20881,17 @@ and lower_enum_lit ctx env (e : expr) ename vname fields : operand * ty =
 and lower_field_read ctx env (e : expr) base fname : operand * ty =
   check_field_read ctx env e;
   match static_ty ctx env base with
+  | Some (Rc_ty (_, (Box_ty _ | Rc_ty _ | Refcell_ty _))
+         | Box_ty (Box_ty _ | Rc_ty _ | Refcell_ty _)
+         | Refcell_ty (Box_ty _ | Rc_ty _ | Refcell_ty _)
+         | Ref_ty (Rc_ty _ | Box_ty _ | Refcell_ty _)
+         | Mut_ref_ty (Rc_ty _ | Box_ty _ | Refcell_ty _))
+    when Sla_error.is_rattle_compat () ->
+      (* slabob bob-feed: [Arc<Box<Mesh>>.mat] and
+         [&Arc<Bind>.key] (bob lang.rt rest_of) deref one
+         smart layer at a time. *)
+      lower_field_read ctx env e
+        { edesc = Deref base; espan = base.espan } fname
   | Some (Map_ty _) | Some (Set_ty _) ->
       err e.espan
         (Printf.sprintf
@@ -19151,7 +21343,9 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
            argument).  Plain SLA keeps the &place rule. *)
         (match p.pty with
          | Struct_ty _ | Enum_ty _ ->
-             let (home, ty) = aggregate_home ctx env arg in
+             let (home, ty) =
+               aggregate_home ~expected:p.pty ctx env arg
+             in
              if ty <> p.pty then
                err arg.espan
                  ("argument for '" ^ p.pname ^ "' has type "
@@ -19224,7 +21418,13 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
     (match arg.edesc with
      | Ref _ | Ref_mut _
        when p.pty <> Raw_ptr
-            && (match p.pty with Slice_ty _ -> false | _ -> true) ->
+            && (match p.pty with Slice_ty _ -> false | _ -> true)
+            && not
+                 (Sla_error.is_rattle_compat () && p.pstr
+                  && p.pty = Prim Sa_types.Ptr
+                  && (match arg.edesc with
+                      | Ref _ -> true
+                      | _ -> false)) ->
          err arg.espan
            (Printf.sprintf
               "ref argument passed to plain parameter '%s' \
@@ -19236,16 +21436,232 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
   | Slice_ty elem ->
       (* [&values] against a [&[T]] parameter: the ref spells
          the slice view of the owner place. *)
+      let copies_c0 = List.length ctx.packed_slice_copies in
       let arg =
         match arg.edesc with Ref inner | Ref_mut inner -> inner | _ -> arg
       in
-      let (ptr, len, eelem) = slice_pair ctx env arg in
+      let (ptr, len, eelem) =
+        match (arg.edesc, elem) with
+        | Array_lit elems, (Ref_ty _ | Mut_ref_ty _)
+          when Sla_error.is_rattle_compat ()
+               && List.for_all
+                    (fun el ->
+                       match el.edesc with
+                       | Ident n -> (
+                           match List.assoc_opt n env with
+                           | Some (_, t, _) ->
+                               t = elem
+                               || (match elem with
+                                   | Ref_ty pt | Mut_ref_ty pt ->
+                                       pt = t
+                                   | _ -> false)
+                           | None -> false)
+                       | Ref _ | Ref_mut _ -> true
+                       | _ -> false)
+                    elems ->
+            (* [&[b]] with [b: &Mesh] against [&[&Mesh]]
+               (bob csg.rt): each slot holds the borrow
+               word itself. *)
+            let home = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = stack_alloc %d" home
+                 (8 * max 1 (List.length elems)));
+            List.iteri
+              (fun i el ->
+                 let word =
+                   match el.edesc with
+                   | Ident n -> (
+                       match List.assoc_opt n env with
+                       | Some (reg, _, _) ->
+                           if Hashtbl.mem ctx.ref_slots reg
+                           then begin
+                             let w = fresh_reg ctx in
+                             emit ctx
+                               (Printf.sprintf
+                                  "%s = load %s+0 as ptr" w reg);
+                             w
+                           end else reg
+                       | None -> assert false)
+                   | _ ->
+                       let (opnd, _ty) =
+                         lower_expr ctx env
+                           ~expected:(Some elem) el
+                       in
+                       operand_text opnd
+                 in
+                 emit ctx
+                   (Printf.sprintf "store %s+%d, %s as ptr"
+                      home (8 * i) word))
+              elems;
+            (home, string_of_int (List.length elems), elem)
+        | (Array_lit elems, _)
+          when Sla_error.is_rattle_compat () ->
+            let (opnd, ty) =
+              lower_expr ctx env
+                ~expected:
+                  (Some (Array_ty (elem, List.length elems)))
+                arg
+            in
+            (match ty with
+             | Array_ty (aelem, n) ->
+                 (operand_text opnd, string_of_int n, aelem)
+             | _ -> slice_pair ctx env arg)
+        | (Array_repeat (_, n), _)
+          when Sla_error.is_rattle_compat () ->
+            let (opnd, ty) =
+              lower_expr ctx env
+                ~expected:(Some (Array_ty (elem, n))) arg
+            in
+            (match ty with
+             | Array_ty (aelem, an) ->
+                 (operand_text opnd, string_of_int an, aelem)
+             | _ -> slice_pair ctx env arg)
+        | _ -> slice_pair ctx env arg
+      in
+      let (ptr, len) =
+        if
+          eelem <> elem && Sla_error.is_rattle_compat ()
+          && (match (eelem, elem) with
+              | Prim a, Prim b ->
+                  is_integer_ty a && is_integer_ty b
+              | _ -> false)
+        then begin
+          (* [vec![b'I', ..]] chunk inferred Vec<i32>
+             against [&[u8]] (bob export.rt png): repack
+             the elements at the parameter width. *)
+          Sla_error.warn arg.espan
+            (Printf.sprintf
+               "argument for '%s' has type %s, expected %s \
+                in the slabob subset (downgrade: integer \
+                element width repack)"
+               p.pname (ty_name (Slice_ty eelem))
+               (ty_name p.pty));
+          let (a, b) =
+            match (eelem, elem) with
+            | Prim a, Prim b -> (a, b)
+            | _ -> assert false
+          in
+          (* [slice_pair] already materialises a Vec view
+             packed at the element width ([vec_slice_pair]),
+             so the repack source stride is [elem_stride a]
+             even for a Vec argument; reading it at the
+             8-byte Vec slot stride double-repacks garbage
+             (bob uv inflate lens: Vec<i32> against [&[u8]]). *)
+          let src_stride = elem_stride a in
+          let len_reg = len_reg_of ctx len in
+          let bytes = fresh_reg ctx in
+          emit ctx
+            (bytes ^ " = mul " ^ len_reg ^ ", "
+             ^ string_of_int (elem_stride b));
+          let dst = fresh_reg ctx in
+          emit ctx (dst ^ " = alloc " ^ bytes);
+          ctx.packed_slice_copies <- dst :: ctx.packed_slice_copies;
+          let i = fresh_reg ctx in
+          emit ctx (i ^ " = 0 as u64");
+          let l_cond = fresh_label ctx "SLICE_REPACK_COND" in
+          let l_body = fresh_label ctx "SLICE_REPACK_BODY" in
+          let l_end = fresh_label ctx "SLICE_REPACK_END" in
+          emit_terminator ctx ("jmp " ^ l_cond);
+          emit_label ctx l_cond;
+          let more = fresh_reg ctx in
+          emit ctx (more ^ " = ult " ^ i ^ ", " ^ len_reg);
+          emit_terminator ctx
+            ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_end);
+          emit_label ctx l_body;
+          let soff = fresh_reg ctx in
+          emit ctx
+            (soff ^ " = mul " ^ i ^ ", "
+             ^ string_of_int src_stride);
+          let saddr = fresh_reg ctx in
+          emit ctx (saddr ^ " = ptr_add " ^ ptr ^ ", " ^ soff);
+          let v = fresh_reg ctx in
+          emit ctx
+            (v ^ " = load " ^ saddr ^ "+0 as " ^ prim_name a);
+          let doff = fresh_reg ctx in
+          emit ctx
+            (doff ^ " = mul " ^ i ^ ", "
+             ^ string_of_int (elem_stride b));
+          let daddr = fresh_reg ctx in
+          emit ctx (daddr ^ " = ptr_add " ^ dst ^ ", " ^ doff);
+          emit ctx
+            ("store " ^ daddr ^ "+0, " ^ v ^ " as "
+             ^ prim_name b);
+          emit ctx ("!" ^ saddr);
+          emit ctx ("!" ^ daddr);
+          emit ctx (i ^ " = add " ^ i ^ ", 1");
+          emit_terminator ctx ("jmp " ^ l_cond);
+          emit_label ctx l_end;
+          (dst, len)
+        end
+        else (ptr, len)
+      in
       if eelem <> elem then
-        err arg.espan
-          ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name (Slice_ty eelem))) ^ ", expected " ^ ((ty_name p.pty)));
+        if
+          Sla_error.is_rattle_compat ()
+          && ((match elem with
+               | Ref_ty t | Mut_ref_ty t -> t = eelem
+               | _ -> false)
+              || (match (eelem, elem) with
+                  | Prim a, Prim b ->
+                      is_integer_ty a && is_integer_ty b
+                  | _ -> false))
+        then
+          (* [&[b]] with [b: &Mesh] against [&[&Mesh]]
+             (bob csg.rt near_or_moved): the array slot
+             holds the borrow word; only the element type
+             spelling lost the [&]. *)
+          Sla_error.warn arg.espan
+            (Printf.sprintf
+               "argument for '%s' has type %s, expected %s \
+                in the slabob subset (downgrade: borrow \
+                element spelling)"
+               p.pname (ty_name (Slice_ty eelem))
+               (ty_name p.pty))
+        else
+          err arg.espan
+            ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name (Slice_ty eelem))) ^ ", expected " ^ ((ty_name p.pty)));
+      (* Claim packed slice-view copies this argument
+         created and free them after the call (the callee
+         only borrows the slice): a fake Vec home per copy
+         lets [release_at] free the buffer. *)
+      let added = List.length ctx.packed_slice_copies - copies_c0 in
+      if added > 0 then begin
+        let rec take n acc = function
+          | [] -> (List.rev acc, [])
+          | rest when n = 0 -> (List.rev acc, rest)
+          | x :: xs -> take (n - 1) (x :: acc) xs
+        in
+        let (copies, rest) = take added [] ctx.packed_slice_copies in
+        ctx.packed_slice_copies <- rest;
+        List.iter
+          (fun dst ->
+             let home = fresh_reg ctx in
+             emit ctx (home ^ " = stack_alloc 32");
+             emit ctx ("store " ^ home ^ "+0, " ^ dst ^ " as ptr");
+             emit ctx ("store " ^ home ^ "+8, 0 as u64");
+             emit ctx ("store " ^ home ^ "+16, 0 as u64");
+             emit ctx ("store " ^ home ^ "+24, 0 as u64");
+             temp_release := (home, Vec_ty elem) :: !temp_release)
+          copies
+      end;
       [ borrow_text ptr; len ]
   | Array_ty (elem, n) ->
-      let (home, aelem, an) = lower_array_value ctx env arg in
+      let (home, aelem, an) =
+        match arg.edesc with
+        | Array_lit _ | Array_repeat _
+          when Sla_error.is_rattle_compat () ->
+            (* [filled(len, [0; 4])] against [[u32; 4]]
+               (bob csg.rt): the literal adopts the
+               parameter element width. *)
+            let (opnd, ty) =
+              lower_expr ctx env ~expected:(Some p.pty) arg
+            in
+            (match ty with
+             | Array_ty (aelem, an) ->
+                 (operand_text opnd, aelem, an)
+             | _ -> lower_array_value ctx env arg)
+        | _ -> lower_array_value ctx env arg
+      in
       if Array_ty (aelem, an) <> Array_ty (elem, n) then
         err arg.espan
           ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name (Array_ty (aelem, an)))) ^ ", expected " ^ ((ty_name p.pty)));
@@ -19275,19 +21691,44 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
               let lo, hi = lower_u128_parts ctx env arg in
               let opnd, ty = make_u128 ctx name lo hi in
               (operand_text opnd, ty)
-          | _ -> aggregate_home ctx env arg
+          | Struct_ty ("u128" | "i128"), Int_lit (_, Some _) ->
+              aggregate_home ctx env arg
+          | _ -> aggregate_home ~expected:p.pty ctx env arg
         in
         if ty <> p.pty then
-          err arg.espan
-            ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name ty)) ^ ", expected " ^ ((ty_name p.pty)));
+          if prim_coercible_aggregate ctx arg.espan ty p.pty
+          then
+            Sla_error.warn arg.espan
+              (Printf.sprintf
+                 "argument for '%s' has type %s, expected %s \
+                  in the slabob subset (downgrade: \
+                  same-layout tuple/array spelling)"
+                 p.pname (ty_name ty) (ty_name p.pty))
+          else
+            err arg.espan
+              ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name ty)) ^ ", expected " ^ ((ty_name p.pty)));
         note_temp home ty;
         [ home ]
       end
   | Vec_ty _ ->
       let (home, selem) = lower_vec_value ctx env ~expected:(match p.pty with Vec_ty e -> e | _ -> p.pty) arg in
       if Vec_ty selem <> p.pty then
-        err arg.espan
-          ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name (Vec_ty selem))) ^ ", expected " ^ ((ty_name p.pty)));
+        if
+          match p.pty with
+          | Vec_ty elem ->
+              prim_coercible_aggregate ctx arg.espan selem elem
+          | _ -> false
+        then
+          Sla_error.warn arg.espan
+            (Printf.sprintf
+               "argument for '%s' has type %s, expected %s \
+                in the slabob subset (downgrade: \
+                same-layout tuple/array element spelling)"
+               p.pname (ty_name (Vec_ty selem))
+               (ty_name p.pty))
+        else
+          err arg.espan
+            ("argument for '" ^ (p.pname) ^ "' has type " ^ ((ty_name (Vec_ty selem))) ^ ", expected " ^ ((ty_name p.pty)));
       note_temp home p.pty;
       [ home ]
   | Box_ty elem ->
@@ -19360,12 +21801,30 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
         "iterator parameters are not in the sla unit 20 \
          subset (iterators cannot be passed)"
   | Prim Sa_types.Ptr ->
+      (* slabob bob-feed: [&String] against a [&str]
+         parameter is Rust deref coercion (bob cli.rt
+         [which(&lower(...), list)]); the pair is read from
+         the inner String value, borrowed for the call. *)
+      let arg =
+        match arg.edesc with
+        | Ref inner
+          when Sla_error.is_rattle_compat () && p.pstr -> inner
+        | _ -> arg
+      in
       let (t, l) = string_operand ctx env arg in
       (* Unit 18: a by-value String argument transfers
          ownership to the callee.  A [&str] parameter only
          borrows the pair, so the argument stays live. *)
       (match arg.edesc with
-       | Ident name when not p.pstr ->
+       | Ident name
+         when not p.pstr && not p.pref
+              && not
+                   (Sla_error.is_rattle_compat ()
+                    && p.pname = "self") ->
+           (* slabob bob-feed: an [impl Piece for &String]
+              [self] parameter borrows the pair ([name] in
+              bob cli.rt words! twice); only a by-value
+              String parameter transfers ownership. *)
            mark_string_moved ctx name t
              ("by the by-value argument for parameter '" ^ (p.pname) ^ "'")
        | _ -> ());
@@ -19423,8 +21882,13 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
     | Prim _ | Raw_ptr -> p.pborrow
     | _ -> false
   in
-  if (not p.pborrow || scalar_consume) && not p.pref && not !str_coerced
+  if
+    (not p.pborrow || scalar_consume)
+    && not p.pref && not p.pstr && not !str_coerced
   then
+    (* slabob bob-feed: a [&str] parameter borrows the pair;
+       passing a String field place ([late.0]) must not move
+       it. *)
     consume_place_expr ctx env arg
       ("by the by-value argument for parameter '" ^ (p.pname) ^ "'")
       ~record_loop_ident:false;
@@ -19446,6 +21910,9 @@ and lower_arg ctx env (p : param) arg : string list * (string * ty) list =
    out-parameter home passed first. *)
 and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
     : operand * ty =
+  ctx.pending_writeback_floors <-
+    List.length ctx.pending_writebacks
+    :: ctx.pending_writeback_floors;
   (* [f.params] includes the [self] receiver for methods; the
      call-site arguments cover only the remaining parameters. *)
   let call_params =
@@ -19547,7 +22014,11 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
                    || place_is_prefix place_j place_i)
                && (param_may_write ctx f i || param_may_write ctx f j)
             then
-              err span_j
+              (if Sla_error.is_rattle_compat () then
+                 Sla_error.warn span_j
+                   "overlapping call borrows downgraded:                     aliasing write order is not modelled                     (put!(out, .., out), bob export.rt)"
+               else
+                 err span_j
                 (Printf.sprintf
                    "borrow conflict in sla unit 21 \
                     (error.BorrowConflict: this call borrows '%s' \
@@ -19557,7 +22028,7 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
                     alias; borrow disjoint fields or split the \
                     call)"
                    place_i pi.pname place_j pj.pname
-                   (display_fname f.fname)))
+                   (display_fname f.fname))))
          borrowed_args)
     borrowed_args;
   (* unit 21 S3a: a borrow argument the callee writes
@@ -19927,6 +22398,8 @@ and validate_closure_params span (params : closure_param list) =
        | Some (Prim t)
          when is_integer_ty t || is_float_ty t || t = Sa_types.I1
               || t = Sa_types.Ptr -> ()
+       | Some (Prim Sa_types.F32)
+         when Sla_error.is_rattle_compat () -> ()
        | Some (Prim Sa_types.F32) ->
            err span
              (Printf.sprintf
@@ -19936,6 +22409,15 @@ and validate_closure_params span (params : closure_param list) =
        | Some (Struct_ty sname)
          when is_builtin_lane_ty_name sname -> ()
        | Some (Struct_ty _ | Enum_ty _ | Array_ty _ | Vec_ty _)
+         when Sla_error.is_rattle_compat () -> ()
+       | Some
+           (Ref_ty
+              (Struct_ty _ | Enum_ty _ | Vec_ty _ | Slice_ty _
+              | Array_ty _)
+           | Mut_ref_ty
+               (Struct_ty _ | Enum_ty _ | Vec_ty _ | Slice_ty _
+               | Array_ty _)
+           | Slice_ty _)
          when Sla_error.is_rattle_compat () -> ()
        | Some ty ->
            err span
@@ -19987,6 +22469,83 @@ and lower_closure_call ctx env (e : expr)
       Hashtbl.replace ctx.str_lens text len_text;
       (p.cpname, (text, Prim Sa_types.Ptr, false))
     end else if
+      Sla_error.is_rattle_compat ()
+      && (match p.cpty with
+          | Some (Slice_ty _) -> true
+          | _ -> false)
+    then begin
+      let pty = Option.get p.cpty in
+      let (ptr, len, _elem) = slice_pair ctx env arg in
+      Hashtbl.replace ctx.str_lens ptr len;
+      (p.cpname, (ptr, pty, false))
+    end else if
+      (match p.cpty with
+       | Some
+           (Ref_ty
+              (Struct_ty _ | Enum_ty _ | Vec_ty _ | Slice_ty _
+              | Array_ty _)
+           | Mut_ref_ty
+               (Struct_ty _ | Enum_ty _ | Vec_ty _ | Slice_ty _
+               | Array_ty _))
+         when Sla_error.is_rattle_compat () -> true
+       | _ -> false)
+    then begin
+      (* slabob bob-feed: [|m: &Material| m.ti[0] ..] -- the
+         borrow word binds directly, no copy. *)
+      let pty = Option.get p.cpty in
+      let addr =
+        match arg.edesc with
+        | Ref inner | Ref_mut inner ->
+            let (addr, fty) = ref_value_addr ctx env inner in
+            (* [&p.mat] with [mat: Box<Material>] against
+               [&Material] deref-coerces through the slot. *)
+            (match smart_slot_home ctx addr fty with
+             | Some (home, _) -> home
+             | None -> addr)
+        | _ -> fst (deref_pointer ctx env arg)
+      in
+      Hashtbl.replace ctx.ref_params p.cpname ();
+      (p.cpname, (addr, pty, false))
+    end else if
+      Sla_error.is_rattle_compat ()
+      && (match static_ty ctx env arg with
+          | Some (Ref_ty (Prim _) | Mut_ref_ty (Prim _)) -> true
+          | _ -> false)
+    then begin
+      (* [partition_point(|x| *x < from)]: [&u64] closure
+         parameter binds the element slot. *)
+      let elem =
+        match static_ty ctx env arg with
+        | Some (Ref_ty t | Mut_ref_ty t) -> t
+        | _ -> assert false
+      in
+      let addr =
+        match arg.edesc with
+        | Ref inner | Ref_mut inner ->
+            fst (ref_value_addr ctx env inner)
+        | _ -> fst (deref_pointer ctx env arg)
+      in
+      Hashtbl.replace ctx.ref_params p.cpname ();
+      Hashtbl.replace ctx.ref_slots addr elem;
+      (p.cpname, (addr, elem, false))
+    end else if
+      Sla_error.is_rattle_compat ()
+      && (match static_ty ctx env arg with
+          | Some
+              (Ref_ty
+                 (Slice_ty _ | Array_ty _ | Struct_ty _ | Enum_ty _
+                 | Vec_ty _)
+              | Mut_ref_ty
+                  (Slice_ty _ | Array_ty _ | Struct_ty _ | Enum_ty _
+                  | Vec_ty _)) ->
+              true
+          | _ -> false)
+    then begin
+      let pty = Option.get (static_ty ctx env arg) in
+      let addr = fst (deref_pointer ctx env arg) in
+      Hashtbl.replace ctx.ref_params p.cpname ();
+      (p.cpname, (addr, pty, false))
+    end else if
       (match p.cpty with
        | Some (Struct_ty sname) ->
            is_builtin_lane_ty_name sname
@@ -20012,7 +22571,10 @@ and lower_closure_call ctx env (e : expr)
         | _ -> aggregate_home ctx env arg
       in
       let pty = match p.cpty with Some t -> t | None -> aty in
-      if aty <> pty then
+      if
+        aty <> pty
+        && not (prim_coercible_aggregate ctx arg.espan aty pty)
+      then
         err arg.espan
           (Printf.sprintf
              "argument for closure parameter '%s' has type %s, \
@@ -20025,7 +22587,8 @@ and lower_closure_call ctx env (e : expr)
         | _ -> aggregate_size ctx arg.espan pty
       in
       let home = aggregate_alloc ctx (max 1 size) in
-      copy_bytes ctx home src size;
+      if aty = pty then copy_bytes ctx home src size
+      else prim_convert_copy ctx arg.espan home src aty pty;
       (p.cpname, (home, pty, true))
     end else begin
       let expected = Option.map (fun t -> Prim t) annotated in
@@ -20045,7 +22608,7 @@ and lower_closure_call ctx env (e : expr)
                      string without a known length in sla \
                      unit 12"
                     p.cpname))
-      | Prim t when is_integer_ty t || is_float_ty t || t = Sa_types.I1 ->
+      | Prim t when is_integer_ty t || is_float_ty t || t = Sa_types.I1 || (t = Sa_types.F32 && Sla_error.is_rattle_compat ()) ->
           let opnd = coerce ctx arg.espan opnd aty pty in
           ctx.reg_counter <- ctx.reg_counter + 1;
           let reg = Printf.sprintf "%s_%d" p.cpname ctx.reg_counter in
@@ -20073,6 +22636,101 @@ and lower_closure_call ctx env (e : expr)
          [] params args)
   in
   let body_env = bindings @ denv in
+  (* slabob bob-feed: a closure parameter shadows an outer
+     binding of the same name ([img.and_then(|img| ..)] in
+     bob cli.rt some_frames); the outer move mark must not
+     leak into the body under the parameter's name. *)
+  let saved_moved =
+    List.map
+      (fun (p : closure_param) ->
+         (p.cpname, Hashtbl.find_opt ctx.place_moved p.cpname))
+      params
+  in
+  List.iter
+    (fun (p : closure_param) ->
+       Hashtbl.remove ctx.place_moved p.cpname)
+    params;
+  let rec has_return_expr (x : expr) =
+    match x.edesc with
+    | Closure _ -> false
+    | If_expr (c, t, eopt) ->
+        has_return_expr c || has_return_block t
+        || (match eopt with
+            | Some b -> has_return_block b
+            | None -> false)
+    | Match_expr (scrut, arms) ->
+        has_return_expr scrut
+        || List.exists
+             (fun (arm : match_arm) -> has_return_block arm.body)
+             arms
+    | Binary (_, a, b) -> has_return_expr a || has_return_expr b
+    | Try _ when Sla_error.is_rattle_compat () -> true
+    | Unary (_, a) | Cast (a, _) | Ref a | Ref_mut a | Borrow a
+    | Deref a | Try a | Some_ctor a | Ok_ctor a | Err_ctor a ->
+        has_return_expr a
+    | Call (_, args) | Generic_call (_, _, args)
+    | Array_lit args ->
+        List.exists has_return_expr args
+    | Method_call (recv, _, args) ->
+        has_return_expr recv || List.exists has_return_expr args
+    | Assoc_call (_, _, args) ->
+        List.exists has_return_expr args
+    | Field (base, _) -> has_return_expr base
+    | Index (base, idx) ->
+        has_return_expr base || has_return_expr idx
+    | Struct_lit (_, fields, _) ->
+        List.exists (fun (_, v) -> has_return_expr v) fields
+    | Enum_lit (_, _, fields) ->
+        List.exists (fun (_, v) -> has_return_expr v) fields
+    | Unsafe_expr b -> has_return_block b
+    | _ -> false
+  and has_return_block (b : block) =
+    List.exists
+      (fun (st : stmt) ->
+         match st.sdesc with
+         | Return _ -> true
+         | Let (_, _, v) | Let_const (_, _, v)
+         | Expr_stmt v | Defer v ->
+             has_return_expr v
+         | Place_assign (place, _, v) ->
+             has_return_expr place || has_return_expr v
+         | While (c, body) ->
+             has_return_expr c || has_return_block body
+         | For (_, lo, hi, body) ->
+             has_return_expr lo || has_return_expr hi
+             || has_return_block body
+         | For_keys (_, recv, body) ->
+             has_return_expr recv || has_return_block body
+         | Block_stmt body | Arena_block body ->
+             has_return_block body
+         | _ -> false)
+      b.stmts
+    || (match b.tail with
+        | Some t -> has_return_expr t
+        | None -> false)
+  in
+  let closure_ret_slot =
+    if
+      Sla_error.is_rattle_compat () && has_return_expr body
+    then
+      match static_ty ctx body_env body with
+      | Some rty ->
+          let size =
+            match rty with
+            | Struct_ty _ | Enum_ty _ ->
+                aggregate_size ctx e.espan rty
+            | Vec_ty _ | Map_ty _ | Set_ty _ -> 32
+            | Array_ty (elem, n) ->
+                n * array_elem_stride ctx e.espan elem
+            | _ -> 16
+          in
+          let slot = aggregate_alloc ctx (max 16 size) in
+          let label = fresh_label ctx "CLOSURE_RET" in
+          ctx.closure_ret <- (slot, label, rty) :: ctx.closure_ret;
+          Some (slot, label, rty)
+      | None -> None
+    else None
+  in
   let result =
     match static_ty ctx body_env body with
     | Some (Prim Sa_types.Ptr) ->
@@ -20095,7 +22753,8 @@ and lower_closure_call ctx env (e : expr)
              (opnd, rty)
          | Struct_ty sname when is_builtin_lane_ty_name sname ->
              (opnd, rty)
-         | (Struct_ty _ | Enum_ty _ | Array_ty _ | Vec_ty _)
+         | (Struct_ty _ | Enum_ty _ | Array_ty _ | Vec_ty _
+           | Slice_ty _ | Ref_ty _ | Mut_ref_ty _)
            when Sla_error.is_rattle_compat () ->
              (opnd, rty)
          | _ ->
@@ -20106,6 +22765,43 @@ and lower_closure_call ctx env (e : expr)
                    integer/bool/float/string/void)"
                   (ty_name rty)))
   in
+  let result =
+    match closure_ret_slot with
+    | None -> result
+    | Some (slot, label, rty) ->
+        ctx.closure_ret <- List.tl ctx.closure_ret;
+        let (opnd, _rty) = result in
+        (match rty with
+         | Prim t ->
+             emit ctx
+               (Printf.sprintf "store %s+0, %s as %s" slot
+                  (operand_text opnd) (prim_name t))
+         | Struct_ty _ | Enum_ty _ ->
+             copy_bytes ctx slot (operand_text opnd)
+               (aggregate_size ctx e.espan rty)
+         | Vec_ty _ | Map_ty _ | Set_ty _ ->
+             copy_bytes ctx slot (operand_text opnd) 32
+         | _ ->
+             emit ctx
+               (Printf.sprintf "store %s+0, %s as ptr" slot
+                  (operand_text opnd)));
+        emit_label ctx label;
+        ctx.diverged <- false;
+        (match rty with
+         | Prim t ->
+             let r = fresh_reg ctx in
+             emit ctx
+               (Printf.sprintf "%s = load %s+0 as %s" r slot
+                  (prim_name t));
+             (Reg r, rty)
+         | _ -> (Reg slot, rty))
+  in
+  List.iter
+    (fun (name, saved) ->
+       match saved with
+       | Some how -> Hashtbl.replace ctx.place_moved name how
+       | None -> Hashtbl.remove ctx.place_moved name)
+    saved_moved;
   ctx.closure_depth <- ctx.closure_depth - 1;
   result
 
@@ -20253,6 +22949,29 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
           | _ -> operand_text opnd
         in
         ("__sla_opt_default", (text, payload, true)) :: env
+    | (Ref_ty inner | Mut_ref_ty inner)
+      when Sla_error.is_rattle_compat () ->
+        (* [l.last().unwrap_or(&(0, 0))] (bob flat.rt):
+           the default borrow word is the tuple home. *)
+        let (h, ty) = aggregate_home ctx env d in
+        if ty <> inner && ty <> payload then
+          err d.espan
+            ("unwrap_or default has type " ^ ty_name ty
+             ^ ", expected " ^ ty_name payload);
+        ("__sla_opt_default", (h, payload, true)) :: env
+    | Vec_ty elem when Sla_error.is_rattle_compat () ->
+        (* [tris.unwrap_or(Vec::new())] with
+           [Option<Vec<Vec<u64>>>] (bob csg.rt): the default
+           Vec home binds like an aggregate default. *)
+        let (h, selem) =
+          lower_vec_value ctx env ~expected:elem d
+        in
+        if Vec_ty selem <> payload then
+          err d.espan
+            (Printf.sprintf
+               "unwrap_or default has type %s, expected %s"
+               (ty_name (Vec_ty selem)) (ty_name payload));
+        ("__sla_opt_default", (h, payload, true)) :: env
     | _ ->
         err d.espan
           (Printf.sprintf
@@ -20276,6 +22995,28 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
     (l_some, l_none, l_end)
   in
   match (mname, args) with
+  | "iter", [] when Sla_error.is_rattle_compat () ->
+      (* slabob bob-feed: [Option<T>.iter()] (bob lang.rt
+         reads) materialises a 0/1-element snapshot behind
+         the usual iterator descriptor, like array/slice
+         iter; the element is a value copy. *)
+      Sla_error.warn e.espan
+        "Option.iter() materialises a snapshot copy in the \
+         slabob subset (downgrade: writes through the \
+         element do not land in the Option; proof omitted)";
+      let tag = fresh_reg ctx in
+      emit ctx ((tag) ^ " = load " ^ (home) ^ "+0 as i64");
+      let is_some = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = eq %s, %Ld" is_some tag some_disc);
+      let len = fresh_reg ctx in
+      emit ctx (len ^ " = " ^ is_some ^ " as u64");
+      let desc =
+        packed_iter_make ctx e.espan
+          (addr_of ctx home payload_off) len payload
+          (vec_elem_stride ctx e.espan payload)
+      in
+      (Reg desc, Iter_ty payload)
   | "is_some", [] ->
       let tag = fresh_reg ctx in
       emit ctx ((tag) ^ " = load " ^ (home) ^ "+0 as i64");
@@ -20298,6 +23039,15 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
       (Reg c, Prim Sa_types.I1)
   | "is_some", _ | "is_none", _ ->
       err e.espan ((mname) ^ " takes no arguments")
+  | "take", [] when Sla_error.is_rattle_compat () ->
+      let dst = aggregate_alloc ctx el.el_size in
+      copy_bytes ctx dst home el.el_size;
+      let (_, none_disc, _, _) =
+        List.find (fun (n, _, _, _) -> n = "None") el.el_variants
+      in
+      emit ctx
+        (Printf.sprintf "store %s+0, %Ld as i64" home none_disc);
+      (Reg dst, Enum_ty tname)
   | "unwrap", [] ->
       (match payload with
        | Prim Sa_types.Ptr ->
@@ -20634,6 +23384,35 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
   | "unwrap_or_else", _ ->
       err e.espan
         "unwrap_or_else takes exactly one argument (a closure)"
+  | "or_else", [ c ] when Sla_error.is_rattle_compat () ->
+      (* slabob bob-feed: [find(u, other).or_else(|| find(u,
+         false))] (bob lang.rt) *)
+      let (params, body, denv) = opt_closure c in
+      if params <> [] then
+        err e.espan
+          "Option.or_else takes a zero-parameter closure in \
+           sla unit 13";
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in sla unit 13 \
+           (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result = make_result_slot ctx e.espan (Enum_ty tname) 1 in
+      let (l_some, l_none, l_end) = branch_on_tag () in
+      emit_label ctx l_some;
+      (match result with
+       | `Agg (dst, _) ->
+           copy_aggregate ctx e.espan dst home (Enum_ty tname)
+       | _ -> assert false);
+      emit_terminator ctx ("jmp " ^ (l_end));
+      emit_label ctx l_none;
+      lower_block_into ctx denv { stmts = []; tail = Some body } result;
+      emit_terminator ctx ("jmp " ^ (l_end));
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      result_operand result
+  | "or_else", _ ->
+      err e.espan "or_else takes exactly one argument (a closure)"
   | "map", [ c ] ->
       let u =
         match opt_closure_result_ty ctx env payload c with
@@ -20686,15 +23465,39 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
          payloads included), None yields the default,
          evaluated only on that branch. *)
       let u =
-        match opt_closure_result_ty ctx env payload c with
-        | Some u -> u
-        | None -> (
-            match static_ty ctx env d with
-            | Some u -> u
-            | None ->
-                err e.espan
-                  "cannot infer the Option.map_or result type \
-                   in the slabob subset")
+        let u0 =
+          match opt_closure_result_ty ctx env payload c with
+          | Some u -> u
+          | None -> (
+              match static_ty ctx env d with
+              | Some u -> u
+              | None ->
+                  err e.espan
+                    "cannot infer the Option.map_or result type \
+                     in the slabob subset")
+        in
+        (* take.map_or default Mesh, closure Box borrow
+           (bob export.rt): unify as a Mesh borrow. *)
+        match (u0, static_ty ctx env d) with
+        | (Ref_ty (Box_ty t) | Mut_ref_ty (Box_ty t)),
+          Some (Ref_ty t2 | Mut_ref_ty t2)
+          when t = t2 ->
+            Ref_ty t
+        | (Ref_ty (Box_ty t) | Mut_ref_ty (Box_ty t)), Some t2
+          when t = t2 ->
+            Ref_ty t
+        | _ -> u0
+      in
+      let u =
+        match (u, d.edesc) with
+        | (Ref_ty (Vec_ty elem) | Ref_ty (Array_ty (elem, _))),
+          Ref { edesc = Array_lit []; _ } ->
+            Slice_ty elem
+        | ( Mut_ref_ty (Vec_ty elem)
+          | Mut_ref_ty (Array_ty (elem, _)) ),
+          Ref { edesc = Array_lit []; _ } ->
+            Slice_ty elem
+        | _ -> u
       in
       let (params, body, denv) = opt_closure c in
       let pname =
@@ -20916,17 +23719,21 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
       emit_label ctx l_end;
       ctx.closure_depth <- ctx.closure_depth - 1;
       (Reg result_home, Enum_ty tname)
-  | "is_some_and", [ c ] when Sla_error.is_rattle_compat () ->
+  | ("is_some_and" | "is_none_or"), [ c ]
+    when Sla_error.is_rattle_compat () ->
       (* slabob r9c2 (bob 12 sites): [Some] runs the closure
          on the payload, [None] is false; the receiver is
-         borrowed, not consumed. *)
+         borrowed, not consumed.  [is_none_or] (bob
+         text.rt:502) is the mirror: [None] is true. *)
       let (params, body, denv) = opt_closure c in
       let pname =
         match params with
         | [ p ] -> p.cpname
         | _ ->
             err e.espan
-              "Option.is_some_and takes a one-parameter                closure in the slabob subset"
+              ("Option." ^ mname
+               ^ " takes a one-parameter closure in the \
+                  slabob subset")
       in
       if ctx.closure_depth >= 64 then
         err e.espan
@@ -20934,7 +23741,10 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
       ctx.closure_depth <- ctx.closure_depth + 1;
       let slot = fresh_reg ctx in
       emit ctx (slot ^ " = stack_alloc 8");
-      emit ctx ("store " ^ slot ^ "+0, 0 as u64");
+      emit ctx
+        ("store " ^ slot ^ "+0, "
+         ^ (if mname = "is_none_or" then "1" else "0")
+         ^ " as u64");
       let (l_some, l_none, l_end) = branch_on_tag () in
       emit_label ctx l_some;
       let env' =
@@ -20948,8 +23758,9 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
       if cty <> Prim Sa_types.I1 then
         err body.espan
           (Printf.sprintf
-             "Option.is_some_and closure returns %s; it must               return bool in the slabob subset"
-             (ty_name cty));
+             "Option.%s closure returns %s; it must return \
+              bool in the slabob subset"
+             mname (ty_name cty));
       let cv = fresh_reg ctx in
       emit ctx
         (cv ^ " = ne " ^ operand_text cond ^ ", 0");
@@ -21135,6 +23946,7 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, err_ty)
      (aggregate_home above already rejects a moved receiver). *)
   (match mname with
    | "unwrap" | "unwrap_or" | "expect" | "unwrap_or_else"
+   | "unwrap_or_default"
    | "map" | "and_then" | "map_err" | "ok" | "err"
      when ty_is_owned ctx e.espan [] ok_ty
           || ty_is_owned ctx e.espan [] err_ty -> (
@@ -21181,6 +23993,15 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, err_ty)
         emit ctx
           (Printf.sprintf "store %s+%d, %s as %s" dst_home
              dst_off r (prim_name t))
+    | Vec_ty _ | Map_ty _ | Set_ty _ ->
+        (* slabob bob-feed: [parse(..).map_err(..)] moves the
+           [Vec<Stmt>] payload home (32 bytes) verbatim. *)
+        copy_bytes ctx (addr_of ctx dst_home dst_off)
+          (addr_of ctx src_home src_off) 32
+    | Array_ty (elem, n) ->
+        copy_bytes ctx (addr_of ctx dst_home dst_off)
+          (addr_of ctx src_home src_off)
+          (n * const_elem_stride ctx e.espan elem)
     | Ref_ty _ | Mut_ref_ty _ | Raw_ptr | Rc_ty _ | Box_ty _
     | Refcell_ty _ ->
         let r = fresh_reg ctx in
@@ -21196,6 +24017,17 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, err_ty)
           (addr_of ctx src_home src_off) ty
   in
   let bind_param denv ty off pname =
+    (* slabob bob-feed: a closure parameter shadows an outer
+       binding of the same name ([|m| m.dup()] after
+       [Arc::try_unwrap(m)]); the outer move mark must not
+       reject reads of the parameter. *)
+    Hashtbl.filter_map_inplace
+      (fun place how ->
+         if place = pname
+            || String.starts_with ~prefix:(pname ^ ".") place
+         then None
+         else Some how)
+      ctx.place_moved;
     match ty with
     | Prim Sa_types.Void ->
         (pname, ("0", Prim Sa_types.Void, false)) :: denv
@@ -21373,6 +24205,44 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, err_ty)
   | "unwrap_or", _ -> err e.espan "unwrap_or takes exactly one argument"
   (* slabob r8a: Result combinators, rattle only (plain SLA
      keeps the unit-14 surface above and this rejection). *)
+  | "unwrap_or_default", [] when Sla_error.is_rattle_compat () ->
+      (* slabob bob-feed: [read_bytes(..).unwrap_or_default()]
+         (bob cli.rt memory); the default is the zero value
+         of the ok payload. *)
+      let d =
+        match ok_ty with
+        | Prim Sa_types.Ptr ->
+            { edesc = Assoc_call ("String", "new", []);
+              espan = e.espan }
+        | Prim Sa_types.I1 ->
+            { edesc = Bool_lit false; espan = e.espan }
+        | Prim (Sa_types.F32 | Sa_types.F64) ->
+            { edesc = Float_lit (0.0, None); espan = e.espan }
+        | Vec_ty _ ->
+            { edesc = Assoc_call ("Vec", "new", []);
+              espan = e.espan }
+        | Prim _ ->
+            { edesc = Int_lit ("0", None); espan = e.espan }
+        | _ ->
+            err e.espan
+              "Result.unwrap_or_default needs a zero-valued ok \
+               payload in the slabob subset"
+      in
+      let result = make_result_slot ctx e.espan ok_ty 1 in
+      let (l_ok, l_err, l_end) = branch_on_tag () in
+      emit_label ctx l_ok;
+      let env' =
+        bind_param env ok_ty ok_off "__sla_res_payload"
+      in
+      lower_block_into ctx env' (payload_tail "__sla_res_payload")
+        result;
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_err;
+      lower_block_into ctx env { stmts = []; tail = Some d }
+        result;
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      result_operand result
   | "expect", [ _msg ] when Sla_error.is_rattle_compat () ->
       (* The message is not printed (no Display surface for
          the error payload here); the panic code matches
@@ -21418,9 +24288,26 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, err_ty)
         result;
       emit_terminator ctx ("jmp " ^ l_end);
       emit_label ctx l_err;
+      (* bind_param clears the shadowed outer move mark so
+         the closure body can read its parameter; restore it
+         afterwards so the outer binding is not dropped a
+         second time at function exit. *)
+      let saved_moved =
+        Hashtbl.fold
+          (fun place how acc ->
+             if place = pname
+                || String.starts_with ~prefix:(pname ^ ".") place
+             then (place, how) :: acc
+             else acc)
+          ctx.place_moved []
+      in
       let env'' = bind_param denv err_ty err_off pname in
       lower_block_into ctx env'' { stmts = []; tail = Some body }
         result;
+      List.iter
+        (fun (place, how) ->
+           Hashtbl.replace ctx.place_moved place how)
+        saved_moved;
       emit_terminator ctx ("jmp " ^ l_end);
       emit_label ctx l_end;
       ctx.closure_depth <- ctx.closure_depth - 1;
@@ -21589,7 +24476,15 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, err_ty)
       let (l_ok, l_err, l_end) = branch_on_tag () in
       emit_label ctx l_ok;
       let env' = bind_param denv ok_ty ok_off pname in
+      (* slabob bob-feed: [img.and_then(|img| ..)] -- the
+         parameter shadows the consumed receiver name; its
+         move mark must not leak into the closure body. *)
+      let saved_moved = Hashtbl.find_opt ctx.place_moved pname in
+      Hashtbl.remove ctx.place_moved pname;
       let (src, sty) = aggregate_home ctx env' body in
+      (match saved_moved with
+       | Some how -> Hashtbl.replace ctx.place_moved pname how
+       | None -> Hashtbl.remove ctx.place_moved pname);
       if sty <> rty then
         err body.espan
           ("Result.and_then closure returns " ^ ty_name sty
@@ -22015,6 +24910,66 @@ and lower_prim_builtin ctx env (e : expr) recv
               transcendental surface need an SA float op and \\
               stay loud)"
              mname)
+  end else if
+    is_integer_ty t
+    && List.mem mname
+         [ "is_ascii_alphabetic"; "is_ascii_digit";
+           "is_ascii_alphanumeric"; "is_ascii_lowercase";
+           "is_ascii_uppercase"; "is_ascii_whitespace";
+           "is_ascii" ]
+  then begin
+    arity 0;
+    let a = eval_recv () in
+    let in_range lo hi =
+      let ge = emit_op (cmp_op `Ge) a (string_of_int lo) in
+      let le = emit_op (cmp_op `Le) a (string_of_int hi) in
+      emit_op "and" ge le
+    in
+    let r =
+      match mname with
+      | "is_ascii_digit" -> in_range 48 57
+      | "is_ascii_lowercase" -> in_range 97 122
+      | "is_ascii_uppercase" -> in_range 65 90
+      | "is_ascii_alphabetic" ->
+          emit_op "or" (in_range 97 122) (in_range 65 90)
+      | "is_ascii_alphanumeric" ->
+          emit_op "or" (in_range 48 57)
+            (emit_op "or" (in_range 97 122) (in_range 65 90))
+      | "is_ascii" -> in_range 0 127
+      | _ ->
+          (* whitespace: space, tab, LF, FF, CR *)
+          List.fold_left
+            (fun acc c ->
+               emit_op "or" acc
+                 (emit_op "eq" a (string_of_int c)))
+            (emit_op "eq" a "32")
+            [ 9; 10; 12; 13 ]
+    in
+    (Reg r, Prim Sa_types.I1)
+  end else if
+    is_integer_ty t
+    && (mname = "to_ascii_lowercase"
+        || mname = "to_ascii_uppercase")
+  then begin
+    (* char/u8 ASCII case fold (bob text.rt:625
+       [c.to_ascii_lowercase()] over [s.chars()]): only the
+       ASCII letter range moves by 32, every other value
+       (including non-ASCII chars) is unchanged. *)
+    arity 0;
+    let a = eval_recv () in
+    let (lo, hi) =
+      if mname = "to_ascii_lowercase" then (65, 90) else (97, 122)
+    in
+    let ge = emit_op (cmp_op `Ge) a (string_of_int lo) in
+    let le = emit_op (cmp_op `Le) a (string_of_int hi) in
+    let in_range = emit_op "and" ge le in
+    let delta = emit_op "mul" in_range "32" in
+    let r =
+      emit_op
+        (if mname = "to_ascii_lowercase" then "add" else "sub")
+        a delta
+    in
+    (Reg (wrap_text r), Prim t)
   end else if is_integer_ty t then begin
     match checked_op_of mname with
     | Some op
@@ -22255,6 +25210,161 @@ and lower_prim_builtin ctx env (e : expr) recv
                    byte)
             done;
             (Reg home, Array_ty (Prim Sa_types.U8, n))
+        | "leading_zeros" | "trailing_zeros" | "count_ones" ->
+            (* slabob bob-feed: bit counts (bob lang.rt twice);
+               unrolled over the receiver width, u32 result *)
+            arity 0;
+            let a = eval_recv () in
+            let bits =
+              if width >= 64 then a
+              else
+                emit_op "and" a
+                  (string_of_int ((1 lsl width) - 1))
+            in
+            let result = ref (string_of_int width) in
+            if mname = "count_ones" then begin
+              result := "0";
+              for k = 0 to width - 1 do
+                let shifted =
+                  if k = 0 then bits
+                  else emit_op "lshr" bits (string_of_int k)
+                in
+                let bit = emit_op "and" shifted "1" in
+                result := emit_op "add" !result bit
+              done
+            end else begin
+              let ks =
+                if mname = "leading_zeros" then
+                  List.init width Fun.id
+                else List.init width (fun i -> width - 1 - i)
+              in
+              List.iter
+                (fun k ->
+                   let shifted =
+                     if k = 0 then bits
+                     else emit_op "lshr" bits (string_of_int k)
+                   in
+                   let bit = emit_op "and" shifted "1" in
+                   let cond = emit_op "eq" bit "1" in
+                   let value =
+                     if mname = "leading_zeros" then
+                       string_of_int (width - 1 - k)
+                     else string_of_int k
+                   in
+                   result :=
+                     select cond value !result Sa_types.U32)
+                ks
+            end;
+            (wrap ctx e.espan (Reg !result) Sa_types.U32,
+             Prim Sa_types.U32)
+        | "next_power_of_two" ->
+            arity 0;
+            let a = eval_recv () in
+            let masked =
+              if width >= 64 then a
+              else
+                emit_op "and" a
+                  (string_of_int ((1 lsl width) - 1))
+            in
+            let vm1 = emit_op "sub" masked "1" in
+            let lz = ref (string_of_int width) in
+            for k = 0 to width - 1 do
+              let shifted =
+                if k = 0 then vm1
+                else emit_op "lshr" vm1 (string_of_int k)
+              in
+              let bit = emit_op "and" shifted "1" in
+              let is_one = emit_op "eq" bit "1" in
+              lz :=
+                select is_one
+                  (string_of_int (width - 1 - k)) !lz
+                  Sa_types.U64
+            done;
+            let shift =
+              emit_op "sub" (string_of_int width) !lz
+            in
+            let pow2 = emit_op "shl" "1" shift in
+            let le_one = emit_op "ule" masked "1" in
+            let result = select le_one "1" pow2 Sa_types.U64
+            in
+            (Reg (wrap_text result), Prim t)
+        | "reverse_bits" | "swap_bytes" ->
+            arity 0;
+            let a = eval_recv () in
+            let bits =
+              if width >= 64 then a
+              else
+                emit_op "and" a
+                  (string_of_int ((1 lsl width) - 1))
+            in
+            let result = ref "0" in
+            if mname = "reverse_bits" then begin
+              for k = 0 to width - 1 do
+                let shifted =
+                  if k = 0 then bits
+                  else emit_op "lshr" bits (string_of_int k)
+                in
+                let bit = emit_op "and" shifted "1" in
+                let placed =
+                  emit_op "shl" bit
+                    (string_of_int (width - 1 - k))
+                in
+                result := emit_op "or" !result placed
+              done
+            end else begin
+              let nbytes = width / 8 in
+              for i = 0 to nbytes - 1 do
+                let shifted =
+                  if i = 0 then bits
+                  else emit_op "lshr" bits (string_of_int (i * 8))
+                in
+                let byte = emit_op "and" shifted "255" in
+                let placed =
+                  emit_op "shl" byte
+                    (string_of_int ((nbytes - 1 - i) * 8))
+                in
+                result := emit_op "or" !result placed
+              done
+            end;
+            (Reg (wrap_text !result), Prim t)
+        | ("rem_euclid" | "div_euclid") ->
+            arity 1;
+            let a = eval_recv () in
+            let b = eval_arg (List.hd args) (Prim t) in
+            if not signed then
+              (Reg
+                 (wrap_text
+                    (emit_op
+                       (if mname = "rem_euclid" then "urem"
+                        else "udiv")
+                       a b)),
+               Prim t)
+            else begin
+              let q = emit_op "sdiv" a b in
+              let r = emit_op "srem" a b in
+              let r_neg = emit_op "slt" r "0" in
+              if mname = "rem_euclid" then begin
+                let b_neg = emit_op "slt" b "0" in
+                let neg_b = emit_un "neg" b in
+                let abs_b = select b_neg neg_b b t in
+                let adj = emit_op "add" r abs_b in
+                (Reg (wrap_text (select r_neg adj r t)), Prim t)
+              end else begin
+                let b_pos = emit_op "sgt" b "0" in
+                let qm1 = emit_op "sub" q "1" in
+                let qp1 = emit_op "add" q "1" in
+                let adj = select b_pos qm1 qp1 t in
+                (Reg (wrap_text (select r_neg adj q t)), Prim t)
+              end
+            end
+        | "abs_diff" ->
+            arity 1;
+            let a = eval_recv () in
+            let b = eval_arg (List.hd args) (Prim t) in
+            let ge = emit_op (cmp_op `Ge) a b in
+            let d1 = emit_op "sub" a b in
+            let d2 = emit_op "sub" b a in
+            (Reg (wrap_text (select ge d1 d2 t)), Prim t)
         | "clamp" ->
             arity 2;
             let a = eval_recv () in
@@ -22405,11 +25515,11 @@ and lower_float_method ctx env (e : expr) recv ft mname args
       emit ctx (r ^ " = bitcast " ^ m ^ " as f64");
       (Reg r, Prim ft)
   | "to_bits", [] ->
-      if ft <> Sa_types.F64 then
-        err e.espan
-          "f32::to_bits is not in the slabob subset yet \
-           (recorded blocker; f64::to_bits is modelled)";
-      (Reg (bits ()), Prim Sa_types.U64)
+      if ft = Sa_types.F32 then begin
+        let r = fresh_reg ctx in
+        emit ctx (r ^ " = bitcast " ^ x ^ " as u32");
+        (Reg r, Prim Sa_types.U32)
+      end else (Reg (bits ()), Prim Sa_types.U64)
   | "sqrt", [] -> math1 "sa_math_sqrt"
   | "floor", [] -> math1 "sa_math_floor"
   | "ceil", [] -> math1 "sa_math_ceil"
@@ -22569,6 +25679,99 @@ and lower_float_method ctx env (e : expr) recv ft mname args
         r
       in
       (Reg (select gt hi inner), Prim ft)
+  | ("next_up" | "next_down"), [] ->
+      (* Rust next_up/next_down via bit pattern step *)
+      let down = mname = "next_down" in
+      let (sign_bit, inf_bits, bit_ty) =
+        if ft = Sa_types.F32 then
+          ("2147483648", "2139095040", "u32")
+        else ("9223372036854775808", "9218868437227405312", "u64")
+      in
+      let b = fresh_reg ctx in
+      emit ctx (b ^ " = bitcast " ^ x ^ " as " ^ bit_ty);
+      let sign = fresh_reg ctx in
+      emit ctx (sign ^ " = and " ^ b ^ ", " ^ sign_bit);
+      let masked = fresh_reg ctx in
+      emit ctx
+        (masked ^ " = and " ^ b ^ ", "
+         ^ (if ft = Sa_types.F32 then "2147483647"
+            else "9223372036854775807"));
+      let is_neg = fresh_reg ctx in
+      emit ctx (is_neg ^ " = ne " ^ sign ^ ", 0");
+      let is_zero = fresh_reg ctx in
+      emit ctx (is_zero ^ " = eq " ^ masked ^ ", 0");
+      let is_inf = fresh_reg ctx in
+      emit ctx (is_inf ^ " = eq " ^ masked ^ ", " ^ inf_bits);
+      let is_nan = is_nan_r () in
+      let isel cond t f =
+        let result = fresh_reg ctx in
+        emit ctx (result ^ " = 0 as i64");
+        let l_t = fresh_label ctx "NXT_T" in
+        let l_e = fresh_label ctx "NXT_E" in
+        let l_end = fresh_label ctx "NXT_END" in
+        emit_terminator ctx ("br " ^ cond ^ " -> " ^ l_t ^ ", " ^ l_e);
+        emit_label ctx l_t;
+        emit ctx (result ^ " = " ^ t);
+        emit_terminator ctx ("jmp " ^ l_end);
+        emit_label ctx l_e;
+        emit ctx (result ^ " = " ^ f);
+        emit_terminator ctx ("jmp " ^ l_end);
+        emit_label ctx l_end;
+        result
+      in
+      let bp1 = fresh_reg ctx in
+      emit ctx (bp1 ^ " = add " ^ b ^ ", 1");
+      let bm1 = fresh_reg ctx in
+      emit ctx (bm1 ^ " = sub " ^ b ^ ", 1");
+      (* step away/toward zero by direction and sign *)
+      let stepped =
+        if down then isel is_neg bp1 bm1 else isel is_neg bm1 bp1
+      in
+      let zero_bits =
+        if down then begin
+          let r = fresh_reg ctx in
+          emit ctx (r ^ " = or " ^ sign_bit ^ ", 1");
+          r
+        end else "1"
+      in
+      let inf_bits' =
+        (* toward finite: max finite; away: stays inf *)
+        let toward =
+          if down then isel is_neg b bm1 else isel is_neg bp1 b
+        in
+        toward
+      in
+      let r1 = isel is_zero zero_bits stepped in
+      let r2 = isel is_inf inf_bits' r1 in
+      let r3 = isel is_nan b r2 in
+      let v = fresh_reg ctx in
+      emit ctx
+        (v ^ " = bitcast " ^ r3 ^ " as "
+         ^ (if ft = Sa_types.F32 then "f32" else "f64"));
+      (Reg v, Prim ft)
+  | (("op_add" | "op_sub" | "op_mul" | "op_div" | "op_rem"
+     | "add" | "sub" | "mul" | "div" | "rem") as opname), [ a ]
+    when Sla_error.is_rattle_compat () -> (
+      match static_ty ctx env a with
+      | Some (Struct_ty sname) ->
+          let (home, _ty) = aggregate_home ctx env a in
+          let y = fresh_reg ctx in
+          emit ctx (y ^ " = load " ^ home ^ "+0 as f64");
+          let fop =
+            match opname with
+            | "op_add" | "add" -> "fadd"
+            | "op_sub" | "sub" -> "fsub"
+            | "op_mul" | "mul" -> "fmul"
+            | "op_div" | "div" -> "fdiv"
+            | _ -> "frem"
+          in
+          let r = fbin fop y in
+          let out = aggregate_alloc ctx 8 in
+          emit ctx ("store " ^ out ^ "+0, " ^ r ^ " as f64");
+          (Reg out, Struct_ty sname)
+      | _ ->
+          err e.espan
+            (Printf.sprintf "f64 has no method '%s'" mname))
   | "hypot", [ a ] ->
       let y = arg_f64 a in
       let xx = fbin "fmul" x in
@@ -22857,6 +26060,320 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                           espan = e.espan } },
                   Some { stmts = []; tail = Some d } );
             espan = e.espan }
+    | _, ("len" | "is_empty"), []
+      when (match static_ty ctx env recv with
+            | Some (Struct_ty n)
+            | Some (Ref_ty (Struct_ty n))
+            | Some (Mut_ref_ty (Struct_ty n)) ->
+                String.starts_with ~prefix:"__SlaArr" n
+            | _ -> false) ->
+        let sname =
+          match static_ty ctx env recv with
+          | Some (Struct_ty n) | Some (Ref_ty (Struct_ty n))
+          | Some (Mut_ref_ty (Struct_ty n)) -> n
+          | _ -> assert false
+        in
+        let n =
+          List.length (struct_layout ctx e.espan sname).sl_fields
+        in
+        if mname = "len" then
+          (Imm (string_of_int n), Prim Sa_types.I32)
+        else (Imm (if n = 0 then "1" else "0"), Prim Sa_types.I1)
+    | _, _, _
+      when (match static_ty ctx env recv with
+            | Some (Rc_ty (_, Vec_ty _)) ->
+                not
+                  (List.mem mname
+                     [ "clone"; "strong_count"; "weak_count";
+                       "downgrade"; "upgrade" ])
+            | _ -> false) ->
+        lower_method_call_rest ctx env e
+          { recv with edesc = Deref recv } mname args
+    | _, "map", [ c ]
+      when (match static_ty ctx env recv with
+            | Some (Struct_ty n)
+            | Some (Ref_ty (Struct_ty n))
+            | Some (Mut_ref_ty (Struct_ty n)) ->
+                String.starts_with ~prefix:"__SlaArr" n
+            | _ -> false) ->
+        (* [t.map(|x| ..)] on a fixed array in container
+           spelling: elementwise closure into a fresh
+           array home. *)
+        let sname =
+          match static_ty ctx env recv with
+          | Some (Struct_ty n) | Some (Ref_ty (Struct_ty n))
+          | Some (Mut_ref_ty (Struct_ty n)) -> n
+          | _ -> assert false
+        in
+        let sl = struct_layout ctx e.espan sname in
+        let elem =
+          match sl.sl_fields with
+          | (_, fty, _) :: _ -> fty
+          | [] -> Prim Sa_types.I64
+        in
+        let (home, _) = aggregate_home ctx env recv in
+        let n = List.length sl.sl_fields in
+        let result = aggregate_alloc ctx (max 16 sl.sl_size) in
+        let rty = ref elem in
+        List.iteri
+          (fun i (_, _fty, off) ->
+             let elem_expr =
+               { edesc =
+                   Index
+                     ( recv,
+                       { edesc =
+                           Int_lit (string_of_int i, None);
+                         espan = e.espan } );
+                 espan = e.espan }
+             in
+             ignore home;
+             ignore off;
+             let (opnd, ty) =
+               lower_closure_call ctx env e
+                 (match c.edesc with
+                  | Closure (params, _) -> params
+                  | _ ->
+                      err e.espan
+                        "array map takes a closure literal")
+                 (match c.edesc with
+                  | Closure (_, body) -> body
+                  | _ -> assert false)
+                 env [ elem_expr ]
+             in
+             rty := ty;
+             (match ty with
+              | Prim t ->
+                  emit ctx
+                    (Printf.sprintf "store %s+%d, %s as %s"
+                       result
+                       (i * array_elem_stride ctx e.espan ty)
+                       (operand_text opnd) (prim_name t))
+              | Struct_ty _ | Enum_ty _ ->
+                  copy_bytes ctx
+                    (addr_of ctx result
+                       (i * aggregate_size ctx e.espan ty))
+                    (operand_text opnd)
+                    (aggregate_size ctx e.espan ty)
+              | _ ->
+                  emit ctx
+                    (Printf.sprintf "store %s+%d, %s as ptr"
+                       result (i * 8) (operand_text opnd))))
+          sl.sl_fields;
+        (Reg result, Array_ty (!rty, n))
+    | _, ("iter" | "iter_mut"), []
+      when (match static_ty ctx env recv with
+            | Some (Struct_ty n) ->
+                String.starts_with ~prefix:"__SlaArr" n
+            | _ -> false) ->
+        let n =
+          match static_ty ctx env recv with
+          | Some (Struct_ty n) -> n
+          | _ -> assert false
+        in
+        let (home, _) = aggregate_home ctx env recv in
+        let sl = struct_layout ctx e.espan n in
+        let elem =
+          match sl.sl_fields with
+          | (_, fty, _) :: _ -> fty
+          | [] -> Prim Sa_types.I64
+        in
+        (Reg
+           (packed_iter_make ctx e.espan home
+              (string_of_int (List.length sl.sl_fields)) elem
+              (array_elem_stride ctx e.espan elem)),
+         Iter_ty elem)
+    | Int_lit (_, None), _, _
+      when List.exists
+             (fun a ->
+                match static_ty ctx env a with
+                | Some (Prim t) ->
+                    slabob_prim_user_methods ctx t mname <> []
+                | _ -> false)
+             args ->
+        let t =
+          List.find_map
+            (fun a ->
+               match static_ty ctx env a with
+               | Some (Prim t)
+                 when slabob_prim_user_methods ctx t mname <> [] ->
+                   Some t
+               | _ -> None)
+            args
+          |> Option.get
+        in
+        (match slabob_prim_user_methods ctx t mname with
+         | [ (_, (f, (Self_copy | Self_ref | Self_mut))) ] ->
+             let (opnd, rty) =
+               lower_expr ctx env ~expected:(Some (Prim t)) recv
+             in
+             let recv_text =
+               operand_text
+                 (coerce ctx recv.espan opnd rty (Prim t))
+             in
+             lower_user_call ctx env e f args (Some recv_text)
+         | _ ->
+             lower_method_call_rest ctx env e recv mname args)
+    | _, "debug", []
+      when (match static_ty ctx env recv with
+            | Some (Struct_ty n) ->
+                String.starts_with ~prefix:"__SlaPair" n
+                || String.starts_with ~prefix:"__SlaTuple" n
+            | _ -> false) ->
+        let n =
+          match static_ty ctx env recv with
+          | Some (Struct_ty n) -> n
+          | _ -> assert false
+        in
+        let sl = struct_layout ctx e.espan n in
+        let fmt =
+          "("
+          ^ String.concat ", "
+              (List.map (fun _ -> "{:?}") sl.sl_fields)
+          ^ ")"
+        in
+        let args =
+          List.mapi
+            (fun i _ ->
+               { edesc = Field (recv, string_of_int i);
+                 espan = e.espan })
+            sl.sl_fields
+        in
+        lower_expr ctx env ~expected:None
+          { edesc =
+              Call
+                ( "format",
+                  { edesc = String_lit fmt; espan = e.espan }
+                  :: args );
+            espan = e.espan }
+    | _, "chars", []
+      when (match static_ty ctx env recv with
+            | Some (Prim Sa_types.Ptr) -> true
+            | _ -> false) ->
+        (* [s.chars()] (bob export.rt Xml): materialise the
+           UTF-8 codepoints into a Vec<u32> the for-loop
+           index desugar walks. *)
+        let sp = e.espan in
+        let ident n = { edesc = Ident n; espan = sp } in
+        let int n =
+          { edesc = Int_lit (string_of_int n, Some Sa_types.U32);
+            espan = sp }
+        in
+        let bin op a b = { edesc = Binary (op, a, b); espan = sp } in
+        let byte_at k =
+          { edesc =
+              Cast
+                ( { edesc =
+                      Index
+                        ( { edesc =
+                              Method_call
+                                (ident "__chars_s", "as_bytes", []);
+                            espan = sp },
+                          bin Add (ident "__chars_i")
+                            { edesc =
+                                Int_lit
+                                  (string_of_int k, None);
+                              espan = sp } );
+                    espan = sp },
+                  Prim Sa_types.U32 );
+            espan = sp }
+        in
+        let push v =
+          { sdesc =
+              Expr_stmt
+                { edesc =
+                    Method_call (ident "__chars_out", "push", [ v ]);
+                  espan = sp };
+            sspan = sp }
+        in
+        let adv k =
+          { sdesc =
+              Place_assign
+                ( ident "__chars_i", Some Add,
+                  { edesc = Int_lit (string_of_int k, None);
+                    espan = sp } );
+            sspan = sp }
+        in
+        let cont byte mask shift =
+          bin Shl
+            (bin Bit_and (byte_at byte) (int mask))
+            (int shift)
+        in
+        let branch cond stmts else_stmts =
+          { sdesc =
+              Expr_stmt
+                { edesc =
+                    If_expr
+                      ( cond,
+                        { stmts; tail = None },
+                        Some { stmts = else_stmts; tail = None } );
+                  espan = sp };
+            sspan = sp }
+        in
+        let decode =
+          branch
+            (bin Lt (byte_at 0) (int 128))
+            [ push (byte_at 0); adv 1 ]
+            [ branch
+                (bin Lt (byte_at 0) (int 224))
+                [ push
+                    (bin Bit_or
+                       (cont 0 31 6)
+                       (bin Bit_and (byte_at 1) (int 63)));
+                  adv 2 ]
+                [ branch
+                    (bin Lt (byte_at 0) (int 240))
+                    [ push
+                        (bin Bit_or
+                           (bin Bit_or (cont 0 15 12)
+                              (cont 1 63 6))
+                           (bin Bit_and (byte_at 2) (int 63)));
+                      adv 3 ]
+                    [ push
+                        (bin Bit_or
+                           (bin Bit_or (cont 0 7 18)
+                              (cont 1 63 12))
+                           (bin Bit_or (cont 2 63 6)
+                              (bin Bit_and (byte_at 3)
+                                 (int 63))));
+                      adv 4 ] ] ]
+        in
+        let synth =
+          { edesc =
+              If_expr
+                ( { edesc = Bool_lit true; espan = sp },
+                  { stmts =
+                      [ { sdesc = Let ("__chars_s", None, recv);
+                          sspan = sp };
+                        { sdesc =
+                            Let
+                              ( "__chars_out",
+                                Some (Vec_ty (Prim Sa_types.U32)),
+                                { edesc =
+                                    Assoc_call ("Vec", "new", []);
+                                  espan = sp } );
+                          sspan = sp };
+                        { sdesc =
+                            Let
+                              ( "__chars_i", None,
+                                { edesc = Int_lit ("0", None);
+                                  espan = sp } );
+                          sspan = sp };
+                        { sdesc =
+                            While
+                              ( bin Lt (ident "__chars_i")
+                                  { edesc =
+                                      Method_call
+                                        ( ident "__chars_s",
+                                          "len", [] );
+                                    espan = sp },
+                                { stmts = [ decode ];
+                                  tail = None } );
+                          sspan = sp } ];
+                    tail = Some (ident "__chars_out") },
+                  None );
+            espan = sp }
+        in
+        lower_expr ctx env ~expected:None synth
     | _ -> lower_method_call_rest ctx env e recv mname args
   end else lower_method_call_rest ctx env e recv mname args
 
@@ -22929,12 +26446,12 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
     when args = []
          && List.mem mname
               [ "f64"; "f32"; "i64"; "i32"; "u64"; "u32";
-                "usize"; "isize"; "u8"; "i8" ] ->
+                "usize"; "isize"; "u8"; "i8"; "f" ] ->
       (* slabob P0-E conv-trait surface *)
       let target =
         Prim
           (match mname with
-           | "f64" -> Sa_types.F64
+           | "f64" | "f" -> Sa_types.F64
            | "f32" -> Sa_types.F32
            | "i64" | "isize" -> Sa_types.I64
            | "i32" -> Sa_types.I32
@@ -23346,7 +26863,8 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
         ctx.pending_temp_roots <-
           (home, Vec_ty elem) :: ctx.pending_temp_roots;
       (match (mname, args) with
-       | ("push" | "push_back"), [ arg ] ->
+       | ("push" | "push_back" | "put"), [ arg ]
+         when mname <> "put" || Sla_error.is_rattle_compat () ->
            (* Element view origins register collapsed under
               the receiver place ([v], [bag.v], or the root
               of a nested [vv[0]]), merging with views
@@ -23381,6 +26899,31 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
              consume_place_expr ctx env arg "by the push"
                ~record_loop_ident:true;
            r
+       | "push_within_capacity", [ arg ]
+         when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [out.push_within_capacity((..))]
+              (bob cli.rt picked); capacity is not modelled,
+              the push always lands and reports [Ok]. *)
+           Sla_error.warn e.espan
+             "Vec.push_within_capacity always pushes in the \
+              slabob subset (downgrade: capacity bound not \
+              modelled)";
+           let _r = vec_push ctx env e home elem arg in
+           consume_place_expr ctx env arg "by the push"
+             ~record_loop_ident:true;
+           let rname =
+             res_enum_name (Prim Sa_types.Void) elem
+           in
+           let rel = enum_layout ctx e.espan rname in
+           let (_, ok_disc, _, _) =
+             List.find (fun (n, _, _, _) -> n = "Ok")
+               rel.el_variants
+           in
+           let rhome = aggregate_alloc ctx rel.el_size in
+           emit ctx
+             (Printf.sprintf "store %s+0, %Ld as i64" rhome
+                ok_disc);
+           (Reg rhome, Enum_ty rname)
        | "push", _ ->
            err e.espan "Vec.push takes exactly one argument"
        | "len", [] ->
@@ -23708,15 +27251,44 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
        | "sum", _ -> err e.espan "sum takes no arguments"
        | "count", [] -> iter_count ctx e (vec_iter_make ctx home)
        | "count", _ -> err e.espan "count takes no arguments"
+       | "max", [] when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [iter().map(..).max()] -- map
+              materialises a Vec, so max lands here. *)
+           iter_max ctx e (vec_iter_make ctx home) elem
+       | "max", _ -> err e.espan "max takes no arguments"
+       | ("at" | "far"), [ idx ] when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [xs.at(i)] where xs is
+              [Box<Vec<Value>>] derefs to the Vec receiver
+              (bob lang.rt at_path); mono's at-inline only
+              fires on a plain Vec receiver. *)
+           lower_expr ctx env ~expected:(Some (Ref_ty elem))
+             { edesc =
+                 Ref
+                   { edesc = Index (recv, idx); espan = e.espan };
+               espan = e.espan }
+       | ("at_mut" | "far_mut"), [ idx ]
+         when Sla_error.is_rattle_compat () ->
+           lower_expr ctx env ~expected:(Some (Mut_ref_ty elem))
+             { edesc =
+                 Ref_mut
+                   { edesc = Index (recv, idx); espan = e.espan };
+               espan = e.espan }
+       | "fold", [ init; c ] when Sla_error.is_rattle_compat () ->
+           iter_fold ctx env e (vec_iter_make ctx home) elem init c
+       | "fold", _ ->
+           err e.espan
+             "fold takes exactly two arguments (an initial \
+              value and a closure)"
        | ("any" | "all"), [ c ] ->
            iter_any_all ctx env e (vec_iter_make ctx home) elem
              mname c
        | ("any" | "all"), _ ->
            err e.espan
              (mname ^ " takes exactly one argument (a closure)")
-       | "position", [ c ] ->
-           iter_position ctx env e (vec_iter_make ctx home) elem c
-       | "position", _ ->
+       | ("position" | "rposition"), [ c ] ->
+           iter_position ~reverse:(mname = "rposition") ctx env e
+             (vec_iter_make ctx home) elem c
+       | ("position" | "rposition"), _ ->
            err e.espan
              "position takes exactly one argument (a closure)"
        | "capacity", [] ->
@@ -24140,6 +27712,127 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
            in
            lower_binary_search ctx env e buf len elem
              (vec_elem_stride ctx e.espan elem) wide k
+       | "debug", [] when Sla_error.is_rattle_compat () ->
+           let sp = e.espan in
+           let ident n = { edesc = Ident n; espan = sp } in
+           let synth =
+             { edesc =
+                 If_expr
+                   ( { edesc = Bool_lit true; espan = sp },
+                     { stmts =
+                         [ { sdesc =
+                               Let
+                                 ( "__dbg_out", None,
+                                   { edesc = String_lit "[";
+                                     espan = sp } );
+                             sspan = sp };
+                           { sdesc =
+                               For
+                                 ( "__dbg_i",
+                                   { edesc = Int_lit ("0", None);
+                                     espan = sp },
+                                   { edesc =
+                                       Method_call (recv, "len", []);
+                                     espan = sp },
+                                   { stmts =
+                                       [ { sdesc =
+                                             Place_assign
+                                               ( ident "__dbg_out",
+                                                 None,
+                                                 { edesc =
+                                                     Call
+                                                       ( "format",
+                                                         [ { edesc =
+                                                               String_lit
+                                                                 "{}{:?},";
+                                                             espan = sp };
+                                                           ident
+                                                             "__dbg_out";
+                                                           { edesc =
+                                                               Index
+                                                                 ( recv,
+                                                                   ident
+                                                                     "__dbg_i" );
+                                                             espan = sp } ] );
+                                                   espan = sp } );
+                                           sspan = sp } ];
+                                     tail = None } );
+                             sspan = sp };
+                           { sdesc =
+                               Place_assign
+                                 ( ident "__dbg_out", None,
+                                   { edesc =
+                                       Call
+                                         ( "format",
+                                           [ { edesc =
+                                                 String_lit "{}]";
+                                               espan = sp };
+                                             ident "__dbg_out" ] );
+                                     espan = sp } );
+                             sspan = sp } ];
+                       tail = Some (ident "__dbg_out") },
+                     None );
+               espan = sp }
+           in
+           lower_expr ctx env ~expected:None synth
+       | "partition_point", [ c ]
+         when Sla_error.is_rattle_compat () ->
+           let lo = fresh_reg ctx in
+           emit ctx (lo ^ " = 0 as u64");
+           let hi = fresh_reg ctx in
+           let len = vec_load_len ctx home in
+           emit ctx (hi ^ " = " ^ len);
+           let l_cond = fresh_label ctx "PP_COND" in
+           let l_body = fresh_label ctx "PP_BODY" in
+           let l_end = fresh_label ctx "PP_END" in
+           emit_terminator ctx ("jmp " ^ l_cond);
+           emit_label ctx l_cond;
+           let more = fresh_reg ctx in
+           emit ctx (more ^ " = ult " ^ lo ^ ", " ^ hi);
+           emit_terminator ctx
+             ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_end);
+           emit_label ctx l_body;
+           let sum = fresh_reg ctx in
+           emit ctx (sum ^ " = add " ^ lo ^ ", " ^ hi);
+           let mid = fresh_reg ctx in
+           emit ctx (mid ^ " = div " ^ sum ^ ", 2");
+           let env' =
+             ("__pp_mid", (mid, Prim Sa_types.U64, false)) :: env
+           in
+           let arg =
+             { edesc =
+                 Ref
+                   { edesc =
+                       Index
+                         ( recv,
+                           { edesc = Ident "__pp_mid";
+                             espan = e.espan } );
+                     espan = e.espan };
+               espan = e.espan }
+           in
+           let (params, body) =
+             match c.edesc with
+             | Closure (params, body) -> (params, body)
+             | _ ->
+                 err e.espan
+                   "partition_point takes a closure literal"
+           in
+           let (opnd, _ty) =
+             lower_closure_call ctx env' e params body env [ arg ]
+           in
+           let cond = operand_text (ensure_reg ctx opnd Sa_types.I1) in
+           let l_lo = fresh_label ctx "PP_LO" in
+           let l_hi = fresh_label ctx "PP_HI" in
+           emit_terminator ctx
+             ("br " ^ cond ^ " -> " ^ l_lo ^ ", " ^ l_hi);
+           emit_label ctx l_lo;
+           emit ctx (lo ^ " = add " ^ mid ^ ", 1");
+           emit_terminator ctx ("jmp " ^ l_cond);
+           emit_label ctx l_hi;
+           emit ctx (hi ^ " = " ^ mid);
+           emit_terminator ctx ("jmp " ^ l_cond);
+           emit_label ctx l_end;
+           (Reg lo, Prim Sa_types.U64)
        | "starts_with", [ a ] when Sla_error.is_rattle_compat () ->
            let (ptr, len, _e) = vec_slice_pair ctx home elem in
            let (pptr, plen, _pe) = slice_pair ctx env a in
@@ -24252,6 +27945,19 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
             Iter_ty elem)
        | ("iter" | "into_iter" | "iter_mut"), _ ->
            err e.espan "iter takes no arguments"
+       | ("skip" | "take"), [ arg ]
+         when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let desc =
+             packed_iter_make ctx e.espan ptr len elem
+               (slice_elem_stride ctx e.espan elem)
+           in
+           (Reg
+              (if mname = "skip" then iter_skip ctx env e desc arg
+               else iter_take ctx env e desc arg),
+            Iter_ty elem)
+       | ("skip" | "take"), _ ->
+           err e.espan (mname ^ " takes exactly one argument")
        | "as_ptr", [] ->
            let (ptr, _len, _e) = slice_pair ctx env recv in
            (Reg ptr, Ref_ty elem)
@@ -24290,6 +27996,230 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
            let (ptr, len, _e) = slice_pair ctx env recv in
            lower_as_flattened ctx e ptr len elem
              (slice_elem_stride ctx e.espan elem)
+       | (("any" | "all"), [ c ] | ("position" | "rposition"), [ c ]
+         | "find", [ c ] | "map", [ c ] | "filter", [ c ]
+         | "take_while", [ c ])
+         when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [n.bytes().any(|c| c == b' ')]
+              (bob lang.rt) -- slice iterator terminals over
+              the packed descriptor *)
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let desc =
+             packed_iter_make ctx e.espan ptr len elem
+               (slice_elem_stride ctx e.espan elem)
+           in
+           (match mname with
+            | "any" | "all" -> iter_any_all ctx env e desc elem mname c
+            | "position" | "rposition" ->
+                iter_position ~reverse:(mname = "rposition") ctx env e
+                  desc elem c
+            | "find" -> iter_find ctx env e desc elem c
+            | "map" -> iter_map ctx env e desc elem c
+            | "filter" -> iter_filter ctx env e desc elem c
+            | _ -> iter_take_while ctx env e desc elem c)
+       | "fold", [ init; c ] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let desc =
+             packed_iter_make ctx e.espan ptr len elem
+               (slice_elem_stride ctx e.espan elem)
+           in
+           iter_fold ctx env e desc elem init c
+       | "count", [] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let desc =
+             packed_iter_make ctx e.espan ptr len elem
+               (slice_elem_stride ctx e.espan elem)
+           in
+           iter_count ctx e desc
+       | "sum", [] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let desc =
+             packed_iter_make ctx e.espan ptr len elem
+               (slice_elem_stride ctx e.espan elem)
+           in
+           iter_sum ctx e desc elem
+       | ("split_at" | "split_at_mut"), [ arg ]
+         when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let stride = slice_elem_stride ctx e.espan elem in
+           let (o, t) =
+             lower_expr ctx env
+               ~expected:(Some (Prim Sa_types.U64)) arg
+           in
+           let o = coerce ctx arg.espan o t (Prim Sa_types.U64) in
+           let ireg = fst (ptr_reg_of ctx o) in
+           let len_reg = len_reg_of ctx len in
+           let ok = fresh_reg ctx in
+           emit ctx (ok ^ " = ule " ^ ireg ^ ", " ^ len_reg);
+           let l_hit = fresh_label ctx "SPLIT_HIT" in
+           let l_miss = fresh_label ctx "SPLIT_MISS" in
+           let l_end = fresh_label ctx "SPLIT_END" in
+           emit_terminator ctx
+             ("br " ^ ok ^ " -> " ^ l_hit ^ ", " ^ l_miss);
+           emit_label ctx l_miss;
+           emit_terminator ctx "panic(32)";
+           emit_label ctx l_hit;
+           let off = fresh_reg ctx in
+           emit ctx
+             (off ^ " = mul " ^ ireg ^ ", "
+              ^ string_of_int stride);
+           let rptr = fresh_reg ctx in
+           emit ctx (rptr ^ " = ptr_add " ^ ptr ^ ", " ^ off);
+           let rlen = fresh_reg ctx in
+           emit ctx (rlen ^ " = sub " ^ len_reg ^ ", " ^ ireg);
+           let home = fresh_reg ctx in
+           emit ctx (home ^ " = stack_alloc 32");
+           emit ctx ("store " ^ home ^ "+0, " ^ ptr ^ " as ptr");
+           emit ctx ("store " ^ home ^ "+8, " ^ ireg ^ " as u64");
+           emit ctx ("store " ^ home ^ "+16, " ^ rptr ^ " as ptr");
+           emit ctx ("store " ^ home ^ "+24, " ^ rlen ^ " as u64");
+           emit_terminator ctx ("jmp " ^ l_end);
+           emit_label ctx l_end;
+           (Reg home, Array_ty (Slice_ty elem, 2))
+       | "swap", [ ia; ja ] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let stride = slice_elem_stride ctx e.espan elem in
+           let idx_of a =
+             let (o, t) =
+               lower_expr ctx env
+                 ~expected:(Some (Prim Sa_types.U64)) a
+             in
+             let o = coerce ctx a.espan o t (Prim Sa_types.U64) in
+             fst (ptr_reg_of ctx o)
+           in
+           let ireg = idx_of ia in
+           let jreg = idx_of ja in
+           let len_reg = len_reg_of ctx len in
+           let iok = fresh_reg ctx in
+           emit ctx (iok ^ " = ult " ^ ireg ^ ", " ^ len_reg);
+           let jok = fresh_reg ctx in
+           emit ctx (jok ^ " = ult " ^ jreg ^ ", " ^ len_reg);
+           let ok = fresh_reg ctx in
+           emit ctx (ok ^ " = and " ^ iok ^ ", " ^ jok);
+           let l_hit = fresh_label ctx "SSWAP_HIT" in
+           let l_miss = fresh_label ctx "SSWAP_MISS" in
+           let l_end = fresh_label ctx "SSWAP_END" in
+           emit_terminator ctx
+             ("br " ^ ok ^ " -> " ^ l_hit ^ ", " ^ l_miss);
+           emit_label ctx l_miss;
+           emit_terminator ctx "panic(32)";
+           emit_label ctx l_hit;
+           let tmp = fresh_reg ctx in
+           emit ctx
+             (tmp ^ " = stack_alloc " ^ string_of_int stride);
+           let ioff = fresh_reg ctx in
+           emit ctx
+             (ioff ^ " = mul " ^ ireg ^ ", "
+              ^ string_of_int stride);
+           let ia2 = fresh_reg ctx in
+           emit ctx (ia2 ^ " = ptr_add " ^ ptr ^ ", " ^ ioff);
+           let joff = fresh_reg ctx in
+           emit ctx
+             (joff ^ " = mul " ^ jreg ^ ", "
+              ^ string_of_int stride);
+           let ja2 = fresh_reg ctx in
+           emit ctx (ja2 ^ " = ptr_add " ^ ptr ^ ", " ^ joff);
+           copy_bytes ctx tmp ia2 stride;
+           copy_bytes ctx ia2 ja2 stride;
+           copy_bytes ctx ja2 tmp stride;
+           emit_terminator ctx ("jmp " ^ l_end);
+           emit_label ctx l_end;
+           (Imm "0", Prim Sa_types.Void)
+       | ("span" | "span_mut"), [ lo_a; hi_a ]
+         when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let stride = slice_elem_stride ctx e.espan elem in
+           let idx_of a =
+             let (o, t) =
+               lower_expr ctx env
+                 ~expected:(Some (Prim Sa_types.U64)) a
+             in
+             let o = coerce ctx a.espan o t (Prim Sa_types.U64) in
+             fst (ptr_reg_of ctx o)
+           in
+           let lo = idx_of lo_a in
+           let hi = idx_of hi_a in
+           let len_reg = len_reg_of ctx len in
+           let ok1 = fresh_reg ctx in
+           emit ctx (ok1 ^ " = ule " ^ lo ^ ", " ^ hi);
+           let ok2 = fresh_reg ctx in
+           emit ctx (ok2 ^ " = ule " ^ hi ^ ", " ^ len_reg);
+           let ok = fresh_reg ctx in
+           emit ctx (ok ^ " = and " ^ ok1 ^ ", " ^ ok2);
+           let l_hit = fresh_label ctx "SPAN_HIT" in
+           let l_miss = fresh_label ctx "SPAN_MISS" in
+           let l_end = fresh_label ctx "SPAN_END" in
+           emit_terminator ctx
+             ("br " ^ ok ^ " -> " ^ l_hit ^ ", " ^ l_miss);
+           emit_label ctx l_miss;
+           emit_terminator ctx "panic(32)";
+           emit_label ctx l_hit;
+           let off = fresh_reg ctx in
+           emit ctx
+             (off ^ " = mul " ^ lo ^ ", " ^ string_of_int stride);
+           let nptr = fresh_reg ctx in
+           emit ctx (nptr ^ " = ptr_add " ^ ptr ^ ", " ^ off);
+           let nlen = fresh_reg ctx in
+           emit ctx (nlen ^ " = sub " ^ hi ^ ", " ^ lo);
+           let home = aggregate_alloc ctx 16 in
+           emit ctx ("store " ^ home ^ "+0, " ^ nptr ^ " as ptr");
+           emit ctx ("store " ^ home ^ "+8, " ^ nlen ^ " as u64");
+           emit_terminator ctx ("jmp " ^ l_end);
+           emit_label ctx l_end;
+           (Reg home, Slice_ty elem)
+       | "next", [] when Sla_error.is_rattle_compat () ->
+           (* [sel.bytes().next()] (bob ops.rt): Option<elem>
+              of the first element, no cursor advance modelled
+              (the slice value itself is unchanged). *)
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let rname = opt_enum_name elem in
+           let el = enum_layout ctx e.espan rname in
+           let (_, some_disc, some_fields, _) =
+             List.find (fun (n, _, _, _) -> n = "Some")
+               el.el_variants
+           in
+           let (_, none_disc, _, _) =
+             List.find (fun (n, _, _, _) -> n = "None")
+               el.el_variants
+           in
+           let payload_off =
+             match some_fields with
+             | [ (_, _, off) ] -> off
+             | _ -> 8
+           in
+           let home = aggregate_alloc ctx el.el_size in
+           let len_reg = len_reg_of ctx len in
+           let has = fresh_reg ctx in
+           emit ctx (has ^ " = ult 0, " ^ len_reg);
+           let l_some = fresh_label ctx "SLICE_NEXT_SOME" in
+           let l_none = fresh_label ctx "SLICE_NEXT_NONE" in
+           let l_end = fresh_label ctx "SLICE_NEXT_END" in
+           emit_terminator ctx
+             ("br " ^ has ^ " -> " ^ l_some ^ ", " ^ l_none);
+           emit_label ctx l_some;
+           emit ctx
+             (Printf.sprintf "store %s+0, %Ld as i64" home
+                some_disc);
+           (match elem with
+            | Prim t ->
+                let v = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as %s" v ptr
+                     (prim_name t));
+                emit ctx
+                  (Printf.sprintf "store %s+%d, %s as %s" home
+                     payload_off v (prim_name t))
+            | _ ->
+                copy_aggregate ctx e.espan
+                  (addr_of ctx home payload_off) ptr elem);
+           emit_terminator ctx ("jmp " ^ l_end);
+           emit_label ctx l_none;
+           emit ctx
+             (Printf.sprintf "store %s+0, %Ld as i64" home
+                none_disc);
+           emit_terminator ctx ("jmp " ^ l_end);
+           emit_label ctx l_end;
+           (Reg home, Enum_ty rname)
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -24308,7 +28238,7 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
       (match mname with
        | "rev" | "skip" | "take" | "count" | "sum" | "find"
        | "max" | "fold" | "map" | "filter" | "copied" | "any"
-       | "all" | "position" | "enumerate" | "zip" | "chain"
+       | "all" | "position" | "rposition" | "enumerate" | "zip" | "chain"
        | "step_by" | "collect" -> (
            match recv.edesc with
            | Ident name when List.mem_assoc name env ->
@@ -24349,18 +28279,60 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
        | "map", _ ->
            err e.espan "map takes exactly one argument (a closure)"
        | "filter", [ c ] -> iter_filter ctx env e desc elem c
+       | "take_while", [ c ] when Sla_error.is_rattle_compat () ->
+           iter_take_while ctx env e desc elem c
+       | "take_while", _ ->
+           err e.espan
+             "take_while takes exactly one argument (a closure)"
        | "filter", _ ->
            err e.espan
              "filter takes exactly one argument (a closure)"
        | "copied", [] -> (Reg (iter_desc_copy ctx desc), Iter_ty elem)
        | "copied", _ -> err e.espan "copied takes no arguments"
+       | "contains", [ v ] when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [Range::contains(&k)] (bob
+              cli.rt [(10..25).contains(&k)]) and the general
+              iterator scan share the [any] walk with an
+              equality predicate; the searched value must be
+              a place/literal so it is not re-evaluated with
+              side effects per element. *)
+           let value =
+             match v.edesc with
+             | Ref inner | Ref_mut inner -> inner
+             | _ -> v
+           in
+           (match value.edesc with
+            | Ident _ | Int_lit _ | Float_lit _ | Bool_lit _
+            | String_lit _ | Field _ | Index _ | Deref _ -> ()
+            | _ ->
+                err v.espan
+                  "iterator contains value must be a place or \
+                   literal in the slabob subset (bind it first)");
+           let closure =
+             { edesc =
+                 Closure
+                   ( [ { cpname = "__sla_contains_x"; cpty = None } ],
+                     { edesc =
+                         Binary
+                           ( Eq,
+                             { edesc = Ident "__sla_contains_x";
+                               espan = e.espan },
+                             value );
+                       espan = e.espan } );
+               espan = e.espan }
+           in
+           iter_any_all ctx env e desc elem "any" closure
+       | "contains", _ ->
+           err e.espan "contains takes exactly one argument"
        | ("any" | "all"), [ c ] ->
            iter_any_all ctx env e desc elem mname c
        | ("any" | "all"), _ ->
            err e.espan
              (mname ^ " takes exactly one argument (a closure)")
-       | "position", [ c ] -> iter_position ctx env e desc elem c
-       | "position", _ ->
+       | ("position" | "rposition"), [ c ] ->
+           iter_position ~reverse:(mname = "rposition") ctx env e desc
+             elem c
+       | ("position" | "rposition"), _ ->
            err e.espan
              "position takes exactly one argument (a closure)"
        | "enumerate", [] -> iter_enumerate ctx env e recv desc elem
@@ -24436,6 +28408,21 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
                  any, all, position and collect)"
                 mname))
   | Some (Enum_ty tname)
+    when (mname = "is_ok" || mname = "is_err")
+         && is_res_enum_name tname
+         && res_payloads_ty ctx tname = None ->
+      (* [push_within_capacity(..).is_ok()]: Result<(), T>
+         layout may not be registered in lowering ctx; tag
+         compare only (Ok=0, Err=1). *)
+      let (home, _ty) = aggregate_home ctx env recv in
+      let tag = fresh_reg ctx in
+      emit ctx (tag ^ " = load " ^ home ^ "+0 as i64");
+      let c = fresh_reg ctx in
+      emit ctx
+        (c ^ " = eq " ^ tag ^ ", "
+         ^ (if mname = "is_ok" then "0" else "1"));
+      (Reg c, Prim Sa_types.I1)
+  | Some (Enum_ty tname)
     when mname = "clone"
          && (res_payloads_ty ctx tname <> None
              || opt_payload_ty ctx tname <> None) ->
@@ -24450,11 +28437,70 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
       lower_option_method ctx env e recv tname
         (Option.get (opt_payload_ty ctx tname))
         mname args
+  | Some (Struct_ty tname)
+    when Sla_error.is_rattle_compat ()
+         && String.length tname > 10
+         && String.sub tname 0 10 = "__BtMutex_"
+         && (mname = "lock" || mname = "try_lock") ->
+      Sla_error.warn e.espan
+        "Mutex lock is a serial downgrade in the slabob subset \
+         (no real locking; proof omitted)";
+      let (home, _ty) = aggregate_home ctx env recv in
+      let guard = aggregate_alloc ctx 16 in
+      copy_bytes ctx guard home 16;
+      let suffix = String.sub tname 10 (String.length tname - 10) in
+      (Reg guard, Struct_ty ("__BtGuard_" ^ suffix))
+  | Some (Struct_ty tname)
+    when Sla_error.is_rattle_compat ()
+         && String.length tname > 10
+         && String.sub tname 0 10 = "__BtGuard_" ->
+      let suffix = String.sub tname 10 (String.length tname - 10) in
+      let rec parse_suffix s =
+        if String.length s > 4 && String.sub s 0 4 = "vec_" then
+          Vec_ty (parse_suffix (String.sub s 4 (String.length s - 4)))
+        else
+          match s with
+          | "f32" -> Prim Sa_types.F32
+          | "f64" -> Prim Sa_types.F64
+          | "u64" | "usize" -> Prim Sa_types.U64
+          | "i64" | "isize" -> Prim Sa_types.I64
+          | "u32" -> Prim Sa_types.U32
+          | "i32" -> Prim Sa_types.I32
+          | "u8" -> Prim Sa_types.U8
+          | _ -> Struct_ty s
+      in
+      let elem = parse_suffix suffix in
+      let (home, _ty) = aggregate_home ctx env recv in
+      let data = fresh_reg ctx in
+      emit ctx (data ^ " = load " ^ home ^ "+8 as ptr");
+      let tmp = "__sla_guard_payload" in
+      let env' = (tmp, (data, elem, false)) :: env in
+      lower_method_call ctx env' e
+        { edesc = Ident tmp; espan = e.espan } mname args
   | Some (Struct_ty tname) | Some (Enum_ty tname) ->
       (* Slabob P0-D: concrete trait dispatch falls back to
          the trait-renamed impl when the async pass could not
          classify the receiver; several trait impls providing
          the name are ambiguous and loud. *)
+      let mname =
+        if
+          Sla_error.is_rattle_compat ()
+          && String.length mname > 9
+          && String.sub mname 0 9 = "__bt_dyn_"
+          && slabob_user_methods ctx tname mname = []
+        then
+          match String.rindex_opt mname '_' with
+          | Some i ->
+              let suffix =
+                String.sub mname (i + 1)
+                  (String.length mname - i - 1)
+              in
+              if slabob_user_methods ctx tname suffix <> [] then
+                suffix
+              else mname
+          | None -> mname
+        else mname
+      in
       (match
          match slabob_user_methods ctx tname mname with
          | [ (_, v) ] -> Some v
@@ -24577,6 +28623,8 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
              | _ -> rc_clone_handle ctx kind (Reg base)
            in
            (Reg nb, Rc_ty (kind, elem))
+       | "as_ref", [] when Sla_error.is_rattle_compat () ->
+           (Reg (addr_of ctx base 16), Ref_ty elem)
        | "strong_count", [] ->
            let r = fresh_reg ctx in
            emit ctx (Printf.sprintf "%s = load %s+0 as i64" r base);
@@ -24660,6 +28708,43 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
                           subset (the handle surface is clone, \
                           strong_count, weak_count, downgrade, \
                           upgrade, plus payload methods)"
+                         (rc_kind_name kind) (ty_name elem) mname))
+            | _ when Sla_error.is_rattle_compat ()
+                     && smart_slot_home_pure elem -> (
+                (* slabob bob-feed: [m.dup()] through
+                   [Arc<Box<Mesh>>] (bob cli.rt film) --
+                   auto-deref nested smart layers to the
+                   payload inherent method. *)
+                let rec strip_ty = function
+                  | Rc_ty (_, t) | Box_ty t | Refcell_ty t
+                  | Ref_ty t | Mut_ref_ty t ->
+                      strip_ty t
+                  | t -> t
+                in
+                match strip_ty elem with
+                | Struct_ty tname | Enum_ty tname -> (
+                    match
+                      Hashtbl.find_opt ctx.methods (tname, mname)
+                    with
+                    | Some (f, (Self_copy | Self_ref | Self_mut)) ->
+                        let (home, _ty) =
+                          aggregate_home ctx env recv
+                        in
+                        lower_user_call ctx env e f args (Some home)
+                    | _ ->
+                        err e.espan
+                          (Printf.sprintf
+                             "%s<%s> has no method '%s' in the \
+                              slabob subset"
+                             (rc_kind_name kind) (ty_name elem)
+                             mname))
+                | _ ->
+                    err e.espan
+                      (Printf.sprintf
+                         "%s<%s> has no method '%s' in the sla BC \
+                          subset (the handle surface is clone, \
+                          strong_count, weak_count, downgrade and \
+                          upgrade)"
                          (rc_kind_name kind) (ty_name elem) mname))
             | _ ->
                 err e.espan
@@ -25042,6 +29127,152 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
            let (ptr, len, _e) = slice_pair ctx env recv in
            lower_as_flattened ctx e ptr len elem
              (array_elem_stride ctx e.espan elem)
+       | "each_ref", [] when Sla_error.is_rattle_compat () ->
+           let (home, _elem, _n) = lower_array_value ctx env recv in
+           (match elem with
+            | Ref_ty _ | Mut_ref_ty _ -> (Reg home, Array_ty (elem, n))
+            | _ ->
+                let stride = array_elem_stride ctx e.espan elem in
+                let out = array_home ctx e.espan (Ref_ty elem) n in
+                for i = 0 to n - 1 do
+                  let addr = addr_of ctx home (i * stride) in
+                  let slot = addr_of ctx out (i * 8) in
+                  emit ctx ("store " ^ slot ^ "+0, " ^ addr ^ " as ptr");
+                  if slot <> out then emit ctx ("!" ^ slot)
+                done;
+                (Reg out, Array_ty (Ref_ty elem, n)))
+       | "map", [ f ] when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [z.to_array().map(u32::swap_bytes)]
+              (bob math.rt Rng::round): unrolled prim map. *)
+           (match elem with
+            | Prim pt ->
+                let (home, _elem, _n) =
+                  lower_array_value ctx env recv
+                in
+                let stride = array_elem_stride ctx e.espan elem in
+                let results = ref [] in
+                let rty = ref elem in
+                for i = 0 to n - 1 do
+                  let val_reg = fresh_reg ctx in
+                  emit ctx
+                    (Printf.sprintf "%s = load %s+%d as %s"
+                       val_reg home (i * stride) (prim_name pt));
+                  let tmp = "__sla_array_map_elem" in
+                  let env' =
+                    (tmp, (val_reg, elem, false)) :: env
+                  in
+                  let arg =
+                    { edesc = Ident tmp; espan = e.espan }
+                  in
+                  let (opnd, ty) =
+                    match f.edesc with
+                    | Closure (params, body) ->
+                        lower_closure_call ctx env' e params body
+                          env [ arg ]
+                    | Assoc_call (_tname, mname2, []) ->
+                        lower_expr ctx env' ~expected:None
+                          { edesc =
+                              Method_call (arg, mname2, []);
+                            espan = e.espan }
+                    | Ident name -> (
+                        match
+                          String.rindex_opt name ':'
+                        with
+                        | Some idx
+                          when idx + 1 < String.length name
+                               && name.[idx - 1] = ':' ->
+                            let mname2 =
+                              String.sub name (idx + 1)
+                                (String.length name - idx - 1)
+                            in
+                            lower_expr ctx env' ~expected:None
+                              { edesc =
+                                  Method_call (arg, mname2, []);
+                                espan = e.espan }
+                        | _ ->
+                            lower_expr ctx env' ~expected:None
+                              { edesc = Call (name, [ arg ]);
+                                espan = e.espan })
+                    | _ ->
+                        err e.espan
+                          "array map takes a closure or fn path in the slabob subset"
+                  in
+                  rty := ty;
+                  results := (opnd, ty) :: !results
+                done;
+                let out = array_home ctx e.espan !rty n in
+                let ostride =
+                  array_elem_stride ctx e.espan !rty
+                in
+                List.iteri
+                  (fun i (opnd, ty) ->
+                     let opnd =
+                       coerce ctx e.espan opnd ty !rty
+                     in
+                     match !rty with
+                     | Prim rt ->
+                         let addr = fresh_reg ctx in
+                         emit ctx
+                           (addr ^ " = ptr_add " ^ out ^ ", "
+                            ^ string_of_int (i * ostride));
+                         emit ctx
+                           ("store " ^ addr ^ "+0, "
+                            ^ operand_text opnd ^ " as "
+                            ^ prim_name rt);
+                         emit ctx ("!" ^ addr)
+                     | _ ->
+                         err e.espan
+                           "array map result is not primitive in the slabob subset")
+                  (List.rev !results);
+                (Reg out, Array_ty (!rty, n))
+            | _ ->
+                let (home, _elem, _n) =
+                  lower_array_value ctx env recv
+                in
+                let stride = array_elem_stride ctx e.espan elem in
+                let results = ref [] in
+                let rty = ref elem in
+                for i = 0 to n - 1 do
+                  let addr = addr_of ctx home (i * stride) in
+                  let tmp = "__sla_array_map_elem" in
+                  let env' = (tmp, (addr, elem, false)) :: env in
+                  let arg = { edesc = Ident tmp; espan = e.espan } in
+                  let (opnd, ty) =
+                    match f.edesc with
+                    | Closure (params, body) ->
+                        lower_closure_call ctx env' e params body env [ arg ]
+                    | _ ->
+                        err e.espan
+                          "array map takes a closure in the slabob subset"
+                  in
+                  rty := ty;
+                  results := (opnd, ty) :: !results
+                done;
+                let out = array_home ctx e.espan !rty n in
+                let ostride = array_elem_stride ctx e.espan !rty in
+                List.iteri
+                  (fun i (opnd, _ty) ->
+                     let slot = addr_of ctx out (i * ostride) in
+                     (match !rty with
+                      | Slice_ty _ | Ref_ty (Slice_ty _)
+                      | Mut_ref_ty (Slice_ty _) ->
+                          copy_bytes ctx slot (operand_text opnd) 16
+                      | Ref_ty _ | Mut_ref_ty _ ->
+                          emit ctx
+                            ("store " ^ slot ^ "+0, "
+                             ^ operand_text opnd ^ " as ptr")
+                      | Prim rt ->
+                          emit ctx
+                            ("store " ^ slot ^ "+0, "
+                             ^ operand_text opnd ^ " as " ^ prim_name rt)
+                      | _ ->
+                          copy_bytes ctx slot (operand_text opnd) ostride);
+                     (* slabob bob-feed: [addr_of out 0] is [out]
+                        itself; releasing it consumes the result
+                        home (bob render.rt apart each_ref map). *)
+                     if slot <> out then emit ctx ("!" ^ slot))
+                  (List.rev !results);
+                (Reg out, Array_ty (!rty, n)))
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -25076,11 +29307,327 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
            let (text, _len) = string_operand ctx env recv in
            (Reg text, Ref_ty (Prim Sa_types.U8))
        | "as_ptr", _ -> err e.espan "as_ptr takes no arguments"
+       | "as_str", [] when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [String::as_str] is the identity
+              view (bob cli.rt [cli.as_str().span(4, n)]). *)
+           let (text, len_text) = string_operand ctx env recv in
+           Hashtbl.replace ctx.str_lens text len_text;
+           (Reg text, Prim Sa_types.Ptr)
+       | "as_str", _ -> err e.espan "as_str takes no arguments"
        | "starts_with", [ a ] when Sla_error.is_rattle_compat () ->
            let (text, len_text) = string_operand ctx env recv in
            let (ptext, plen_text) = string_operand ctx env a in
            lower_starts_with ctx e text len_text
              (Prim Sa_types.U8) 1 ptext plen_text
+       | "clear", [] when Sla_error.is_rattle_compat () ->
+           lower_method_call ctx env e recv "truncate"
+             [ { edesc = Int_lit ("0", None); espan = e.espan } ]
+       | "truncate", [ n ] when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [t.name.truncate(len - 5)] (bob
+              cli.rt film) -- shorten the pair length in
+              place; capacity and bytes stay. *)
+           let home =
+             match recv.edesc with
+             | Ident name -> (
+                 let (reg, _ty, _pinned) =
+                   lookup_env recv.espan env name
+                 in
+                 match Hashtbl.find_opt ctx.str_pair_homes reg with
+                 | Some home -> home
+                 | None ->
+                     (* A plain string binding keeps its length
+                        in [str_lens]; materialise a pair slot
+                        seeded from it and repoint the length
+                        register at the truncated length. *)
+                     let (text, len) =
+                       string_operand ctx env recv
+                     in
+                     let slot = fresh_reg ctx in
+                     emit ctx (slot ^ " = stack_alloc 16");
+                     emit ctx
+                       ("store " ^ slot ^ "+0, " ^ text
+                        ^ " as ptr");
+                     emit ctx
+                       ("store " ^ slot ^ "+8, " ^ len
+                        ^ " as u64");
+                     Hashtbl.replace ctx.str_pair_homes reg slot;
+                     slot)
+             | Field _ | Index _ ->
+                 let dummy : param =
+                   { pname = "__sla_truncate";
+                     pty = Prim Sa_types.Ptr;
+                     pref = true;
+                     pmut = true; pborrow = false; pstr = false }
+                 in
+                 ref_place_addr ctx env dummy recv
+             | _ ->
+                 err e.espan
+                   "String.truncate needs a string place in the \
+                    slabob subset"
+           in
+           let (nopnd, nty) =
+             lower_expr ctx env
+               ~expected:(Some (Prim Sa_types.U64)) n
+           in
+           let nreg =
+             operand_text
+               (coerce ctx n.espan nopnd nty (Prim Sa_types.U64))
+           in
+           let cur = fresh_reg ctx in
+           emit ctx (cur ^ " = load " ^ home ^ "+8 as u64");
+           let lt = fresh_reg ctx in
+           emit ctx (lt ^ " = ult " ^ nreg ^ ", " ^ cur);
+           let newlen = fresh_reg ctx in
+           emit ctx
+             (newlen ^ " = select " ^ lt ^ ", " ^ nreg ^ ", "
+              ^ cur);
+           emit ctx
+             ("store " ^ home ^ "+8, " ^ newlen ^ " as u64");
+           (* slabob bob-feed: [self.lists[0].clear()] (bob
+              files.rt Fill::fresh) resolves the index place
+              through [ref_place_addr], which registers a
+              pending miss label; truncate is inline (no call
+              drain), so drain here or the SA carries an
+              unknown IDX_MISS label. *)
+           drain_pending ctx;
+           (Imm "0", Prim Sa_types.Void)
+       | "pop", [] when Sla_error.is_rattle_compat () ->
+           (* [s.pop()] Option<char>: walk back over UTF-8
+              continuation bytes, decode via chars(), then
+              truncate. *)
+           let sp = e.espan in
+           let ident n = { edesc = Ident n; espan = sp } in
+           let meth r m a =
+             { edesc = Method_call (r, m, a); espan = sp }
+           in
+           let bin op a b =
+             { edesc = Binary (op, a, b); espan = sp }
+           in
+           let int n =
+             { edesc = Int_lit (string_of_int n, None);
+               espan = sp }
+           in
+           let body =
+             [ { sdesc =
+                   Let
+                     ( "__pop_i", None,
+                       bin Sub (meth recv "len" []) (int 1) );
+                 sspan = sp };
+               { sdesc =
+                   While
+                     ( bin And
+                         (bin Gt (ident "__pop_i") (int 0))
+                         (bin Eq
+                            (bin Bit_and
+                               { edesc =
+                                   Cast
+                                     ( { edesc =
+                                           Index
+                                             ( meth recv "as_bytes"
+                                                 [],
+                                               ident "__pop_i" );
+                                         espan = sp },
+                                       Prim Sa_types.U32 );
+                                 espan = sp }
+                               { edesc =
+                                   Int_lit
+                                     ("192", Some Sa_types.U32);
+                                 espan = sp })
+                            { edesc =
+                                Int_lit ("128", Some Sa_types.U32);
+                              espan = sp }),
+                       { stmts =
+                           [ { sdesc =
+                                 Place_assign
+                                   (ident "__pop_i", Some Sub, int 1);
+                               sspan = sp } ];
+                         tail = None } );
+                 sspan = sp };
+               { sdesc =
+                   Let
+                     ( "__pop_c", None,
+                       let byte k =
+                         { edesc =
+                             Cast
+                               ( { edesc =
+                                     Index
+                                       ( meth recv "as_bytes" [],
+                                         bin Add (ident "__pop_i")
+                                           (int k) );
+                                   espan = sp },
+                                 Prim Sa_types.U32 );
+                           espan = sp }
+                       in
+                       let cont k mask shift =
+                         bin Shl
+                           (bin Bit_and (byte k)
+                              { edesc =
+                                  Int_lit
+                                    ( string_of_int mask,
+                                      Some Sa_types.U32 );
+                                espan = sp })
+                           (int shift)
+                       in
+                       let n =
+                         bin Sub (meth recv "len" [])
+                           (ident "__pop_i")
+                       in
+                       { edesc =
+                           If_expr
+                             ( bin Eq n (int 1),
+                               { stmts = []; tail = Some (byte 0) },
+                               Some
+                                 { stmts = [];
+                                   tail =
+                                     Some
+                                       { edesc =
+                                           If_expr
+                                             ( bin Eq n (int 2),
+                                               { stmts = [];
+                                                 tail =
+                                                   Some
+                                                     (bin Bit_or
+                                                        (cont 0 31 6)
+                                                        (bin Bit_and
+                                                           (byte 1)
+                                                           { edesc =
+                                                               Int_lit
+                                                                 ( "63",
+                                                                   Some
+                                                                     Sa_types
+                                                                     .U32 );
+                                                             espan =
+                                                               sp })) },
+                                               Some
+                                                 { stmts = [];
+                                                   tail =
+                                                     Some
+                                                       { edesc =
+                                                           If_expr
+                                                             ( bin Eq n
+                                                                 (int 3),
+                                                               { stmts =
+                                                                   [];
+                                                                 tail =
+                                                                   Some
+                                                                     (bin
+                                                                        Bit_or
+                                                                        (bin
+                                                                           Bit_or
+                                                                           (cont
+                                                                              0
+                                                                              15
+                                                                              12)
+                                                                           (cont
+                                                                              1
+                                                                              63
+                                                                              6))
+                                                                        (bin
+                                                                           Bit_and
+                                                                           (byte
+                                                                              2)
+                                                                           { edesc =
+                                                                               Int_lit
+                                                                                 ( "63",
+                                                                                   Some
+                                                                                     Sa_types
+                                                                                     .U32 );
+                                                                             espan =
+                                                                               sp })) },
+                                                               Some
+                                                                 { stmts =
+                                                                     [];
+                                                                   tail =
+                                                                     Some
+                                                                       (bin
+                                                                          Bit_or
+                                                                          (bin
+                                                                             Bit_or
+                                                                             (cont
+                                                                                0
+                                                                                7
+                                                                                18)
+                                                                             (cont
+                                                                                1
+                                                                                63
+                                                                                12))
+                                                                          (bin
+                                                                             Bit_or
+                                                                             (cont
+                                                                                2
+                                                                                63
+                                                                                6)
+                                                                             (bin
+                                                                                Bit_and
+                                                                                (byte
+                                                                                   3)
+                                                                                { edesc =
+                                                                                    Int_lit
+                                                                                      ( "63",
+                                                                                        Some
+                                                                                          Sa_types
+                                                                                          .U32 );
+                                                                                  espan =
+                                                                                    sp }))) } );
+                                                         espan = sp } } );
+                                         espan = sp } } );
+                           espan = sp } );
+                 sspan = sp };
+               { sdesc =
+                   Expr_stmt
+                     (meth recv "truncate" [ ident "__pop_i" ]);
+                 sspan = sp };
+               { sdesc =
+                   Place_assign
+                     ( ident "__pop_out", None,
+                       { edesc =
+                           Enum_lit
+                             ( opt_enum_name (Prim Sa_types.U32),
+                               "Some",
+                               [ ("0", ident "__pop_c") ] );
+                         espan = sp } );
+                 sspan = sp } ]
+           in
+           let synth =
+             { edesc =
+                 If_expr
+                   ( { edesc = Bool_lit true; espan = sp },
+                     { stmts =
+                         [ { sdesc =
+                               Let
+                                 ( "__pop_out",
+                                   Some
+                                     (Enum_ty
+                                        (opt_enum_name
+                                           (Prim Sa_types.U32))),
+                                   { edesc =
+                                       Enum_lit
+                                         ( opt_enum_name
+                                             (Prim Sa_types.U32),
+                                           "None", [] );
+                                     espan = sp } );
+                             sspan = sp };
+                           { sdesc =
+                               Expr_stmt
+                                 { edesc =
+                                     If_expr
+                                       ( bin Gt (meth recv "len" [])
+                                           (int 0),
+                                         { stmts = body;
+                                           tail = None },
+                                         None );
+                                   espan = sp };
+                             sspan = sp } ];
+                       tail = Some (ident "__pop_out") },
+                     None );
+               espan = sp }
+           in
+           lower_expr ctx env
+             ~expected:
+               (Some
+                  (Enum_ty
+                     (opt_enum_name (Prim Sa_types.U32))))
+             synth
        | "into_bytes", [] when Sla_error.is_rattle_compat () ->
            let (text, len_text) = string_operand ctx env recv in
            (match recv.edesc with
@@ -25156,7 +29703,19 @@ and lower_method_call_rest ctx env (e : expr) recv mname args
          several trait impls providing the same method name
          are ambiguous and loud (qualified
          [<u8 as Trait>::m(x)] calls are not modelled yet). *)
-      (match slabob_prim_user_methods ctx t mname with
+      (match
+         (match recv.edesc with
+          | Int_lit (lexeme, _)
+            when String.length lexeme > 4
+                 && String.sub lexeme
+                      (String.length lexeme - 4) 4 = "char" ->
+              (* A char literal receiver dispatches to
+                 [impl ... for char], not [for u32] (both
+                 are U32 here; bob Piece for char vs u32
+                 printed newline as decimal 10). *)
+              slabob_user_methods ctx "char" mname
+          | _ -> slabob_prim_user_methods ctx t mname)
+       with
        | [ (_, (f, (Self_copy | Self_ref | Self_mut))) ] ->
            let (opnd, rty) =
              lower_expr ctx env ~expected:(Some (Prim t)) recv
@@ -25379,6 +29938,22 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
       emit ctx
         (r ^ " = bitcast " ^ operand_text opnd ^ " as u64");
       (Reg r, Prim Sa_types.U64)
+  | "f32", "from_bits", [ a ] ->
+      let (opnd, _ty) =
+        lower_expr ctx env ~expected:(Some (Prim Sa_types.U32)) a
+      in
+      let r = fresh_reg ctx in
+      emit ctx
+        (r ^ " = bitcast " ^ operand_text opnd ^ " as f32");
+      (Reg r, Prim Sa_types.F32)
+  | "f32", "to_bits", [ a ] ->
+      let (opnd, _ty) =
+        lower_expr ctx env ~expected:(Some (Prim Sa_types.F32)) a
+      in
+      let r = fresh_reg ctx in
+      emit ctx
+        (r ^ " = bitcast " ^ operand_text opnd ^ " as u32");
+      (Reg r, Prim Sa_types.U32)
   | "FloatCast", "cast", [ a ] -> (
       (* slabob P0-E: [std::num::casts::FloatCast::cast(x)]
          is a saturating float->int / float->float cast to
@@ -25489,6 +30064,8 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
             emit ctx (p ^ " = 0 as ptr");
             emit ctx ("store " ^ addr ^ "+0, " ^ p ^ " as ptr");
             emit ctx ("store " ^ addr ^ "+8, 0 as u64")
+        | Prim Sa_types.Void ->
+            emit ctx ("store " ^ addr ^ "+0, 0 as u64")
         | Prim t ->
             emit ctx ("store " ^ addr ^ "+0, 0 as " ^ prim_name t)
         | Struct_ty name ->
@@ -25524,16 +30101,37 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
             for i = 0 to n - 1 do
               default_into (addr_of ctx addr (i * stride)) elem
             done
-        | Box_ty _ | Rc_ty _ | Refcell_ty _ ->
-            err e.espan
-              (Printf.sprintf
-                 "mem::take of type %s has no default in the \
-                  slabob subset"
-                 (ty_name ty))
+        | Box_ty elem | Refcell_ty elem ->
+            (* slabob bob-feed: [Default] for [Box<T>] /
+               [RefCell<T>] is a fresh block holding
+               [T::default()]. *)
+            let base = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = alloc %d" base
+                 (max 8 (ty_size elem)));
+            default_into base elem;
+            emit ctx ("store " ^ addr ^ "+0, " ^ base ^ " as ptr")
+        | Rc_ty (_, elem) ->
+            (* [Rc<T: Default>] default: counts 1/0, payload
+               default at +16 (bob [empty] on
+               [Rc<Vec<Stmt>>] via [mem::take]). *)
+            let base = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = alloc %d" base
+                 (16 + max 8 (ty_size elem)));
+            emit ctx ("store " ^ base ^ "+0, 1 as i64");
+            emit ctx ("store " ^ base ^ "+8, 0 as i64");
+            default_into (addr_of ctx base 16) elem;
+            emit ctx ("store " ^ addr ^ "+0, " ^ base ^ " as ptr")
         | _ -> emit ctx ("store " ^ addr ^ "+0, 0 as u64")
       in
       let finish_old old ty =
         match ty with
+        | Prim Sa_types.Void ->
+            (* slabob bob-feed: [empty<void>] via [mem::take]
+               (bob math.rt); loading a void register leaks it
+               at exit. *)
+            (Imm "0", ty)
         | Prim Sa_types.Ptr | Slice_ty _ ->
             let (p, _l) = slice_pair_load ctx old in
             Hashtbl.replace ctx.str_durable p true;
@@ -25543,6 +30141,13 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
             emit ctx
               (Printf.sprintf "%s = load %s+0 as %s" r old
                  (prim_name t));
+            (Reg r, ty)
+        | Box_ty _ | Rc_ty _ | Refcell_ty _ | Raw_ptr ->
+            (* slabob bob-feed: the taken handle value is the
+               pointer word, not the stack home holding it. *)
+            let r = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = load %s+0 as ptr" r old);
             (Reg r, ty)
         | _ -> (Reg old, ty)
       in
@@ -25570,9 +30175,9 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
           let src = value_home x ty in
           copy_bytes ctx addr src size;
           (match place_of_expr x with
-           | Some p ->
+           | Some p when ty_is_owned ctx x.espan [] ty ->
                mark_place_moved ctx env x.espan p "by mem::replace"
-           | None -> ());
+           | _ -> ());
           drain_pending ctx;
           finish_old old ty
       | "take", [ place ] ->
@@ -25604,6 +30209,45 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
         (Reg r, Prim t)
       in
       (match (mname, args) with
+       | "from_u32", [ arg ]
+         when Sla_error.is_rattle_compat () ->
+           (* [char::from_u32(n)] (bob read.rt): Option<char>
+              always Some in the subset; scalar validity is
+              not checked (downgrade). *)
+           Sla_error.warn e.espan
+             "char::from_u32 always yields Some in the slabob subset (downgrade: scalar validity not checked)";
+           let (opnd, aty) =
+             lower_expr ctx env ~expected:(Some (Prim t)) arg
+           in
+           let opnd = coerce ctx arg.espan opnd aty (Prim t) in
+           let rname = opt_enum_name (Prim t) in
+           let el = enum_layout ctx e.espan rname in
+           let (_, some_disc, some_fields, _) =
+             List.find (fun (n, _, _, _) -> n = "Some")
+               el.el_variants
+           in
+           let payload_off =
+             match some_fields with
+             | [ (_, _, off) ] -> off
+             | _ -> 8
+           in
+           let home = aggregate_alloc ctx el.el_size in
+           emit ctx
+             (Printf.sprintf "store %s+0, %Ld as i64" home
+                some_disc);
+           emit ctx
+             (Printf.sprintf "store %s+%d, %s as %s" home
+                payload_off (operand_text opnd) (prim_name t));
+           (Reg home, Enum_ty rname)
+       | ( "swap_bytes" | "reverse_bits" | "leading_zeros"
+         | "trailing_zeros" | "count_ones" | "abs" | "signum" ),
+         [ arg ]
+         when Sla_error.is_rattle_compat () ->
+           (* [u32::swap_bytes] as a fn value (parser closure
+              [|x| u32::swap_bytes(x)], bob math.rt array map) *)
+           lower_expr ctx env ~expected:(Some (Prim t))
+             { edesc = Method_call (arg, mname, []);
+               espan = e.espan }
        | "MAX", [] ->
            materialise
              (if t = Sa_types.F64 then "1.7976931348623157e308"
@@ -25641,9 +30285,15 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
            in
            (match aty with
             | Prim from_t
-              when (is_integer_ty from_t && is_integer_ty t)
+              when ((is_integer_ty from_t
+                     || from_t = Sa_types.I1)
+                    && is_integer_ty t)
                    || (is_integer_ty from_t
-                       && t = Sa_types.F64) ->
+                       && t = Sa_types.F64)
+                   || ((from_t = Sa_types.F32
+                        || from_t = Sa_types.F64)
+                       && (t = Sa_types.F32
+                           || t = Sa_types.F64)) ->
                 (convert ctx arg.espan opnd from_t t, Prim t)
             | _ ->
                 err e.espan
@@ -25996,6 +30646,30 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
     in
     match expected with
     | Some (Vec_ty elem) -> (Reg (make_home elem), Vec_ty elem)
+    | Some ty
+      when Sla_error.is_rattle_compat ()
+           && Hashtbl.mem ctx.vec_infer
+                (ctx.cur_fname ^ ":"
+                 ^ string_of_int e.espan.start ^ ":"
+                 ^ string_of_int e.espan.stop) ->
+        (* slabob bob-feed: a tuple-destructured
+           [Vec::new()] field whose mono tuple type defaulted
+           to [ptr]; the inference pre-pass refined the
+           element from later uses (bob cli.rt coats). *)
+        let elem =
+          Hashtbl.find ctx.vec_infer
+            (ctx.cur_fname ^ ":"
+             ^ string_of_int e.espan.start ^ ":"
+             ^ string_of_int e.espan.stop)
+        in
+        ignore ty;
+        (Reg (make_home elem), Vec_ty elem)
+    | Some (Prim _) when Sla_error.is_rattle_compat () ->
+        Sla_error.warn e.espan
+          "Vec::new() against a primitive expected type in \
+           the slabob subset (downgrade: Vec<u64> home; \
+           proof omitted)";
+        (Reg (make_home (Prim Sa_types.U64)), Vec_ty (Prim Sa_types.U64))
     | Some ty ->
         err e.espan
           ("Vec::new() used where " ^ ((ty_name ty)) ^ " was expected")
@@ -26346,6 +31020,73 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
              err e.espan
                (Printf.sprintf "%s::from_raw() takes exactly one argument"
                   tname))
+    | "try_unwrap" when Sla_error.is_rattle_compat () ->
+        (* slabob bob-feed: [Arc::try_unwrap(m)] (bob lang.rt
+           own): sole owner yields [Ok(payload)] and frees the
+           header, otherwise [Err(handle)] unchanged. *)
+        (match args with
+         | [ v ] ->
+             let (opnd, vty) = lower_expr ctx env ~expected:None v in
+             let elem =
+               match vty with
+               | Rc_ty (k, elem) when k = kind -> elem
+               | _ ->
+                   err v.espan
+                     (Printf.sprintf
+                        "%s::try_unwrap takes a %s handle, got %s"
+                        tname tname (ty_name vty))
+             in
+             (match place_of_expr v with
+              | Some place ->
+                  mark_place_moved ctx env v.espan place
+                    (Printf.sprintf "by %s::try_unwrap" tname)
+              | None -> ());
+             let base = operand_text opnd in
+             let rname = res_enum_name elem vty in
+             let rel = enum_layout ctx e.espan rname in
+             let variant name =
+               List.find (fun (n, _, _, _) -> n = name) rel.el_variants
+             in
+             let (_, ok_disc, ok_fields, _) = variant "Ok" in
+             let (_, err_disc, err_fields, _) = variant "Err" in
+             let off_of fields =
+               match fields with [ (_, _, off) ] -> off | _ -> 8
+             in
+             let home = aggregate_alloc ctx rel.el_size in
+             let strong = fresh_reg ctx in
+             emit ctx
+               (Printf.sprintf "%s = load %s+0 as i64" strong base);
+             let sole = fresh_reg ctx in
+             emit ctx (Printf.sprintf "%s = eq %s, 1" sole strong);
+             let l_ok = fresh_label ctx "TRY_UNWRAP_OK" in
+             let l_err = fresh_label ctx "TRY_UNWRAP_ERR" in
+             let l_end = fresh_label ctx "TRY_UNWRAP_END" in
+             emit_terminator ctx
+               (Printf.sprintf "br %s -> %s, %s" sole l_ok l_err);
+             emit_label ctx l_ok;
+             let src = addr_of ctx base 16 in
+             let dst = addr_of ctx home (off_of ok_fields) in
+             copy_bytes ctx dst src
+               (rc_payload_size ctx e.espan kind elem);
+             emit ctx
+               (Printf.sprintf "store %s+0, %Ld as i64" home ok_disc);
+             emit ctx (Printf.sprintf "!%s" base);
+             emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+             emit_label ctx l_err;
+             emit ctx
+               (Printf.sprintf "store %s+%d, %s as ptr" home
+                  (off_of err_fields) base);
+             emit ctx
+               (Printf.sprintf "store %s+0, %Ld as i64" home
+                  err_disc);
+             emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+             emit_label ctx l_end;
+             (Reg home, Enum_ty rname)
+         | _ ->
+             err e.espan
+               (Printf.sprintf
+                  "%s::try_unwrap() takes exactly one argument"
+                  tname))
     | _ ->
         err e.espan
           (Printf.sprintf
@@ -26521,6 +31262,9 @@ and lower_fmt_arg ctx env (a : expr) =
        | Prim t when is_float_ty t ->
            ctx.need_fmt_f64 <- true;
            `F64 opnd
+       | Prim Sa_types.Ptr when Sla_error.is_rattle_compat () ->
+           let (t, l) = string_operand ctx env a in
+           `Str (t, l)
        | _ ->
            err a.espan
              (Printf.sprintf
@@ -26534,6 +31278,56 @@ and lower_fmt_arg ctx env (a : expr) =
    other aggregate is a loud error naming the type. *)
 and lower_fmt_arg_debug ctx env (a : expr) =
   match static_ty ctx env a with
+  | Some (Struct_ty n)
+    when Sla_error.is_rattle_compat ()
+         && (String.starts_with ~prefix:"__SlaPair" n
+             || String.starts_with ~prefix:"__SlaTuple" n) ->
+      let call =
+        { edesc = Method_call (a, "debug", []); espan = a.espan }
+      in
+      let (t, l) = string_operand ctx env call in
+      `Str (t, l)
+  | Some (Enum_ty n)
+    when Sla_error.is_rattle_compat ()
+         && (String.starts_with ~prefix:"__sla_opt_" n
+             || String.starts_with ~prefix:"__sla_res_" n) ->
+      (* slabob: [{:?}] on Option/Result (e.g. a tuple field
+         inside a derived-Debug struct) renders through a
+         synthesized match, like the derive field helper. *)
+      let sp = a.espan in
+      let is_opt = String.starts_with ~prefix:"__sla_opt_" n in
+      let arm variant bindings fmt =
+        { pat =
+            { pdesc = PEnum (n, variant, bindings); pspan = sp };
+          guard = None;
+          body =
+            { stmts = [];
+              tail =
+                Some
+                  { edesc =
+                      Call
+                        ( "format",
+                          { edesc = String_lit fmt; espan = sp }
+                          :: List.map
+                               (fun b ->
+                                  { edesc = Ident b; espan = sp })
+                               bindings );
+                    espan = sp } } }
+      in
+      let synth =
+        { edesc =
+            Match_expr
+              ( a,
+                if is_opt then
+                  [ arm "Some" [ "__dbg_v" ] "Some({:?})";
+                    arm "None" [] "None" ]
+                else
+                  [ arm "Ok" [ "__dbg_v" ] "Ok({:?})";
+                    arm "Err" [ "__dbg_v" ] "Err({:?})" ] );
+          espan = sp }
+      in
+      let (t, l) = string_operand ctx env synth in
+      `Str (t, l)
   | Some (Struct_ty n) | Some (Enum_ty n) -> (
       match Hashtbl.find_opt ctx.methods (n, "debug") with
       | Some (_, (Self_copy | Self_ref | Self_mut)) ->
@@ -26549,6 +31343,13 @@ and lower_fmt_arg_debug ctx env (a : expr) =
                 unit 21 S4d (add @derive(Debug) or an impl debug \
                 method)"
                n))
+  | Some (Vec_ty _ | Box_ty _)
+    when Sla_error.is_rattle_compat () ->
+      let call =
+        { edesc = Method_call (a, "debug", []); espan = a.espan }
+      in
+      let (t, l) = string_operand ctx env call in
+      `Str (t, l)
   | Some (Vec_ty _ | Array_ty _ | Map_ty _ | Set_ty _ | Box_ty _
          | Refcell_ty _) as ty ->
       err a.espan
@@ -26705,7 +31506,8 @@ and lower_computed_pieces ctx span pieces maxlen =
      allocation.  The recorded length stays [acc]. *)
   let cap = fresh_reg ctx in
   emit ctx ((cap) ^ " = add " ^ (acc) ^ ", 1");
-  emit ctx ((buf) ^ " = stack_alloc " ^ (cap));
+  emit ctx ((buf) ^ " = alloc " ^ (cap));
+  ctx.computed_str_bufs <- buf :: ctx.computed_str_bufs;
   let off = fresh_reg ctx in
   emit ctx ((off) ^ " = 0 as u64");
   let advance len_text =
@@ -26731,12 +31533,14 @@ and lower_computed_pieces ctx span pieces maxlen =
                 emit ctx
                   ("store " ^ (dst) ^ "+" ^ string_of_int (i) ^ ", " ^ string_of_int ((Char.code c)) ^ " as u8"))
              s;
+           emit ctx ("!" ^ (dst));
            advance (string_of_int (String.length s))
        | `Arg (`Str (t, l)) ->
            let dst = fresh_reg ctx in
            emit ctx ((dst) ^ " = ptr_add " ^ (buf) ^ ", " ^ (off));
            emit ctx
              ("call @__sla_copy_bytes(" ^ (dst) ^ ", " ^ ((borrow_text t)) ^ ", " ^ (l) ^ ")");
+           emit ctx ("!" ^ (dst));
            advance l
        | `Arg (`Bool opnd) ->
            advance_call
@@ -26754,12 +31558,14 @@ and lower_computed_pieces ctx span pieces maxlen =
            emit ctx ((dst) ^ " = ptr_add " ^ (buf) ^ ", " ^ (off));
            emit ctx
              ("call @__sla_copy_bytes(" ^ (dst) ^ ", " ^ ((borrow_text scratch)) ^ ", " ^ (lenr) ^ ")");
+           emit ctx ("!" ^ (dst));
            advance lenr
        | `Arg (`F64 _) -> err span "internal: unrendered float piece")
     pieces;
   let term = fresh_reg ctx in
   emit ctx ((term) ^ " = ptr_add " ^ (buf) ^ ", " ^ (acc));
   emit ctx ("store " ^ (term) ^ "+0, 0 as u8");
+  emit ctx ("!" ^ (term));
   ignore span;
   Hashtbl.replace ctx.str_lens buf acc;
   (match maxlen with
@@ -27020,6 +31826,23 @@ and raw_ptr_return_operand ctx env (e : expr) : operand =
         ("return value has type " ^ ((ty_name ty)) ^ ", expected ptr")
 
 and lower_call ctx env ~expected (e : expr) name args =
+  if name = "drop" && Sla_error.is_rattle_compat () then begin
+    match args with
+    | [ arg ] ->
+        let (opnd, ty) = lower_expr ctx env ~expected:None arg in
+        (match ty with
+         | Vec_ty _ | Struct_ty _ | Enum_ty _ | Array_ty _
+         | Box_ty _ | Refcell_ty _ | Rc_ty _ | Map_ty _
+         | Set_ty _ ->
+             release_at ctx (operand_text opnd) ty
+         | _ -> ());
+        (match arg.edesc with
+         | Ident n ->
+             Hashtbl.replace ctx.place_moved n "by drop()"
+         | _ -> ());
+        (Imm "0", Prim Sa_types.Void)
+    | _ -> err e.espan "drop takes exactly one argument"
+  end else
   if name = "__sla_simd_swizzle" then begin
     (* slabob R7-C: simd_swizzle!(v, [i, ...]) scalar lanes *)
     match args with
@@ -27614,6 +32437,9 @@ and lower_call ctx env ~expected (e : expr) name args =
     let (ptr, _len, elem) =
       slice_view_pair ctx env e args expected_elem
     in
+    (Reg ptr, Slice_ty elem)
+  end else if name = "__sla_slice_from_ref" then begin
+    let (ptr, _len, elem) = slice_pair ctx env e in
     (Reg ptr, Slice_ty elem)
   end else if name = "__derive_empty_slice" then begin
     (* The [@derive(Default)] empty slice (unit 21 S4d). *)
@@ -30053,8 +34879,188 @@ and lower_simd_assoc ctx env (e : expr) tname mname args
                 (splat/from_array are modelled)"
                tname mname))
 
+(* slabob bob-feed: [Option<T> == Option<T>] / [!=] (bob
+   cli.rt [v.as_bytes().first() == Some(&b'.')]): tags
+   compare, and [Some] payloads compare by content through
+   [vec_elem_eq] (a [&u8] payload compares the pointee).
+   A bare [None]/[Some(..)] side adopts the other side's
+   Option type. *)
+and lower_option_eq ctx env (e : expr) op a b ename payload
+    : operand * ty =
+  let el = enum_layout ctx e.espan ename in
+  let variant name =
+    List.find (fun (n, _, _, _) -> n = name) el.el_variants
+  in
+  let (_, some_disc, some_fields, _) = variant "Some" in
+  let (_, none_disc, _, _) = variant "None" in
+  let payload_off =
+    match some_fields with [ (_, _, off) ] -> off | _ -> 8
+  in
+  let home_of (x : expr) =
+    match x.edesc with
+    | None_ctor ->
+        let home = aggregate_alloc ctx el.el_size in
+        emit ctx
+          ("store " ^ home ^ "+0, " ^ Int64.to_string none_disc
+           ^ " as i64");
+        home
+    | Some_ctor v ->
+        fst
+          (aggregate_home ~expected:(Enum_ty ename) ctx env
+             { edesc = Enum_lit (ename, "Some", [ ("0", v) ]);
+               espan = x.espan })
+    | _ ->
+        fst (aggregate_home ~expected:(Enum_ty ename) ctx env x)
+  in
+  let ha = home_of a in
+  let hb = home_of b in
+  let tag home =
+    let r = fresh_reg ctx in
+    emit ctx (r ^ " = load " ^ home ^ "+0 as i64");
+    r
+  in
+  let ta = tag ha in
+  let tb = tag hb in
+  let emit_op name x y =
+    let r = fresh_reg ctx in
+    emit ctx (r ^ " = " ^ name ^ " " ^ x ^ ", " ^ y);
+    r
+  in
+  let tag_eq = emit_op "eq" ta tb in
+  let is_some = emit_op "eq" ta (Int64.to_string some_disc) in
+  let pa = addr_of ctx ha payload_off in
+  let pb = addr_of ctx hb payload_off in
+  let payload_eq =
+    match payload with
+    | Enum_ty pn when opt_payload_ty ctx pn <> None ->
+        (* nested Option payload: recurse on the homes *)
+        let inner_payload = Option.get (opt_payload_ty ctx pn) in
+        let fake =
+          { edesc = Ident "__sla_opt_eq_inner"; espan = e.espan }
+        in
+        ignore fake;
+        (* homes are already materialised; compare through a
+           synthetic equality on tag+payload of the inner
+           enum by reusing this helper's shape inline *)
+        let iel = enum_layout ctx e.espan pn in
+        let ivariant name =
+          List.find (fun (n, _, _, _) -> n = name) iel.el_variants
+        in
+        let (_, isome_disc, isome_fields, _) = ivariant "Some" in
+        let ioff =
+          match isome_fields with [ (_, _, off) ] -> off | _ -> 8
+        in
+        let ita = tag pa in
+        let itb = tag pb in
+        let itag_eq = emit_op "eq" ita itb in
+        let iis_some =
+          emit_op "eq" ita (Int64.to_string isome_disc)
+        in
+        let ipa = addr_of ctx pa ioff in
+        let ipb = addr_of ctx pb ioff in
+        let ipayload_eq =
+          vec_elem_eq ctx e.espan ipa ipb inner_payload
+        in
+        let inot_some = emit_op "eq" iis_some "0" in
+        let isome_eq = emit_op "and" iis_some ipayload_eq in
+        let iinner = emit_op "or" inot_some isome_eq in
+        emit_op "and" itag_eq iinner
+    | _ -> vec_elem_eq ctx e.espan pa pb payload
+  in
+  let not_some = emit_op "eq" is_some "0" in
+  let some_eq = emit_op "and" is_some payload_eq in
+  let inner = emit_op "or" not_some some_eq in
+  let result = emit_op "and" tag_eq inner in
+  if op = Eq then (Reg result, Prim Sa_types.I1)
+  else
+    let r = emit_op "eq" result "0" in
+    (Reg r, Prim Sa_types.I1)
+
+and lower_result_eq ctx env (e : expr) op a b ename
+    (ok_ty, err_ty) : operand * ty =
+  (* [r == Err(true)] (bob csg.rt near_or_moved): tag
+     equality plus the matching variant payload content
+     equality, like [lower_option_eq]. *)
+  let el = enum_layout ctx e.espan ename in
+  let variant name =
+    List.find (fun (n, _, _, _) -> n = name) el.el_variants
+  in
+  let (_, ok_disc, ok_fields, _) = variant "Ok" in
+  let (_, _err_disc, err_fields, _) = variant "Err" in
+  let off_of fields =
+    match fields with [ (_, _, off) ] -> off | _ -> 8
+  in
+  let home_of (x : expr) =
+    match x.edesc with
+    | Ok_ctor v ->
+        fst
+          (aggregate_home ~expected:(Enum_ty ename) ctx env
+             { edesc = Enum_lit (ename, "Ok", [ ("0", v) ]);
+               espan = x.espan })
+    | Err_ctor v ->
+        fst
+          (aggregate_home ~expected:(Enum_ty ename) ctx env
+             { edesc = Enum_lit (ename, "Err", [ ("0", v) ]);
+               espan = x.espan })
+    | _ ->
+        fst (aggregate_home ~expected:(Enum_ty ename) ctx env x)
+  in
+  let ha = home_of a in
+  let hb = home_of b in
+  let emit_op name x y =
+    let r = fresh_reg ctx in
+    emit ctx (r ^ " = " ^ name ^ " " ^ x ^ ", " ^ y);
+    r
+  in
+  let tag home =
+    let r = fresh_reg ctx in
+    emit ctx (r ^ " = load " ^ home ^ "+0 as i64");
+    r
+  in
+  let ta = tag ha in
+  let tb = tag hb in
+  let tag_eq = emit_op "eq" ta tb in
+  let is_ok = emit_op "eq" ta (Int64.to_string ok_disc) in
+  let ok_eq =
+    vec_elem_eq ctx e.espan
+      (addr_of ctx ha (off_of ok_fields))
+      (addr_of ctx hb (off_of ok_fields))
+      ok_ty
+  in
+  let err_eq =
+    vec_elem_eq ctx e.espan
+      (addr_of ctx ha (off_of err_fields))
+      (addr_of ctx hb (off_of err_fields))
+      err_ty
+  in
+  let not_ok = emit_op "eq" is_ok "0" in
+  let ok_side = emit_op "and" is_ok ok_eq in
+  let err_side = emit_op "and" not_ok err_eq in
+  let payload_eq = emit_op "or" ok_side err_side in
+  let result = emit_op "and" tag_eq payload_eq in
+  if op = Eq then (Reg result, Prim Sa_types.I1)
+  else
+    let r = emit_op "eq" result "0" in
+    (Reg r, Prim Sa_types.I1)
+
 and lower_binary ctx env ~expected (e : expr) op a b =
   if
+    Sla_error.is_rattle_compat ()
+    && (match op with Eq | Ne | Lt | Le | Gt | Ge -> true | _ -> false)
+    && (match (static_ty ctx env a, static_ty ctx env b) with
+        | Some (Ref_ty (Prim _) | Mut_ref_ty (Prim _)), _
+        | _, Some (Ref_ty (Prim _) | Mut_ref_ty (Prim _)) -> true
+        | _ -> false)
+  then
+    (* [&u64] == [&u64] (bob files.rt): compare pointees. *)
+    let deref x =
+      match static_ty ctx env x with
+      | Some (Ref_ty (Prim _) | Mut_ref_ty (Prim _)) ->
+          { edesc = Deref x; espan = x.espan }
+      | _ -> x
+    in
+    lower_binary ctx env ~expected e op (deref a) (deref b)
+  else if
     simd_info_of_ty (static_ty ctx env a) <> None
     || simd_info_of_ty (static_ty ctx env b) <> None
     || mask_info_of_ty (static_ty ctx env a) <> None
@@ -30082,6 +35088,109 @@ and lower_binary ctx env ~expected (e : expr) op a b =
      [lt]/[le]/[gt]/[ge] methods ([@derive(PartialOrd)] in
      rattle mode, or hand-written). *)
   (match op with
+   | Add | Sub | Mul | Div | Rem
+     when Sla_error.is_rattle_compat () -> (
+       let mname =
+         match op with
+         | Add -> "op_add" | Sub -> "op_sub" | Mul -> "op_mul"
+         | Div -> "op_div" | _ -> "op_rem"
+       in
+       match
+         match static_ty ctx env a with
+         | Some
+             (Struct_ty n | Ref_ty (Struct_ty n)
+             | Mut_ref_ty (Struct_ty n)) ->
+             Some n
+         | _ -> (
+             match static_ty ctx env b with
+             | Some
+                 (Struct_ty n | Ref_ty (Struct_ty n)
+                 | Mut_ref_ty (Struct_ty n)) ->
+                 Some n
+             | _ -> None)
+       with
+       | Some n -> (
+           let rhs_tag =
+             match static_ty ctx env b with
+             | Some (Struct_ty m) when m = n -> ""
+             | Some (Prim Sa_types.F64) -> "__f64"
+             | Some (Prim Sa_types.F32) -> "__f32"
+             | Some (Prim Sa_types.I64) -> "__i64"
+             | Some (Prim Sa_types.I32) -> "__i32"
+             | Some (Prim Sa_types.U64) -> "__u64"
+             | Some (Prim Sa_types.U32) -> "__u32"
+             | Some (Struct_ty m) -> "__" ^ m
+             | Some (Enum_ty m) -> "__" ^ m
+             | _ -> ""
+           in
+           let plain =
+             match op with
+             | Add -> "add" | Sub -> "sub" | Mul -> "mul"
+             | Div -> "div" | _ -> "rem"
+           in
+           let candidates =
+             [ mname ^ rhs_tag; mname; plain ^ rhs_tag; plain ]
+           in
+           match
+             match static_ty ctx env a with
+             | Some (Prim pt) ->
+                 let pname = prim_name pt in
+                 List.find_map
+                   (fun cand ->
+                      let full = cand ^ "__" ^ n in
+                      if
+                        Hashtbl.mem ctx.sigs
+                          (Printf.sprintf "__sla_m_%s_%s" pname full)
+                      then Some (pname, full)
+                      else if
+                        Hashtbl.mem ctx.sigs
+                          (Printf.sprintf "__sla_m_%s_%s" pname cand)
+                      then Some (pname, cand)
+                      else None)
+                   candidates
+             | None ->
+                 List.find_opt
+                   (fun cand ->
+                      Hashtbl.mem ctx.sigs
+                        (Printf.sprintf "__sla_m_%s_%s" n cand))
+                   candidates
+                 |> Option.map (fun cand -> (n, cand))
+             | _ -> None
+           with
+           | Some (owner, cand) ->
+               lower_expr ctx env ~expected
+                 { edesc =
+                     Call
+                       ( Printf.sprintf "__sla_m_%s_%s" owner cand,
+                         [ a; b ] );
+                   espan = e.espan }
+           | None -> (
+           match
+             List.find_opt
+               (fun cand -> Hashtbl.mem ctx.methods (n, cand))
+               candidates
+           with
+           | Some cand ->
+               lower_expr ctx env ~expected
+                 { edesc = Method_call (a, cand, [ b ]);
+                   espan = e.espan }
+           | None -> (
+               match
+                 List.find_opt
+                   (fun cand ->
+                      Hashtbl.mem ctx.sigs
+                        (Printf.sprintf "__sla_m_%s_%s" n cand))
+                   candidates
+               with
+               | Some cand ->
+                   lower_expr ctx env ~expected
+                     { edesc =
+                         Call
+                           ( Printf.sprintf "__sla_m_%s_%s" n cand,
+                             [ a; b ] );
+                       espan = e.espan }
+               | None -> lower_binary_vec ctx env ~expected e op a b)))
+       | None -> lower_binary_vec ctx env ~expected e op a b)
    | Eq | Ne | Lt | Le | Gt | Ge -> (
        let mname =
          match op with
@@ -30089,6 +35198,63 @@ and lower_binary ctx env ~expected (e : expr) op a b =
          | Lt -> "lt" | Le -> "le" | Gt -> "gt" | _ -> "ge"
        in
        match (static_ty ctx env a, static_ty ctx env b) with
+       | Some (Enum_ty n), _
+         when (op = Eq || op = Ne)
+              && Sla_error.is_rattle_compat ()
+              && opt_payload_ty ctx n <> None ->
+           lower_option_eq ctx env e op a b n
+             (Option.get (opt_payload_ty ctx n))
+       | _, Some (Enum_ty n)
+         when (op = Eq || op = Ne)
+              && Sla_error.is_rattle_compat ()
+              && opt_payload_ty ctx n <> None ->
+           lower_option_eq ctx env e op a b n
+             (Option.get (opt_payload_ty ctx n))
+       | Some (Enum_ty n), _
+         when (op = Eq || op = Ne)
+              && Sla_error.is_rattle_compat ()
+              && res_payloads_ty ctx n <> None ->
+           lower_result_eq ctx env e op a b n
+             (Option.get (res_payloads_ty ctx n))
+       | _, Some (Enum_ty n)
+         when (op = Eq || op = Ne)
+              && Sla_error.is_rattle_compat ()
+              && res_payloads_ty ctx n <> None ->
+           lower_result_eq ctx env e op a b n
+             (Option.get (res_payloads_ty ctx n))
+       | Some (Struct_ty n), Some (Struct_ty m)
+         when (op = Eq || op = Ne) && n = m
+              && Sla_error.is_rattle_compat ()
+              && (String.starts_with ~prefix:"__SlaPair" n
+                  || String.starts_with ~prefix:"__SlaTuple" n) ->
+           (* [i == j] on [(i64, usize)] (bob csg.rt
+              same_shape): fieldwise content equality. *)
+           let (ha, _) = aggregate_home ctx env a in
+           let (hb, _) = aggregate_home ctx env b in
+           let sl = struct_layout ctx e.espan n in
+           let result =
+             List.fold_left
+               (fun acc (_, fty, off) ->
+                  let feq =
+                    vec_elem_eq ctx e.espan
+                      (addr_of ctx ha off)
+                      (addr_of ctx hb off) fty
+                  in
+                  match acc with
+                  | None -> Some feq
+                  | Some prev ->
+                      let r = fresh_reg ctx in
+                      emit ctx (r ^ " = and " ^ prev ^ ", " ^ feq);
+                      Some r)
+               None sl.sl_fields
+           in
+           let result = Option.value result ~default:"1" in
+           if op = Eq then (Reg result, Prim Sa_types.I1)
+           else begin
+             let r = fresh_reg ctx in
+             emit ctx (r ^ " = eq " ^ result ^ ", 0");
+             (Reg r, Prim Sa_types.I1)
+           end
        | Some (Struct_ty n), Some (Struct_ty m)
        | Some (Enum_ty n), Some (Enum_ty m)
          when n = m
@@ -30126,6 +35292,57 @@ and lower_binary_vec ctx env ~expected (e : expr) op a b =
               emit ctx ((r) ^ " = eq " ^ (eq) ^ ", 0");
               (Reg r, Prim Sa_types.I1)
             end
+        | Some (Slice_ty ea), Some (Slice_ty eb)
+          when Sla_error.is_rattle_compat () ->
+            if ea <> eb then
+              err e.espan "cannot compare slices of different elements";
+            let (pa, la, _) = slice_pair ctx env a in
+            let (pb, lb, _) = slice_pair ctx env b in
+            let la = len_reg_of ctx la in
+            let lb = len_reg_of ctx lb in
+            let result = fresh_reg ctx in
+            emit ctx (result ^ " = eq " ^ la ^ ", " ^ lb);
+            let stride =
+              match ea with
+              | Prim t -> fst (scalar_size_align e.espan (Prim t))
+              | Struct_ty _ | Enum_ty _ ->
+                  aggregate_size ctx e.espan ea
+              | _ -> 8
+            in
+            let i = fresh_reg ctx in
+            emit ctx (i ^ " = 0 as u64");
+            let l_cond = fresh_label ctx "SLICE_EQ_COND" in
+            let l_body = fresh_label ctx "SLICE_EQ_BODY" in
+            let l_end = fresh_label ctx "SLICE_EQ_END" in
+            emit_terminator ctx ("jmp " ^ l_cond);
+            emit_label ctx l_cond;
+            let more = fresh_reg ctx in
+            emit ctx (more ^ " = ult " ^ i ^ ", " ^ la);
+            let both = fresh_reg ctx in
+            emit ctx (both ^ " = and " ^ result ^ ", " ^ more);
+            emit_terminator ctx
+              ("br " ^ both ^ " -> " ^ l_body ^ ", " ^ l_end);
+            emit_label ctx l_body;
+            let off = fresh_reg ctx in
+            emit ctx
+              (off ^ " = mul " ^ i ^ ", " ^ string_of_int stride);
+            let aa = fresh_reg ctx in
+            emit ctx (aa ^ " = ptr_add " ^ pa ^ ", " ^ off);
+            let ab = fresh_reg ctx in
+            emit ctx (ab ^ " = ptr_add " ^ pb ^ ", " ^ off);
+            let feq = vec_elem_eq ctx e.espan aa ab ea in
+            emit ctx (result ^ " = and " ^ result ^ ", " ^ feq);
+            emit ctx ("!" ^ aa);
+            emit ctx ("!" ^ ab);
+            emit ctx (i ^ " = add " ^ i ^ ", 1");
+            emit_terminator ctx ("jmp " ^ l_cond);
+            emit_label ctx l_end;
+            if op = Eq then (Reg result, Prim Sa_types.I1)
+            else begin
+              let r = fresh_reg ctx in
+              emit ctx (r ^ " = eq " ^ result ^ ", 0");
+              (Reg r, Prim Sa_types.I1)
+            end
         | Some (Vec_ty _), _ | _, Some (Vec_ty _) ->
             err e.espan
               "cannot compare a Vec with a non-Vec value"
@@ -30152,6 +35369,109 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
              && is_arr_struct (static_ty ctx env b))
     | _ -> false
   in
+  if
+    Sla_error.is_rattle_compat ()
+    && List.mem op [ Lt; Le; Gt; Ge ]
+    && (match (static_ty ctx env a, static_ty ctx env b) with
+        | Some (Struct_ty n), Some (Struct_ty m) -> n = m
+        | _ -> false)
+  then begin
+    (* slabob bob-feed: tuple lexicographic compare
+       [(cell, id) < (cell, found)] (bob mesh.rt near) *)
+    let (ha, ta) = aggregate_home ctx env a in
+    let (hb, _tb) = aggregate_home ctx env b in
+    let select cond then_text else_text (rty : Sa_types.prim_type) =
+      let slot = fresh_reg ctx in
+      emit ctx (slot ^ " = stack_alloc 8");
+      let l_then = fresh_label ctx "LEX_SEL_THEN" in
+      let l_else = fresh_label ctx "LEX_SEL_ELSE" in
+      let l_end = fresh_label ctx "LEX_SEL_END" in
+      emit_terminator ctx
+        ("br " ^ cond ^ " -> " ^ l_then ^ ", " ^ l_else);
+      emit_label ctx l_then;
+      emit ctx
+        ("store " ^ slot ^ "+0, " ^ then_text ^ " as "
+         ^ prim_name rty);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_else;
+      emit ctx
+        ("store " ^ slot ^ "+0, " ^ else_text ^ " as "
+         ^ prim_name rty);
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      let r = fresh_reg ctx in
+      emit ctx
+        (r ^ " = load " ^ slot ^ "+0 as " ^ prim_name rty);
+      r
+    in
+    let rec lex_cmp ha hb ty =
+      match ty with
+      | Prim t ->
+          let x = fresh_reg ctx in
+          emit ctx
+            (Printf.sprintf "%s = load %s+0 as %s" x ha
+               (prim_name t));
+          let y = fresh_reg ctx in
+          emit ctx
+            (Printf.sprintf "%s = load %s+0 as %s" y hb
+               (prim_name t));
+          let lt_op =
+            if is_signed_ty t || t = Sa_types.F64
+               || t = Sa_types.F32
+            then "lt"
+            else "ult"
+          in
+          let is_lt = fresh_reg ctx in
+          emit ctx (is_lt ^ " = " ^ lt_op ^ " " ^ x ^ ", " ^ y);
+          let is_eq = fresh_reg ctx in
+          emit ctx (is_eq ^ " = eq " ^ x ^ ", " ^ y);
+          select is_eq "0"
+            (select is_lt "-1" "1" Sa_types.I64)
+            Sa_types.I64
+      | Struct_ty sname ->
+          let sl = struct_layout ctx e.espan sname in
+          let cmps =
+            List.map
+              (fun (_, fty, off) ->
+                 lex_cmp (addr_of ctx ha off)
+                   (addr_of ctx hb off) fty)
+              sl.sl_fields
+          in
+          List.fold_right
+            (fun c acc ->
+               let is_eq = fresh_reg ctx in
+               emit ctx (is_eq ^ " = eq " ^ c ^ ", 0");
+               select is_eq acc c Sa_types.I64)
+            cmps "0"
+      | Array_ty (elem, n) ->
+          let stride = array_elem_stride ctx e.espan elem in
+          let cmps =
+            List.init n (fun i ->
+                lex_cmp (addr_of ctx ha (i * stride))
+                  (addr_of ctx hb (i * stride)) elem)
+          in
+          List.fold_right
+            (fun c acc ->
+               let is_eq = fresh_reg ctx in
+               emit ctx (is_eq ^ " = eq " ^ c ^ ", 0");
+               select is_eq acc c Sa_types.I64)
+            cmps "0"
+      | _ ->
+          err e.espan
+            "tuple lexicographic compare over this field type is not in the slabob subset"
+    in
+    let cmp = lex_cmp ha hb ta in
+    let r = fresh_reg ctx in
+    let cmp_op =
+      match op with
+      | Lt -> "lt"
+      | Le -> "le"
+      | Gt -> "gt"
+      | _ -> "ge"
+    in
+    emit ctx (r ^ " = " ^ cmp_op ^ " " ^ cmp ^ ", 0");
+    (Reg r, Prim Sa_types.I1)
+  end else begin
   if not is_array_eq then begin
     let agg_check (x : expr) =
       match static_ty ctx env x with
@@ -30209,7 +35529,12 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
   | Eq | Ne
     when (match (static_ty ctx env a, static_ty ctx env b) with
           | Some (Struct_ty n), Some (Struct_ty m) ->
-              n = m && is_arr_struct (Some (Struct_ty n))
+              n = m
+              && (is_arr_struct (Some (Struct_ty n))
+                  || Sla_error.is_rattle_compat ())
+          | Some (Struct_ty _), Some (Array_ty _)
+          | Some (Array_ty _), Some (Struct_ty _) ->
+              Sla_error.is_rattle_compat ()
           | Some (Array_ty _), Some (Array_ty _) ->
               (* Rattle fixed arrays compare by content
                  ([ti != [0; 5]], bob lang.rt:1157); native
@@ -30230,10 +35555,37 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
             (h, Array_ty (eb, nb))
         | _ -> aggregate_home ctx env b
       in
-      if ta <> tb then
+      if ta <> tb && not (prim_coercible_aggregate ctx e.espan ta tb)
+      then
         err e.espan
           ("cannot compare " ^ ty_name ta ^ " with " ^ ty_name tb);
-      let eq = vec_elem_eq ctx e.espan ha hb ta in
+      let eq =
+        match (ta, tb) with
+        | Array_ty (ea, na), Array_ty (eb, nb)
+          when ea <> eb && na = nb ->
+            let acc = ref "1" in
+            for i = 0 to na - 1 do
+              let load h elem =
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+%d as %s" r h
+                     (i * array_elem_stride ctx e.espan elem)
+                     (match elem with
+                      | Prim t -> prim_name t
+                      | _ -> "u64"));
+                r
+              in
+              let ra = load ha ea in
+              let rb = load hb eb in
+              let c = fresh_reg ctx in
+              emit ctx (c ^ " = eq " ^ ra ^ ", " ^ rb);
+              let nacc = fresh_reg ctx in
+              emit ctx (nacc ^ " = and " ^ !acc ^ ", " ^ c);
+              acc := nacc
+            done;
+            !acc
+        | _ -> vec_elem_eq ctx e.espan ha hb ta
+      in
       if op = Eq then (Reg eq, Prim Sa_types.I1)
       else begin
         let r = fresh_reg ctx in
@@ -30295,10 +35647,24 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
     when (match (static_ty ctx env a, static_ty ctx env b) with
           | Some (Prim Sa_types.Ptr), Some (Prim Sa_types.Ptr) -> true
           | _ -> false) ->
-      (* String equality stays with [str_eq] (referee caliber);
-         only the relational operators lower natively. *)
-      err e.espan
-        "string equality uses str_eq(a, b), not == or !="
+      if Sla_error.is_rattle_compat () then begin
+        (* slabob bob-feed: [name != "intent"] (bob
+           lang.rt) is content equality in Rattle. *)
+        ctx.need_str_cmp_helper <- true;
+        let (ta, la) = string_operand ctx env a in
+        let (tb, lb) = string_operand ctx env b in
+        let c = fresh_reg ctx in
+        emit ctx
+          ((c) ^ " = call @__sla_str_cmp(" ^ ((borrow_text ta)) ^ ", " ^ (la) ^ ", " ^ ((borrow_text tb)) ^ ", " ^ (lb) ^ ")");
+        let r = fresh_reg ctx in
+        emit ctx
+          ((r) ^ " = " ^ ((match op with Eq -> "eq" | _ -> "ne")) ^ " " ^ (c) ^ ", 0");
+        (Reg r, Prim Sa_types.I1)
+      end else
+        (* String equality stays with [str_eq] (referee caliber);
+           only the relational operators lower natively. *)
+        err e.espan
+          "string equality uses str_eq(a, b), not == or !="
   | Lt | Le | Gt | Ge
     when (match (static_ty ctx env a, static_ty ctx env b) with
           | Some (Prim Sa_types.Ptr), Some (Prim Sa_types.Ptr) -> true
@@ -30572,6 +35938,7 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
         ((r) ^ " = " ^ (sa_op) ^ " " ^ ((operand_text oa)) ^ ", " ^ ((operand_text ob)));
       (wrap ctx e.espan (Reg r) ty, Prim ty)
       end
+  end
 
 and lower_logical ctx env (e : expr) op a b =
   let result = fresh_reg ctx in
@@ -30709,8 +36076,12 @@ and copy_string_into ctx buf (text, len_text) =
         content;
       emit_str_nul ctx buf (string_of_int (String.length content))
   | None ->
-      let src = fresh_reg ctx in
-      emit ctx ((src) ^ " = " ^ (text));
+      (* slabob bob-feed: a plain [src = text] alias moves the
+         source register in SA ownership, so a caller later
+         releasing the source ([^text], bob cli.rt say_line
+         words! heap copy) traps UseAfterMove; copy through a
+         stack slot instead. *)
+      let src = ptr_slot_copy ctx text in
       let len_r = ensure_reg ctx (Reg len_text) Sa_types.U64 in
       let i_slot = fresh_reg ctx in
       emit ctx ((i_slot) ^ " = 0 as u64");
@@ -30974,6 +36345,42 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
          | None, None -> 1)
     | _ -> 1
   in
+  (* slabob bob-feed: [if k == 0 { &scene } else { &it.scene }]
+     with [scene: Box<Scene>] (bob cli.rt film) -- the branch
+     tails unify by deref coercion to [&Scene]. *)
+  let result_ty =
+    if Sla_error.is_rattle_compat () then
+      match (result_ty, else_b) with
+      | (Ref_ty (Box_ty t) | Mut_ref_ty (Box_ty t)), Some eb -> (
+          match block_tail_static_ty ctx env eb with
+          | Some (Ref_ty t2 | Mut_ref_ty t2) when t2 = t ->
+              Ref_ty t
+          | _ -> result_ty)
+      | (Ref_ty (Prim Sa_types.Ptr)
+        | Mut_ref_ty (Prim Sa_types.Ptr)), Some eb -> (
+          match block_tail_static_ty ctx env eb with
+          | Some (Prim Sa_types.Ptr) -> Prim Sa_types.Ptr
+          | _ -> result_ty)
+      | Ref_ty t, Some eb -> (
+          match block_tail_static_ty ctx env eb with
+          | Some (Ref_ty (Box_ty t2) | Mut_ref_ty (Box_ty t2))
+            when t2 = t ->
+              Ref_ty t
+          | _ -> result_ty)
+      | _, Some eb -> (
+          match block_tail_static_ty ctx env eb with
+          | Some et
+            when et <> result_ty
+                 && (match result_ty with
+                     | Array_ty _ | Struct_ty _ -> true
+                     | _ -> false)
+                 && prim_coercible_aggregate ctx e.espan
+                      result_ty et ->
+              et
+          | _ -> result_ty)
+      | _ -> result_ty
+    else result_ty
+  in
   let result = make_result_slot ctx e.espan result_ty string_buf_size in
   (match else_b with
    | Some _ ->
@@ -30994,8 +36401,18 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
          ("br " ^ ((operand_text cc)) ^ " -> " ^ (l_then) ^ ", " ^ (l_end)));
   let moved_pre = moved_snapshot ctx in
   let place_pre = place_snapshot ctx in
+  (* slabob bob-feed: write-backs registered inside a branch
+     ([&j] / [&t] branch tails, bob cli.rt inspect put!)
+     name branch-local slot homes that move into the result
+     slot at the join; draining them after the consuming
+     call loads moved/undefined branch registers
+     (UseAfterMove).  A shared-borrow slot write-back is a
+     no-op read of the seeded pair, so branch-created
+     write-backs are dropped at the join. *)
+  let wb_pre = ctx.pending_writebacks in
   emit_label ctx l_then;
   lower_block_into ctx env then_b result;
+  ctx.pending_writebacks <- wb_pre;
   let moved_then = moved_snapshot ctx in
   let place_then = place_snapshot ctx in
   if not (block_diverges ctx env then_b) then
@@ -31006,6 +36423,7 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
        place_restore ctx place_pre;
        emit_label ctx l_else;
        lower_block_into ctx env eb result;
+       ctx.pending_writebacks <- wb_pre;
        let moved_else = moved_snapshot ctx in
        let place_else = place_snapshot ctx in
        if not (block_diverges ctx env eb) then
@@ -31063,6 +36481,7 @@ and lower_block_into ctx env (b : block) result =
      scope where its binder lives. *)
   let saved_packed = ctx.packed_mut_views in
   let saved_views = ctx.view_origins in
+  let saved_moved = Hashtbl.copy ctx.place_moved in
   let (env', _ret) = lower_stmts_gen ctx env b.stmts true in
   (match b.tail with
    | Some tail when result <> `Void ->
@@ -31110,8 +36529,17 @@ and lower_block_into ctx env (b : block) result =
   | Some t, `Str (buf, len_slot) -> (
       match string_static_maxlen ctx env' t with
       | Some _ ->
+          (* The static maxlen can be stale: a [String::new()]
+             binding records maxlen 0, then [push_str] /
+             [put_to(&mut out)] grows it (bob cat! block tail
+             [out] copied 3 bytes into a 2-byte result slot).
+             Heap-copy at the actual length and rebind [buf]
+             like the dynamic path below. *)
           let (text, len_text) = string_operand ctx env' t in
-          copy_string_into ctx buf (text, len_text);
+          let heap = str_buf_alloc ctx "alloc" len_text in
+          copy_string_into ctx heap (text, len_text);
+          emit ctx ("!" ^ buf);
+          emit ctx (buf ^ " = " ^ heap);
           emit ctx ((len_slot) ^ " = " ^ (len_text) ^ " as u64")
       | None -> (
           (* slabob P0-E: a [&str] view branch (get(range)
@@ -31124,7 +36552,9 @@ and lower_block_into ctx env (b : block) result =
               emit ctx ("!" ^ buf);
               emit ctx (buf ^ " = " ^ ptr);
               emit ctx ((len_slot) ^ " = " ^ (len) ^ " as u64")
-          | Some (Prim Sa_types.Ptr) ->
+          | Some (Prim Sa_types.Ptr)
+          | Some (Ref_ty (Prim Sa_types.Ptr))
+          | Some (Mut_ref_ty (Prim Sa_types.Ptr)) ->
               let (text, len_text) = string_operand ctx env' t in
               emit ctx ("!" ^ buf);
               emit ctx (buf ^ " = " ^ text);
@@ -31136,16 +36566,58 @@ and lower_block_into ctx env (b : block) result =
                  the slabob subset"))
   | Some t, `Array (home, elem, n) ->
       let (src, selem, sn) = lower_array_value ctx env' t in
-      if Array_ty (selem, sn) <> Array_ty (elem, n) then
+      if Array_ty (selem, sn) = Array_ty (elem, n) then
+        array_copy ctx t.espan home src elem n
+      else if
+        sn = n
+        && prim_coercible_aggregate ctx t.espan
+             (Array_ty (selem, sn)) (Array_ty (elem, n))
+      then begin
+        Sla_error.warn t.espan
+          "branch tail coerces primitive field widths in the slabob subset (downgrade: inferred integer widths differ between branches)";
+        match (selem, elem) with
+        | Prim st, Prim dt ->
+            let sstride = array_elem_stride ctx t.espan selem in
+            let dstride = array_elem_stride ctx t.espan elem in
+            for i = 0 to n - 1 do
+              let v = fresh_reg ctx in
+              emit ctx
+                (Printf.sprintf "%s = load %s+%d as %s" v src
+                   (i * sstride) (prim_name st));
+              let v =
+                operand_text
+                  (convert ctx t.espan (Reg v) st dt)
+              in
+              let addr = fresh_reg ctx in
+              emit ctx
+                (addr ^ " = ptr_add " ^ home ^ ", "
+                 ^ string_of_int (i * dstride));
+              emit ctx
+                ("store " ^ addr ^ "+0, " ^ v ^ " as "
+                 ^ prim_name dt);
+              emit ctx ("!" ^ addr)
+            done
+        | _ ->
+            err t.espan
+              ("branch tail has type " ^ ((ty_name (Array_ty (selem, sn)))) ^ ", expected " ^ ((ty_name (Array_ty (elem, n)))))
+      end
+      else
         err t.espan
-          ("branch tail has type " ^ ((ty_name (Array_ty (selem, sn)))) ^ ", expected " ^ ((ty_name (Array_ty (elem, n)))));
-      array_copy ctx t.espan home src elem n
+          ("branch tail has type " ^ ((ty_name (Array_ty (selem, sn)))) ^ ", expected " ^ ((ty_name (Array_ty (elem, n)))))
   | Some t, `Agg (home, aty) ->
       let local = block_local_owned ctx env env' t in
-      let (src, sty, fresh) = aggregate_home_mv ctx env' t in
+      let (src, sty, fresh) =
+        aggregate_home_mv ~expected:aty ctx env' t
+      in
       if sty <> aty then
-        err t.espan
-          ("branch tail has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name aty)));
+        if prim_coercible_aggregate ctx t.espan sty aty then
+          Sla_error.warn t.espan
+            "branch tail coerces primitive field widths in \
+             the slabob subset (downgrade: inferred integer \
+             widths differ between branches)"
+        else
+          err t.espan
+            ("branch tail has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name aty)));
       copy_or_move_aggregate ctx t.espan
         (if local then "tail_local" else "tail") home src aty
         (fresh || local)
@@ -31160,7 +36632,11 @@ and lower_block_into ctx env (b : block) result =
         (fresh || local)
   | Some t, `Slice (home, elem) ->
       let (ptr, len, eelem) = slice_pair ctx env' t in
-      if eelem <> elem then
+      if
+        eelem <> elem
+        && not
+             (Sla_error.is_rattle_compat () && len = "0")
+      then
         err t.espan
           ("branch tail has type " ^ ((ty_name (Slice_ty eelem))) ^ ", expected " ^ ((ty_name (Slice_ty elem))));
       (* The pair home outlives the branch, so frame-local
@@ -31200,8 +36676,21 @@ and lower_block_into ctx env (b : block) result =
                double-free the pointee now owned by the
                result slot.  A block-local tail is exempted
                from the block-exit release below. *)
-            mark_place_moved ctx env' t.espan name
-              "by the branch result";
+            let rec added_here e =
+              if e == env then []
+              else
+                match e with
+                | x :: r -> x :: added_here r
+                | [] -> []
+            in
+            if
+              not
+                (List.exists
+                   (fun (n, _) -> n = name)
+                   (added_here env'))
+            then
+              mark_place_moved ctx env' t.espan name
+                "by the branch result";
             operand_text opnd
         | (Field _ | Index _), (Box_ty inner | Refcell_ty inner) ->
             (* a place read would alias the owner's block;
@@ -31236,15 +36725,96 @@ and lower_block_into ctx env (b : block) result =
       in
       emit ctx (Printf.sprintf "%s = %s" dst text)
   | Some t, `Ref (dst, rty) ->
-      let (opnd, ty) = lower_expr ctx env' ~expected:(Some rty) t in
-      (match (ty, rty) with
-       | (Ref_ty a | Mut_ref_ty a), (Ref_ty b | Mut_ref_ty b)
-         when a = b -> ()
-       | _ ->
-           err t.espan
-             (Printf.sprintf "branch tail has type %s, expected %s"
-                (ty_name ty) (ty_name rty)));
-      emit ctx (Printf.sprintf "%s = %s" dst (operand_text opnd))
+      let (opnd, ty) =
+        match (t.edesc, rty) with
+        | (Ref { edesc = Array_lit []; _ } | Array_lit []),
+          (Ref_ty (Slice_ty _) | Mut_ref_ty (Slice_ty _))
+          when Sla_error.is_rattle_compat () ->
+            (* [&[]] against [&[Value]]: empty pair home *)
+            let (ptr, len, _elem) = slice_pair ctx env' t in
+            let home = aggregate_alloc ctx 16 in
+            emit ctx
+              (Printf.sprintf "store %s+0, %s as ptr" home ptr);
+            emit ctx
+              (Printf.sprintf "store %s+8, %s as u64" home len);
+            (Reg home, rty)
+        | _ -> lower_expr ctx env' ~expected:(Some rty) t
+      in
+      let opnd =
+        match (ty, rty) with
+        | (Ref_ty a | Mut_ref_ty a), (Ref_ty b | Mut_ref_ty b)
+          when a = b ->
+            opnd
+        | ( Slice_ty _ | Array_ty (_, 0)
+          | Ref_ty (Slice_ty _ | Array_ty (_, 0) | Vec_ty _)
+          | Mut_ref_ty (Slice_ty _ | Array_ty (_, 0) | Vec_ty _) ),
+          ( Ref_ty (Slice_ty _)
+          | Mut_ref_ty (Slice_ty _)
+          | Ref_ty (Ref_ty (Slice_ty _))
+          | Mut_ref_ty (Ref_ty (Slice_ty _)) )
+          when Sla_error.is_rattle_compat () ->
+            (* slabob bob-feed: [None => &[]] against
+               [&[Value]] (bob lang.rt items_or): the empty
+               slice pair at any element type. *)
+            let (ptr, len, _elem) = slice_pair ctx env' t in
+            let home = aggregate_alloc ctx 16 in
+            emit ctx
+              (Printf.sprintf "store %s+0, %s as ptr" home ptr);
+            emit ctx
+              (Printf.sprintf "store %s+8, %s as u64" home len);
+            Reg home
+        | (Ref_ty (Box_ty a) | Mut_ref_ty (Box_ty a)),
+          (Ref_ty b | Mut_ref_ty b)
+          when a = b && Sla_error.is_rattle_compat () ->
+            (* [&Box<T>] tail against [&T]: the operand names
+               the slot holding the box base. *)
+            let home = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = load %s+0 as ptr" home
+                 (operand_text opnd));
+            Reg home
+        | (Rc_ty (_, a) | Box_ty a | Refcell_ty a),
+          (Ref_ty b | Mut_ref_ty b)
+          when a = b && Sla_error.is_rattle_compat () ->
+            (* slabob bob-feed: [Rc<T>] branch tail against
+               [&T] (bob lang.rt unread: Stmt::Assign Rc<Expr>
+               arm of an [&Expr] match) derefs to the payload
+               home; the scrutinee keeps it alive. *)
+            let (addr, _pointee) = deref_pointer ctx env' t in
+            Reg addr
+        | a, (Ref_ty b | Mut_ref_ty b)
+          when a = b && Sla_error.is_rattle_compat () -> (
+            (* slabob bob-feed: a value branch tail against
+               [&T] (Stmt::Expr(Expr) arm) takes the place
+               home. *)
+            match a with
+            | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ ->
+                let (home, _ty) = aggregate_home ctx env' t in
+                Reg home
+            | Prim pt ->
+                let slot = fresh_reg ctx in
+                emit ctx (slot ^ " = stack_alloc 8");
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as %s" slot
+                     (operand_text opnd) (prim_name pt));
+                Reg slot
+            | _ ->
+                err t.espan
+                  (Printf.sprintf
+                     "branch tail has type %s, expected %s"
+                     (ty_name ty) (ty_name rty)))
+        | _ ->
+            err t.espan
+              (Printf.sprintf "branch tail has type %s, expected %s"
+                 (ty_name ty) (ty_name rty))
+      in
+      (* slabob bob-feed: [dst = home] moves the branch-local
+         home register on one arm only (Option unwrap_or
+         default Vec home, bob export.rt glb), so the join
+         phi state conflicts and the scope-exit release reads
+         a consumed register; copy through a stack slot. *)
+      let text = ptr_slot_copy ctx (operand_text opnd) in
+      emit ctx (Printf.sprintf "%s = %s" dst text)
   | Some t, `Void ->
       let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
       ()
@@ -31269,7 +36839,26 @@ and lower_block_into ctx env (b : block) result =
       | Some { edesc = Ident name; _ }, `Rc _ -> [ name ]
       | _ -> []
     in
-    release_owned_locals ctx (added env') ~except
+    release_owned_locals ctx (added env') ~except;
+    (* slabob bob-feed: a block-local shadow ([let now =
+       pair(..)] inside the jiggle loop) moved inside the
+       block must not mark the outer same-named binding
+       moved after the block. *)
+    List.iter
+      (fun (name, _) ->
+         let dead =
+           Hashtbl.fold
+             (fun k _ acc ->
+                if place_is_prefix name k then k :: acc else acc)
+             ctx.place_moved []
+         in
+         List.iter (Hashtbl.remove ctx.place_moved) dead;
+         Hashtbl.iter
+           (fun k how ->
+              if place_is_prefix name k then
+                Hashtbl.replace ctx.place_moved k how)
+           saved_moved)
+      (added env')
   end;
   ctx.packed_mut_views <-
     List.filter
@@ -31438,6 +37027,57 @@ and block_diverges_seen ctx env seen (b : block) =
           switch_diverges ctx env cases
       | _ -> false)
 
+and block_has_own_break (b : block) : bool =
+  let rec expr_break (e : expr) =
+    match e.edesc with
+    | If_expr (c, t, el) ->
+        expr_break c || block_has_own_break t
+        || (match el with
+            | Some b -> block_has_own_break b
+            | None -> false)
+    | Match_expr (scrut, arms) ->
+        expr_break scrut
+        || List.exists
+             (fun (arm : match_arm) ->
+                block_has_own_break arm.body)
+             arms
+    | Binary (_, a, b) -> expr_break a || expr_break b
+    | Unary (_, a) | Cast (a, _) | Ref a | Ref_mut a | Borrow a
+    | Deref a | Try a | Some_ctor a | Ok_ctor a | Err_ctor a ->
+        expr_break a
+    | Call (_, args) | Assoc_call (_, _, args)
+    | Generic_call (_, _, args) | Array_lit args ->
+        List.exists expr_break args
+    | Method_call (recv, _, args) ->
+        expr_break recv || List.exists expr_break args
+    | Field (a, _) -> expr_break a
+    | Index (a, i) -> expr_break a || expr_break i
+    | Struct_lit (_, fields, base) ->
+        List.exists (fun (_, fe) -> expr_break fe) fields
+        || (match base with Some b -> expr_break b | None -> false)
+    | Enum_lit (_, _, fields)
+    | Generic_enum_lit (_, _, _, fields) ->
+        List.exists (fun (_, fe) -> expr_break fe) fields
+    | Generic_struct_lit (_, _, fields, base) ->
+        List.exists (fun (_, fe) -> expr_break fe) fields
+        || (match base with Some b -> expr_break b | None -> false)
+    | Unsafe_expr b -> block_has_own_break b
+    | _ -> false
+  and stmt_break (s : stmt) =
+    match s.sdesc with
+    | Break -> true
+    | While _ | For _ | For_keys _ -> false
+    | Block_stmt b | Arena_block b -> block_has_own_break b
+    | Let (_, _, v) | Let_const (_, _, v) -> expr_break v
+    | Place_assign (t, _, v) | Nullish_assign (t, v) ->
+        expr_break t || expr_break v
+    | Return (Some v) -> expr_break v
+    | Expr_stmt e -> expr_break e
+    | _ -> false
+  in
+  List.exists stmt_break b.stmts
+  || (match b.tail with Some t -> expr_break t | None -> false)
+
 and stmt_diverges ctx env (s : stmt) =
   stmt_diverges_seen ctx env [] s
 
@@ -31460,6 +37100,12 @@ and stmt_diverges_seen ctx env seen (s : stmt) =
        | _ -> false)
   | Block_stmt b | Arena_block b ->
       block_diverges_seen ctx env seen b
+  | While (cond, body) ->
+      (* slabob bob-feed: [loop { .. return .. }] as the
+         function tail (bob cli.rt picture) never falls
+         through when no [break] belongs to this loop. *)
+      (match cond.edesc with Bool_lit true -> true | _ -> false)
+      && not (block_has_own_break body)
   | _ -> false
 
 (* Environment extension with a match arm's payload bindings
@@ -31474,6 +37120,15 @@ and normalize_opt_pat ename (pat : pattern) : pattern =
   | PNone -> { pat with pdesc = PEnum (ename, "None", []) }
   | POk bs -> { pat with pdesc = PEnum (ename, "Ok", bs) }
   | PErr bs -> { pat with pdesc = PEnum (ename, "Err", bs) }
+  | PEnum (pe, pv, bs)
+    when Sla_error.is_rattle_compat ()
+         && pe <> ename
+         && ((is_opt_enum_name pe && is_opt_enum_name ename)
+             || (is_res_enum_name pe && is_res_enum_name ename))
+         && List.mem pv [ "Some"; "None"; "Ok"; "Err" ] ->
+      (* [iter_mut().find(..)] scrutinee is Option<&mut T>
+         in lowering, Option<T> in mono pattern spelling *)
+      { pat with pdesc = PEnum (ename, pv, bs) }
   | PEnum _ | PGenericEnum _ | PWildcard -> pat
 
 and match_arm_static_env ctx env scrut_ty (arm : match_arm) =
@@ -31567,6 +37222,22 @@ and switch_diverges ctx env cases =
    arrays and aggregates copy into fresh homes (value
    semantics, like every other binding boundary). *)
 and bind_payload_field ?(transfer = false) ctx env span home fty off bname =
+  (* slabob bob-feed: synthetic payload names are reused
+     across combinator calls; a previous call's move mark
+     must not reject this binding. *)
+  clear_place ctx bname;
+  if
+    ctx.match_borrow_depth > 0 && Sla_error.is_rattle_compat ()
+    && (match fty with
+        | Rc_ty _ | Box_ty _ | Refcell_ty _ | Vec_ty _
+        | Struct_ty _ | Enum_ty _ | Map_ty _ | Set_ty _
+        | Array_ty _ -> true
+        | _ -> false)
+  then begin
+    let a = addr_of ctx home off in
+    Hashtbl.replace ctx.ref_slots a fty;
+    (bname, (a, fty, false)) :: env
+  end else
   match fty with
   | Prim Sa_types.Ptr ->
       let a = addr_of ctx home off in
@@ -31744,6 +37415,16 @@ and bind_match_arm ctx env home el (arm : match_arm) =
           env bindings
 
 and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
+  let scrut =
+    (* slabob bob-feed: [matches!(prog.at(i), Stmt::Assign(..))]
+       matches through the [&Stmt] borrow. *)
+    if Sla_error.is_rattle_compat () then
+      match static_ty ctx env scrut with
+      | Some (Ref_ty (Enum_ty _) | Mut_ref_ty (Enum_ty _)) ->
+          { edesc = Deref scrut; espan = scrut.espan }
+      | _ -> scrut
+    else scrut
+  in
   let carried =
     List.concat_map (fun (arm : match_arm) -> collect_carried env arm.body) arms
   in
@@ -31889,7 +37570,10 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
                | None -> None)
             arms
         in
-        if List.exists (fun m -> m = None) maxima then
+        if
+          List.exists (fun m -> m = None) maxima
+          && not (Sla_error.is_rattle_compat ())
+        then
           err e.espan
             "string-valued match arms must end with string \
              literals or string variables in sla unit 7";
@@ -31904,6 +37588,19 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
   let l_end = fresh_label ctx "MATCH_END" in
   let place_pre_match = place_snapshot ctx in
   let place_arms = ref [] in
+  let scrut_borrowed =
+    Sla_error.is_rattle_compat ()
+    && (match scrut.edesc with
+        | Ref _ | Ref_mut _ -> true
+        | Deref inner -> (
+            match inner.edesc with
+            | Ref _ | Ref_mut _ -> true
+            | Ident name -> Hashtbl.mem ctx.ref_params name
+            | _ -> false)
+        | _ -> false)
+  in
+  if scrut_borrowed then
+    ctx.match_borrow_depth <- ctx.match_borrow_depth + 1;
   List.iter
     (fun (arm : match_arm) ->
        place_restore ctx place_pre_match;
@@ -32015,6 +37712,8 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
          emit_terminator ctx ("jmp " ^ (l_end));
        emit_label ctx l_next)
     arms;
+  if scrut_borrowed then
+    ctx.match_borrow_depth <- ctx.match_borrow_depth - 1;
   place_merge ctx place_pre_match !place_arms;
   (* Exhaustiveness makes the fallthrough unreachable; panic
      loudly rather than inventing a result if a tag ever
@@ -32506,6 +38205,7 @@ and collect_carried env (b : block) : string list =
         walk_expr locals c;
         walk_block locals t;
         (match el with Some b -> walk_block locals b | None -> ())
+    | Unsafe_expr b -> walk_block locals b
     | Match_expr (scrut, arms) ->
         walk_expr locals scrut;
         List.iter
@@ -32703,16 +38403,27 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
     | Deref inner -> check_root inner
     | _ -> ()
   in
-  check_root e;
+  ignore check_root;
+  (* slabob bob-feed: [resolve_place] also serves read
+     borrows ([MOVES.at(k).1] materialises a const copy);
+     the const-write rejection lives at the assignment
+     site. *)
   match e.edesc with
   | Field (base, fname) ->
-      (match static_ty ctx env base with
-       | Some (Ref_ty (Struct_ty sname)) | Some (Struct_ty sname)
-       | Some (Mut_ref_ty (Struct_ty sname))
-       | Some (Box_ty (Struct_ty sname))
-       | Some (Ref_ty (Box_ty (Struct_ty sname)))
-       | Some (Mut_ref_ty (Box_ty (Struct_ty sname)))
-       | Some (Rc_ty (_, Struct_ty sname)) ->
+      (match
+         (* slabob bob-feed: nested smart layers
+            ([Arc<Box<Mesh>>.mat]) strip to the struct. *)
+         let rec strip = function
+           | Rc_ty (_, t) | Box_ty t | Refcell_ty t | Ref_ty t
+           | Mut_ref_ty t ->
+               strip t
+           | t -> t
+         in
+         match static_ty ctx env base with
+         | Some t -> Some (strip t)
+         | None -> None
+       with
+       | Some (Struct_ty sname) ->
            let sl = struct_layout ctx e.espan sname in
            (match
               List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields
@@ -32812,6 +38523,25 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
         { edesc = Field (target, lexeme); espan = e.espan }
   | Index (target, idx) ->
       (match static_ty ctx env target with
+       | Some
+           ( Struct_ty sname | Ref_ty (Struct_ty sname)
+           | Mut_ref_ty (Struct_ty sname) )
+         when Sla_error.is_rattle_compat ()
+              && String.starts_with ~prefix:"__SlaArr" sname ->
+           (* [near.at_mut(v)[k % 3]] (bob ops.rt meet):
+              fixed-array container struct, dynamic index *)
+           let sl = struct_layout ctx e.espan sname in
+           let elem =
+             match sl.sl_fields with
+             | (_, fty, _) :: _ -> fty
+             | [] -> Prim Sa_types.I64
+           in
+           let (home, _ty) = aggregate_home ctx env target in
+           let (ptr, l_miss) =
+             index_addr ctx env e home elem
+               (List.length sl.sl_fields) idx
+           in
+           (ptr, elem, Some l_miss)
        | Some (Struct_ty _) | Some (Ref_ty (Struct_ty _))
        | Some (Mut_ref_ty (Struct_ty _)) ->
            (* slabob P0-B: tuple-struct [.0] write is the
@@ -32825,6 +38555,19 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                   "index assignment on a struct value is not in \
                    the sla subset (tuple-struct fields are \
                    assigned as .0, .1, ... with a literal index)")
+       | Some
+           ( Box_ty (Vec_ty _ | Array_ty _ | Struct_ty _)
+           | Rc_ty (_, (Vec_ty _ | Array_ty _ | Struct_ty _))
+           | Refcell_ty (Vec_ty _ | Array_ty _ | Struct_ty _) )
+         when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [&mut xs[idx]] with
+              [xs: Box<Vec<T>>] (bob lang.rt halve) indexes
+              through the handle payload. *)
+           resolve_place ctx env
+             { e with
+               edesc =
+                 Index
+                   ( { target with edesc = Deref target }, idx ) }
        | Some
            (Vec_ty elem | Ref_ty (Vec_ty elem)
            | Mut_ref_ty (Vec_ty elem)) ->
@@ -33385,6 +39128,24 @@ and drain_temp_roots ctx since =
     List.iter (fun (home, ty) -> release_at ctx home ty) roots
   end
 
+and drain_computed_str_bufs ctx since =
+  let added = List.length ctx.computed_str_bufs - since in
+  if added > 0 then begin
+    let rec take n acc = function
+      | [] -> (List.rev acc, [])
+      | rest when n = 0 -> (List.rev acc, rest)
+      | x :: xs -> take (n - 1) (x :: acc) xs
+    in
+    let (bufs, rest) = take added [] ctx.computed_str_bufs in
+    ctx.computed_str_bufs <- rest;
+    List.iter
+      (fun buf ->
+         ctx.need_mem_free_extern <- true;
+         emit ctx ("call @sa_mem_free(" ^ buf ^ ")");
+         emit ctx ("!" ^ buf))
+      bufs
+  end
+
 and lower_stmts_body ctx env stmts =
   (* Redeclaration (unit 18): each [lower_stmts] call lowers one
      lexical block, so a second [let] of a name already declared
@@ -33422,6 +39183,7 @@ and lower_stmts_body ctx env stmts =
           | _ -> declared
         in
         let roots_since = List.length ctx.pending_temp_roots in
+        let bufs_since = List.length ctx.computed_str_bufs in
         let (env', diverged) = lower_stmt ctx env s in
         (* Land packed mutable-view writes in their Vec
            before the next statement reads the receiver
@@ -33430,9 +39192,11 @@ and lower_stmts_body ctx env stmts =
         if not diverged then
           (match s.sdesc with
            | Let (_, _, v) | Let_const (_, _, v) | Expr_stmt v ->
-               if temp_drain_safe v then drain_temp_roots ctx roots_since
+               if temp_drain_safe v then drain_temp_roots ctx roots_since;
+               drain_computed_str_bufs ctx bufs_since
            | Place_assign (_, _, v) ->
-               if temp_drain_safe v then drain_temp_roots ctx roots_since
+               if temp_drain_safe v then drain_temp_roots ctx roots_since;
+               drain_computed_str_bufs ctx bufs_since
            | _ -> ());
         if diverged then (env', true) else go env' declared' rest
   in
@@ -33740,6 +39504,47 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             (Reg (str_view_home ctx env value), t)
         | _ -> lower_expr ctx env ~expected:ann value
       in
+      (* slabob bob-feed: a shadowing [let f = Vec::new()]
+         inside a block where [why = &mut f.why] borrows the
+         outer [f] (bob cli.rt load_mesh) -- rename the
+         outer borrow origins so writes to the shadow do
+         not alias them; block exit restores the saved
+         borrow list. *)
+      if Sla_error.is_rattle_compat () && List.mem_assoc name env
+      then begin
+        (* Shadow moves ([words!] macro [out] inside lex)
+           must not mark the outer [out] moved. *)
+        let moved =
+          Hashtbl.fold
+            (fun place reason acc ->
+               if place_root place = name then
+                 (place, reason) :: acc
+               else acc)
+            ctx.place_moved []
+        in
+        List.iter
+          (fun (place, reason) ->
+             Hashtbl.remove ctx.place_moved place;
+             Hashtbl.replace ctx.place_moved
+               (name ^ "$outer"
+                ^ String.sub place (String.length name)
+                    (String.length place - String.length name))
+               reason)
+          moved;
+        ctx.active_borrows <-
+          List.map
+            (fun (v, oplace, g, v_mut) ->
+               let rename place =
+                 if place_root place = name then
+                   name ^ "$outer"
+                   ^ String.sub place (String.length name)
+                       (String.length place - String.length name)
+                 else place
+               in
+               ( (if v = name then name ^ "$outer" else v),
+                 rename oplace, g, v_mut ))
+            ctx.active_borrows
+      end;
       (* unit 21 S3a (muse 65086): register a local borrow
          ([&place] binding, a RefCell borrow handle, or a
          plain alias of a borrow) and reject it when it
@@ -33853,6 +39658,13 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       clear_place ctx name;
       let (opnd, ty) =
         match ann with
+        | Some (Prim _)
+          when Sla_error.is_rattle_compat ()
+               && (match ty with Vec_ty _ -> true | _ -> false) ->
+            (* Tuple-destructured [Vec::new()] binding whose
+               mono annotation defaulted to [ptr]; the value
+               type refined from later uses wins. *)
+            (opnd, ty)
         | Some (Prim pt) when ty <> Prim pt ->
             (match ty with
              | Prim pf when is_integer_ty pf && is_integer_ty pt ->
@@ -33872,13 +39684,17 @@ and lower_stmt ctx env (s : stmt) : env * bool =
               else Reg text
             in
             (opnd, Raw_ptr)
-        | Some (Slice_ty elem) when ty <> Slice_ty elem -> (
+        | Some (Slice_ty elem | Ref_ty (Slice_ty elem)
+               | Mut_ref_ty (Slice_ty elem))
+          when ty <> Slice_ty elem -> (
             (* slabob R7-C: [&[T; n]] coerces to the annotated
-               [&[T]] slice view *)
+               [&[T]] slice view; bob-feed local [const NAMES:
+               &[Word] = &[..]] (bob lang.rt panel) *)
             match ty with
-            | Ref_ty (Array_ty (aelem, _))
-            | Mut_ref_ty (Array_ty (aelem, _))
-              when aelem = elem ->
+            | Array_ty (aelem, an)
+            | Ref_ty (Array_ty (aelem, an))
+            | Mut_ref_ty (Array_ty (aelem, an))
+              when aelem = elem || an = 0 ->
                 let (ptr, len, _eelem) = slice_pair ctx env value in
                 Hashtbl.replace ctx.str_lens ptr len;
                 (Reg ptr, Slice_ty elem)
@@ -33887,6 +39703,111 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                   ("let '" ^ (name) ^ "' annotated "
                    ^ ty_name (Slice_ty elem)
                    ^ " but value has type " ^ ty_name ty))
+        | Some ((Ref_ty (Prim Sa_types.Ptr) | Mut_ref_ty (Prim Sa_types.Ptr)) as t)
+          when Sla_error.is_rattle_compat ()
+               && (match ty with
+                   | Ref_ty (Box_ty (Prim Sa_types.Ptr))
+                   | Mut_ref_ty (Box_ty (Prim Sa_types.Ptr)) ->
+                       true
+                   | _ -> false) ->
+            (* [&Box<String>] bound as [&str] ([Quoted(&e, ..)]
+               field fill, bob cli.rt): materialise the pair
+               slot the [&str] binding reads through. *)
+            let (text, len_text) = string_operand ctx env value in
+            let slot = fresh_reg ctx in
+            emit ctx (slot ^ " = stack_alloc 16");
+            emit ctx ("store " ^ slot ^ "+0, " ^ text ^ " as ptr");
+            emit ctx
+              ("store " ^ slot ^ "+8, " ^ len_text ^ " as u64");
+            (Reg slot, t)
+        | Some ((Ref_ty t | Mut_ref_ty t) as ann_ty)
+          when Sla_error.is_rattle_compat ()
+               && (match ty with
+                   | Ref_ty (Box_ty t2) | Mut_ref_ty (Box_ty t2) ->
+                       t2 = t
+                   | _ -> false) ->
+            let home = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = load %s+0 as ptr" home
+                 (operand_text opnd));
+            (Reg home, ann_ty)
+        | Some ((Ref_ty t | Mut_ref_ty t) as ann_ty)
+          when Sla_error.is_rattle_compat ()
+               && (match ty with
+                   | Rc_ty (_, t2) | Box_ty t2 | Refcell_ty t2 ->
+                       t2 = t
+                   | _ -> false) ->
+            (* slabob bob-feed: [let e: &Expr = e] where the
+               pattern binder is [Rc<Expr>] (bob lang.rt
+               waits): deref coercion to the payload home. *)
+            let home = fresh_reg ctx in
+            (match ty with
+             | Rc_ty _ ->
+                 emit ctx
+                   (Printf.sprintf "%s = ptr_add %s, 16" home
+                      (operand_text opnd))
+             | _ ->
+                 emit ctx
+                   (Printf.sprintf "%s = ptr_add %s, 0" home
+                      (operand_text opnd)));
+            (Reg home, ann_ty)
+        | Some (Vec_ty (Prim a) as t)
+          when Sla_error.is_rattle_compat ()
+               && (match ty with
+                   | Vec_ty (Prim b) ->
+                       is_integer_ty a && is_integer_ty b
+                   | _ -> false) ->
+            (* [let start: Vec<usize> = filled(nn + 1, 0)]
+               (bob csg.rt buckets): the literal element
+               width differs; Vec slots are 8 bytes either
+               way, so the home is reinterpreted. *)
+            Sla_error.warn s.sspan
+              (Printf.sprintf
+                 "let '%s' annotated %s but value has type %s \
+                  in the slabob subset (downgrade: integer \
+                  element width reinterpreted over 8-byte \
+                  Vec slots)"
+                 name (ty_name t) (ty_name ty));
+            (opnd, t)
+        | Some (Vec_ty elem as t)
+          when Sla_error.is_rattle_compat ()
+               && (match ty with
+                   | Vec_ty velem ->
+                       prim_coercible_aggregate ctx s.sspan
+                         velem elem
+                       || (match (elem, velem) with
+                           | Struct_ty a, Struct_ty b ->
+                               let strip_prims x =
+                                 String.concat "_"
+                                   (List.map
+                                      (fun tok ->
+                                         if
+                                           List.mem tok
+                                             [ "i32"; "u32";
+                                               "i64"; "u64";
+                                               "usize"; "isize" ]
+                                         then "PRIM"
+                                         else tok)
+                                      (String.split_on_char '_'
+                                         x))
+                               in
+                               strip_prims a = strip_prims b
+                           | _ -> false)
+                   | _ -> false) ->
+            Sla_error.warn s.sspan
+              (Printf.sprintf
+                 "let '%s' annotated %s but value has type %s \
+                  in the slabob subset (downgrade: integer \
+                  element width reinterpreted)"
+                 name (ty_name t) (ty_name ty));
+            (opnd, t)
+        | Some (Prim _) when Sla_error.is_rattle_compat ()
+                             && (match ty with Vec_ty _ -> true | _ -> false) ->
+            Sla_error.warn s.sspan
+              "let annotation is primitive but value is a Vec \
+               in the slabob subset (downgrade: annotation \
+               ignored; proof omitted)";
+            (opnd, ty)
         | Some t when t <> ty && not (arr_ty_compat ctx t ty) ->
             err s.sspan
               ("let '" ^ (name) ^ "' annotated " ^ ((ty_name t)) ^ " but value has type " ^ ((ty_name ty)))
@@ -33899,6 +39820,12 @@ and lower_stmt ctx env (s : stmt) : env * bool =
              "a closure value in sla unit 12 may only be \
               bound directly from a closure literal or a \
               plain let alias"
+       | Prim Sa_types.Void
+         when name = "_" && Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [let _ = std::mem::take(x)] where
+              the taken type lowers void (bob math.rt empty);
+              the value was already evaluated for its effect. *)
+           ((name, ("0", Prim Sa_types.I64, false)) :: env, false)
        | Prim Sa_types.Void -> err s.sspan "cannot bind a void value"
        | Prim Sa_types.Ptr ->
            (* String binding: the env reg is the string ptr operand
@@ -34007,6 +39934,14 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            Hashtbl.replace ctx.borrow_regs (operand_text opnd) ();
            Hashtbl.replace ctx.ref_params name ();
            ((name, (operand_text opnd, ty, true)) :: env, false)
+       | Struct_ty _ | Enum_ty _
+         when (match value.edesc with
+               | Ident src -> Hashtbl.mem ctx.ref_params src
+               | _ -> false) ->
+           (* [let mut m = part] where [part] is a borrow
+              binder: [m] aliases the same pointee home. *)
+           Hashtbl.replace ctx.ref_params name ();
+           ((name, (operand_text opnd, ty, true)) :: env, false)
        | Struct_ty _ | Enum_ty _ ->
            (match value.edesc with
             | Struct_lit _ | Enum_lit _ | Call _ | Method_call _
@@ -34052,7 +39987,8 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let reg =
              match value.edesc with
              | Ident src ->
-                 mark_place_moved ctx env s.sspan src
+                 if src <> name then
+                   mark_place_moved ctx env s.sspan src
                    ("by the let-binding of '" ^ (name) ^ "'");
                  operand_text opnd
              | Field _ ->
@@ -34087,7 +40023,8 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let reg =
              match value.edesc with
              | Ident src ->
-                 mark_place_moved ctx env s.sspan src
+                 if src <> name then
+                   mark_place_moved ctx env s.sspan src
                    (Printf.sprintf "by the let-binding of '%s'" name);
                  operand_text opnd
              | Field _ | Index _ -> rc_clone_handle_from_load ctx kind opnd
@@ -34102,7 +40039,8 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let reg =
              match value.edesc with
              | Ident src ->
-                 mark_place_moved ctx env s.sspan src
+                 if src <> name then
+                   mark_place_moved ctx env s.sspan src
                    ("by the let-binding of '" ^ (name) ^ "'");
                  operand_text opnd
              | Field _ -> refcell_clone ctx s.sspan opnd elem
@@ -34170,6 +40108,20 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             | _ -> ());
            let reg =
              match elem with
+             | (Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _)
+               when Sla_error.is_rattle_compat ()
+                    && (match value.edesc with
+                        | Method_call _ | Call _ | If_expr _
+                        | Match_expr _ -> true
+                        | _ -> false) ->
+                 (* A computed borrow (map_or/if/call result
+                    slot) holds the borrow word in a slot;
+                    load it so the binder carries the pointee
+                    home, like a plain Ref place. *)
+                 let w = fresh_reg ctx in
+                 emit ctx
+                   (Printf.sprintf "%s = load %s+0 as ptr" w reg);
+                 w
              | Ref_ty _ ->
                  (* slabob r9n: [let m = &all[i]] over a
                     [Vec<&Mesh>] is [&&Mesh]: the operand
@@ -34533,7 +40485,8 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                      end
                  | Struct_ty sname
                    when simd_lane_ty sname <> None
-                        || simd_of_mask_name sname <> None ->
+                        || simd_of_mask_name sname <> None
+                        || Sla_error.is_rattle_compat () ->
                      (* Slabob R7-C: [v ^= x] on a SIMD lane
                         binding copies lanes back into the
                         existing home. *)
@@ -34717,14 +40670,25 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                          (str_view_home ctx env value) ty;
                        (env, false)
                      end else
-                     let (src, sty, fresh) = aggregate_home_mv ctx env value in
+                     let (src, sty, fresh) =
+                       aggregate_home_mv ~expected:ty ctx env value
+                     in
                      begin
                        if sty <> ty then
-                         err s.sspan
-                           (Printf.sprintf
-                              "assignment to '%s' has type %s, \
-                               expected %s"
-                              name (ty_name sty) (ty_name ty));
+                         if prim_coercible_aggregate ctx s.sspan sty ty
+                         then
+                           Sla_error.warn s.sspan
+                             "aggregate assignment coerces \
+                              primitive field widths in the \
+                              slabob subset (downgrade: \
+                              inferred integer widths differ \
+                              from the binding type)"
+                         else
+                           err s.sspan
+                             (Printf.sprintf
+                                "assignment to '%s' has type %s, \
+                                 expected %s"
+                                name (ty_name sty) (ty_name ty));
                        if src <> old_reg then
                          release_overwritten ctx name old_reg ty;
                        copy_or_move_aggregate ctx s.sspan "assign"
@@ -35217,6 +41181,21 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                "assignment target must be rooted at a variable \
                 (fields of temporaries such as call results \
                 cannot be assigned) in sla unit 7";
+           let rec const_root (p : expr) =
+             match p.edesc with
+             | Ident name
+               when List.assoc_opt name env = None
+                    && Hashtbl.mem ctx.const_values name ->
+                 err s.sspan
+                   (Printf.sprintf
+                      "cannot assign to const '%s' (top-level \
+                       consts are immutable)"
+                      name)
+             | Field (b, _) -> const_root b
+             | Index (t, _) -> const_root t
+             | _ -> ()
+           in
+           const_root place;
            let (addr, fty, miss) = resolve_place ctx env place in
            (match compound with
             | None ->
@@ -35229,7 +41208,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                      release_at ctx addr fty
                  | _ -> ());
                 (match (place.edesc, fty) with
-                 | Index _, Rc_ty (kind, elem) ->
+                 | (Index _ | Deref _), Rc_ty (kind, elem) ->
                      let old = fresh_reg ctx in
                      emit ctx
                        (Printf.sprintf "%s = load %s+0 as ptr" old addr);
@@ -35331,6 +41310,43 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            err s.sspan
              "assignment target must be a variable, a field path, \
               or an array index in sla unit 7")
+  | Return value
+    when Sla_error.is_rattle_compat ()
+         && ctx.closure_ret <> [] ->
+      let (slot, label, rty) = List.hd ctx.closure_ret in
+      (match value with
+       | Some e -> (
+           match rty with
+           | Prim t ->
+               let (opnd, ty) =
+                 lower_expr ctx env ~expected:(Some rty) e
+               in
+               let opnd = coerce ctx s.sspan opnd ty rty in
+               emit ctx
+                 (Printf.sprintf "store %s+0, %s as %s" slot
+                    (operand_text opnd) (prim_name t))
+           | Struct_ty _ | Enum_ty _ ->
+               let (src, _sty) =
+                 aggregate_home ~expected:rty ctx env e
+               in
+               copy_bytes ctx slot src
+                 (aggregate_size ctx s.sspan rty)
+           | Vec_ty elem ->
+               let (src, _selem) =
+                 lower_vec_value ctx env ~expected:elem e
+               in
+               copy_bytes ctx slot src 32
+           | _ ->
+               let (opnd, _ty) =
+                 lower_expr ctx env ~expected:(Some rty) e
+               in
+               emit ctx
+                 (Printf.sprintf "store %s+0, %s as ptr" slot
+                    (operand_text opnd)))
+       | None -> ());
+      emit_terminator ctx ("jmp " ^ label);
+      ctx.diverged <- true;
+      (env, true)
   | Return value ->
       ctx.in_return <- true;
       (* unit 21 S4b-2: a returned view leaves only through
@@ -35350,6 +41366,19 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            release_for_return ctx env None;
            emit_terminator ctx "return"
        | None, _ -> err s.sspan "return without a value in a non-void function"
+       | Some e, Prim Sa_types.Void
+         when Sla_error.is_rattle_compat () ->
+           (* slabob bob-feed: [return Jn(x).put_to(out);] --
+              a void-valued return expression in a void
+              function evaluates for its side effects. *)
+           let (_opnd, ty) =
+             lower_expr ctx env
+               ~expected:(Some (Prim Sa_types.Void)) e
+           in
+           if ty <> Prim Sa_types.Void then
+             err s.sspan "return with a value in a void function";
+           release_for_return ctx env None;
+           emit_terminator ctx "return"
        | Some _, Prim Sa_types.Void -> err s.sspan "return with a value in a void function"
        | Some e, (Struct_ty _ | Enum_ty _ as ret) ->
            let out =
@@ -35365,7 +41394,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let (src, sty, fresh) =
              match str_view_return_home ctx env s.sspan ret e with
              | Some home -> (home, ret, false)
-             | None -> aggregate_home_mv ctx env e
+             | None -> aggregate_home_mv ~expected:ret ctx env e
            in
            if sty <> ret then
              err s.sspan
@@ -35491,11 +41520,23 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            release_for_return ctx env (Some e);
            emit_terminator ctx
              (Printf.sprintf "return %s" (operand_text opnd))
-       | Some _, Mut_ref_ty _ ->
-           err s.sspan
-             "&mut return values are frozen (the unified &mut \
-              rule: &mut is parameter-only and never escapes \
-              the call)"
+       | Some e, Mut_ref_ty elem ->
+           (* Only reachable when the signature gate accepted
+              the compat downgrade (native / non-self-sourced
+              [&mut] returns reject in [lower_func_body]). *)
+           let (opnd, ty) =
+             lower_expr ctx env ~expected:(Some (Mut_ref_ty elem)) e
+           in
+           (match ty with
+            | Mut_ref_ty t when t = elem -> ()
+            | _ ->
+                err s.sspan
+                  (Printf.sprintf
+                     "return value has type %s, expected &mut %s"
+                     (ty_name ty) (ty_name elem)));
+           release_for_return ctx env (Some e);
+           emit_terminator ctx
+             (Printf.sprintf "return %s" (operand_text opnd))
        | Some e, (Rc_ty (kind, _) as ret) ->
            let (opnd, ty) = lower_expr ctx env ~expected:(Some ret) e in
            if ty <> ret then
@@ -35629,7 +41670,10 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       if not ctx.diverged then
         emit_terminator ctx ("jmp " ^ (l_cond));
       emit_label ctx l_end;
-      (env, false)
+      let diverges = stmt_diverges ctx env s in
+      if diverges then emit_terminator ctx "panic(32)";
+      ctx.diverged <- diverges;
+      (env, diverges)
   | For (name, lo, hi, body) ->
       let prim_of = function Some (Prim t) -> Some t | _ -> None in
       let ty =
@@ -36013,6 +42057,33 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
        [.clone()] of one. *)
     let rec refine_from_expected expected (e : expr) =
       match expected with
+      | Ref_ty (Vec_ty _) | Mut_ref_ty (Vec_ty _) ->
+          (* slabob bob-feed: [&mut sum] against a
+             [&mut Vec<T>] parameter refines the infer
+             binding (bob cli.rt coats). *)
+          let inner =
+            match expected with
+            | Ref_ty t | Mut_ref_ty t -> t
+            | _ -> expected
+          in
+          (match e.edesc with
+           | Ref inner_e | Ref_mut inner_e ->
+               refine_from_expected inner inner_e
+           | _ -> refine_from_expected inner e)
+      | Enum_ty tname -> (
+          (* [Ok(out)] against [Result<Vec<T>, _>] *)
+          match (res_payloads_ty ctx tname, e.edesc) with
+          | Some (ok_ty, _), Ok_ctor inner ->
+              refine_from_expected ok_ty inner
+          | Some (_, err_ty), Err_ctor inner ->
+              refine_from_expected err_ty inner
+          | _ -> (
+              (* slabob bob-feed: [Some(vec![*xs.at(0); n])]
+                 against [Option<Vec<V3>>] (bob lang.rt inst) *)
+              match (opt_payload_ty ctx tname, e.edesc) with
+              | Some payload, Some_ctor inner ->
+                  refine_from_expected payload inner
+              | _ -> ()))
       | Vec_ty elem ->
           (match e.edesc with
            | Ident name ->
@@ -36064,7 +42135,19 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
     in
     let rec walk_expr (e : expr) =
       match e.edesc with
-      | Method_call (recv, ("push" | "push_back"), [ arg ]) ->
+      | Method_call (recv, "resize", [ _count; arg ]) ->
+          (* [vec![elem; n]] desugars to resize(n, elem) *)
+          (match recv.edesc with
+           | Ident name -> (
+               match record_of name with
+               | Some r -> (
+                   match vec_push_arg_ty ctx !tenv arg with
+                   | Some t -> refine r t
+                   | None -> ())
+               | None -> ())
+           | _ -> walk_expr recv);
+          walk_expr arg
+      | Method_call (recv, ("push" | "push_back" | "put"), [ arg ]) ->
           (match recv.edesc with
            | Ident name ->
                (match record_of name with
@@ -36085,7 +42168,25 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
                             when elem <> t
                                  && not (vec_ty_has_var elem)
                                  && not (vec_ty_has_var t)
-                                 && not (vec_arg_is_bare_int_lit arg) ->
+                                 && not (vec_arg_is_bare_int_lit arg)
+                                 && not
+                                      (Sla_error.is_rattle_compat ()
+                                       && (match (elem, t) with
+                                           | Prim a, Prim b
+                                             when (is_integer_ty a
+                                                   || a = Sa_types.I1)
+                                                  && (is_integer_ty b
+                                                      || b = Sa_types.I1) ->
+                                               (* [out.put(
+                                                  parts.len())]
+                                                  against
+                                                  [Vec<usize>]:
+                                                  len() reads
+                                                  i32 here,
+                                                  usize in
+                                                  Rattle. *)
+                                               true
+                                           | _ -> false)) ->
                               err arg.espan
                                 (Printf.sprintf
                                    "type mismatch: %s where %s \
@@ -36135,6 +42236,23 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
            | _ -> ());
           List.iter walk_expr args
       | Call (name, args) ->
+          (* slabob bob-feed: [renew(tris.at_mut(k),
+             ps.far(k).1.tri_mesh())] refines the infer
+             [Vec::new()] element from the value type
+             (bob lang.rt show) *)
+          (match args with
+           | [ { edesc =
+                   Method_call
+                     ( { edesc = Ident vname; _ },
+                       ("at_mut" | "far_mut" | "at" | "far"),
+                       _ );
+                 _ };
+               value ]
+             when Sla_error.is_rattle_compat () -> (
+               match (record_of vname, static_ty ctx !tenv value) with
+               | Some r, Some t -> refine r t
+               | _ -> ())
+           | _ -> ());
           (match Hashtbl.find_opt ctx.sigs name with
            | Some f ->
                List.iteri
@@ -36142,8 +42260,11 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
                     match List.nth_opt f.params i with
                     | Some p0 ->
                         let p = norm_param p0 in
-                        if not (p.pborrow || p.pref) then
-                          refine_from_expected p.pty arg
+                        refine_from_expected
+                          (if p.pborrow || p.pref then
+                             Ref_ty p.pty
+                           else p.pty)
+                          arg
                     | None -> ())
                  args
            | None -> ());
@@ -36298,9 +42419,10 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
       match s.sdesc with
       | Let (name, ann, value) | Let_const (name, ann, value) ->
           (match (ann, value.edesc) with
-           | None,
-             (Assoc_call (("Vec" | "VecDeque" | "GrowVec"), "new", [])
-             | Assoc_call (("Vec" | "GrowVec"), "with_capacity", [ _ ])) ->
+           | ((None | Some (Prim Sa_types.Ptr)),
+              (Assoc_call (("Vec" | "VecDeque" | "GrowVec"), "new", [])
+              | Assoc_call (("Vec" | "GrowVec"), "with_capacity", [ _ ])))
+             when ann = None || Sla_error.is_rattle_compat () ->
                let r = rec_for_span value.espan in
                records := (name, r, false) :: !records;
                (match !(r.vi_elem) with
@@ -36322,6 +42444,42 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
                 | None -> ())
            | _ ->
                walk_expr value;
+               (* slabob bob-feed: [let (mut out, mut sum) =
+                  (Vec::new(), Vec::new())] (bob cli.rt
+                  coats) -- tuple fields that are bare
+                  [Vec::new()] get infer records under
+                  [tmp.<i>], aliased by the destructure
+                  bindings below. *)
+               (match value.edesc with
+                | Struct_lit (_, fields, _) ->
+                    List.iteri
+                      (fun i (_, fexpr) ->
+                         match fexpr.edesc with
+                         | Assoc_call
+                             ( ("Vec" | "VecDeque" | "GrowVec"),
+                               "new", [] )
+                         | Assoc_call
+                             ( ("Vec" | "GrowVec"),
+                               "with_capacity", [ _ ] ) ->
+                             let r = rec_for_span fexpr.espan in
+                             records :=
+                               (name ^ "." ^ string_of_int i, r,
+                                false)
+                               :: !records
+                         | _ -> ())
+                      fields
+                | Index
+                    ( { edesc = Ident tmp; _ },
+                      { edesc = Int_lit (lex, _); _ } ) -> (
+                    match record_of (tmp ^ "." ^ lex) with
+                    | Some r ->
+                        records := (name, r, false) :: !records;
+                        (match !(r.vi_elem) with
+                         | Some elem ->
+                             tenv_add name (Vec_ty elem)
+                         | None -> ())
+                    | None -> ())
+                | _ -> ());
                (match ann with
                 | Some t -> refine_from_expected t value
                 | None ->
@@ -36343,6 +42501,13 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
                           | Some t -> tenv_add name t
                           | None -> ()))));
           (match ann with
+           | Some (Prim Sa_types.Ptr)
+             when Sla_error.is_rattle_compat ()
+                  && (match value.edesc with
+                      | Assoc_call (("Vec" | "GrowVec"), _, _) ->
+                          true
+                      | _ -> false) ->
+               ()
            | Some t -> tenv_add name t
            | None -> ())
       | Place_assign (place, _, value) | Nullish_assign (place, value) ->
@@ -36530,10 +42695,18 @@ let lower_func_body ctx (f : func_decl) =
               (Hashtbl.fold (fun _ g acc -> g :: acc) ctx.sigs []))
            f No_self
    | Mut_ref_ty _ ->
-       err f.fspan
-         "&mut return values are frozen (the unified &mut \
-          rule: &mut is parameter-only and never escapes the \
-          call)"
+       if mut_return_compat_ok_full f then
+         Sla_error.warn f.fspan
+           "&mut return sourced from the &mut self receiver \
+            is accepted as a rattle_compat downgrade \
+            (downgrade: &mut return stays frozen in native \
+            SLA; exclusivity beyond the receiver borrow is \
+            not proven)"
+       else
+         err f.fspan
+           "&mut return values are frozen (the unified &mut \
+            rule: &mut is parameter-only and never escapes the \
+            call)"
    | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ -> err f.fspan "internal: generic type was not monomorphized");
   List.iter
     (fun (p0 : param) ->
@@ -36653,11 +42826,10 @@ let lower_func_body ctx (f : func_decl) =
        if p.pref then begin
          Hashtbl.replace ctx.ref_params p.pname ();
          (match p.pty with
-          | Box_ty _ ->
-              err f.fspan
-                "Box & parameters are not in the sla unit 21 \
-                 subset (Box ref parameters are a later slice)"
-          | Prim _ | Raw_ptr | Slice_ty _ | Rc_ty _ ->
+          | Prim _ | Raw_ptr | Slice_ty _ | Rc_ty _ | Box_ty _ ->
+              (* slabob bob-feed: [&mut Box<Mesh>] parameter
+                 (bob lang.rt gather) travels as the caller
+                 slot address like [&Rc]. *)
               Hashtbl.replace ctx.ref_slots p.pname p.pty
           | _ -> ())
        end)
@@ -36679,6 +42851,7 @@ let lower_func_body ctx (f : func_decl) =
     | Box_ty _ | Refcell_ty _ -> "ptr"
     | Rc_ty _ -> "ptr"
     | Ref_ty _ -> "ptr"
+    | Mut_ref_ty _ -> "ptr"
     | Prim t -> prim_name t
     | Enum_ty n when f.is_extern && res_payloads_ty ctx n <> None ->
         (* A fallible extern prototype declares its [T!]
@@ -37074,11 +43247,31 @@ let lower_func_body ctx (f : func_decl) =
             | None -> aggregate_home_mv ctx env' t
           in
           if sty <> ret then
-            err t.espan
-              ("function tail has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name ret)));
-          copy_or_move_aggregate ctx t.espan
-            (if local then "ret_local" else "ret") out src ret
-            (fresh || local);
+            if
+              Sla_error.is_rattle_compat ()
+              && (match (res_payloads_ty ctx (match sty with Enum_ty n -> n | _ -> ""), res_payloads_ty ctx (match ret with Enum_ty n -> n | _ -> "")) with
+                  | Some (Prim Sa_types.Void, e1), Some (Prim Sa_types.I64, e2)
+                    when e1 = e2 -> true
+                  | _ -> false)
+            then begin
+              (* [r.map(|stats| tell(..))] tail against a
+                 declared [Result<(), Fail>]: mono reads the
+                 unit payload as an [i64] word, the map
+                 closure as [void] (bob cli.rt eval_with). *)
+              Sla_error.warn t.espan
+                "function tail Result<(), _> copied into the \
+                 i64 unit payload slot in the slabob subset \
+                 (downgrade: unit payload width)";
+              copy_bytes ctx out src
+                (min (aggregate_size ctx t.espan sty)
+                   (aggregate_size ctx t.espan ret))
+            end else
+              err t.espan
+                ("function tail has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name ret)))
+          else
+            copy_or_move_aggregate ctx t.espan
+              (if local then "ret_local" else "ret") out src ret
+              (fresh || local);
           release_for_return ctx env' (Some t);
           emit_terminator ctx "return"
       | Some t, Prim Sa_types.Ptr -> lower_string_return ctx env' t
@@ -37137,10 +43330,17 @@ let lower_func_body ctx (f : func_decl) =
                    out-parameter home"
           in
           let (src, selem, sn) = lower_array_value ctx env' t in
-          if Array_ty (selem, sn) <> Array_ty (elem, n) then
+          if Array_ty (selem, sn) = Array_ty (elem, n) then
+            array_copy ctx t.espan out src elem n
+          else if
+            prim_coercible_aggregate ctx t.espan
+              (Array_ty (selem, sn)) (Array_ty (elem, n))
+          then
+            prim_convert_copy ctx t.espan out src
+              (Array_ty (selem, sn)) (Array_ty (elem, n))
+          else
             err t.espan
               ("function tail has type " ^ ((ty_name (Array_ty (selem, sn)))) ^ ", expected " ^ ((ty_name (Array_ty (elem, n)))));
-          array_copy ctx t.espan out src elem n;
           release_for_return ctx env' (Some t);
           emit_terminator ctx "return"
       | Some t, Slice_ty elem -> lower_slice_return ctx env' t elem
@@ -37154,6 +43354,22 @@ let lower_func_body ctx (f : func_decl) =
                err t.espan
                  (Printf.sprintf
                     "function tail has type %s, expected &%s"
+                    (ty_name ty) (ty_name elem)));
+          release_for_return ctx env' (Some t);
+          emit_terminator ctx
+            (Printf.sprintf "return %s" (operand_text opnd))
+      | Some t, Mut_ref_ty elem ->
+          (* Compat downgrade only; see the return-statement
+             arm and the signature gate in [lower_func_body]. *)
+          let (opnd, ty) =
+            lower_expr ctx env' ~expected:(Some (Mut_ref_ty elem)) t
+          in
+          (match ty with
+           | Mut_ref_ty ty' when ty' = elem -> ()
+           | _ ->
+               err t.espan
+                 (Printf.sprintf
+                    "function tail has type %s, expected &mut %s"
                     (ty_name ty) (ty_name elem)));
           release_for_return ctx env' (Some t);
           emit_terminator ctx
@@ -38507,7 +44723,7 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
   let std_traits =
     [ "Add"; "Sub"; "Mul"; "Div"; "Rem"; "Neg"; "Not";
       "AddAssign"; "SubAssign"; "MulAssign"; "DivAssign";
-      "RemAssign"; "BitAnd"; "BitOr"; "BitXor"; "Shl"; "Shr";
+      "RemAssign"; "Bit_and"; "Bit_or"; "BitXor"; "Shl"; "Shr";
       "Display"; "Debug"; "Default"; "Clone"; "Copy";
       "PartialEq"; "Eq"; "PartialOrd"; "Ord"; "Hash"; "Drop";
       "From"; "Into"; "Iterator"; "Deref"; "DerefMut";
@@ -38843,14 +45059,20 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                               shape ^ "_" ^ n
                           | _ -> shape
                         in
+                        (* slabob bob-feed: length-prefix the
+                           shape; [Ref___SlaIoError] would make
+                           the [__] separator ambiguous in the
+                           mono template registry. *)
                         let fname =
+                          let head =
+                            "__slabob_bt_"
+                            ^ string_of_int (String.length shape)
+                            ^ "_" ^ shape ^ "__" ^ trait ^ "__"
+                          in
                           if is_std then
-                            "__slabob_bt_" ^ shape ^ "__" ^ trait
-                            ^ "__"
+                            head
                             ^ std_method_name im.itype trait mname m
-                          else
-                            "__slabob_bt_" ^ shape ^ "__" ^ trait
-                            ^ "__" ^ mname
+                          else head ^ mname
                         in
                         extra_decls :=
                           Func
@@ -38899,6 +45121,11 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                         (* declared generic trait or std trait on
                            a struct/enum: ordinary method *)
                         (match m.ret_ty with
+                         | Mut_ref_ty _
+                           when mut_return_compat_ok m has_self ->
+                             (* compat downgrade; the warning
+                                fires in [lower_func_body] *)
+                             ()
                          | Mut_ref_ty _ ->
                              err m.fspan
                                (Printf.sprintf
@@ -39302,6 +45529,8 @@ let lower_program (prog : program) : string =
       need_mem_free_extern = false;
       need_str_free_extern = false; need_str_retain_extern = false;
       pending_temp_roots = [];
+      packed_slice_copies = [];
+      computed_str_bufs = [];
       need_str_eq_helper = false;
       need_str_cmp_helper = false;
       need_cstr_len_helper = false;
@@ -39334,10 +45563,12 @@ let lower_program (prog : program) : string =
       lit_slots = Hashtbl.create 16;
       pair_writeback = Hashtbl.create 8;
       slice_homes = Hashtbl.create 8;
-      pending_writebacks = []; pending_miss = [];
+      pending_writebacks = []; pending_writeback_floors = [];
+      pending_miss = [];
       va_cursors = Hashtbl.create 4;
       closure_lits = Hashtbl.create 16;
       closure_depth = 0;
+      closure_ret = []; match_borrow_depth = 0;
       unsafe_depth = 0;
       copy_expanding = [];
       copy_helpers = Hashtbl.create 4;

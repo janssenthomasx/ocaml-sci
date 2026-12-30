@@ -1388,6 +1388,24 @@ and parse_ty_args ?(sugar_ok = true) st =
   | None -> []
 
 let int_suffix_ty st lexeme =
+  (* slabob bob-feed: lexer-tagged char/byte literals type as
+     [char]=U32 / [u8] in rattle compat; outside compat they
+     stay unanchored integers (the tag is stripped by the
+     magnitude readers). *)
+  let n0 = String.length lexeme in
+  let tagged suf_name ty =
+    let m = String.length suf_name in
+    n0 > m && String.sub lexeme (n0 - m) m = suf_name
+    && st.rattle_compat
+    && (ignore ty; true)
+  in
+  if tagged "char" Sa_types.U32 then Some Sa_types.U32
+  else if tagged "byte" Sa_types.U8 then Some Sa_types.U8
+  else if
+    (n0 > 4 && String.sub lexeme (n0 - 4) 4 = "char")
+    || (n0 > 4 && String.sub lexeme (n0 - 4) 4 = "byte")
+  then None
+  else
   (* Strip a trailing type suffix (i32/u64/...) from a decimal or hex
      lexeme, mirroring the referee parser's suffix validation. *)
   let suffixes =
@@ -1608,7 +1626,15 @@ let destructure_stmts sp ~immutable binder value =
             in
             let tmp_expr = { edesc = Ident tmp; espan = sp } in
             let index_expr idx =
-              { edesc = Index (tmp_expr, idx); espan = sp }
+              let ix = { edesc = Index (tmp_expr, idx); espan = sp } in
+              (* slabob bob-feed: destructuring an [&mut tuple]
+                 (for-head iter_mut tuple binder, bob lang.rt
+                 diameters) binds [&mut field], so [*k = ..]
+                 writes land in the element. *)
+              match value.edesc with
+              | Ref_mut _ -> { edesc = Ref_mut ix; espan = sp }
+              | Ref _ -> { edesc = Ref ix; espan = sp }
+              | _ -> ix
             in
             let int_expr n =
               { edesc = Int_lit (string_of_int n, None); espan = sp }
@@ -4113,11 +4139,153 @@ and desugar_ext_match sp scrut arms fallback =
           | None ->
               { stmts = binds @ body.stmts; tail = body.tail }
           | Some g ->
-              { stmts = binds;
+              (* slabob bob-feed: guard-false rest arm must
+                 see outer bindings, not this arm's binders
+                 ([match (x, y) { (Num(x), Num(y)) if ..,
+                 _ => binop(x.clone(), ..) }], bob lang.rt
+                 about): bind under fresh names, alias back
+                 inside the guard-true body only. *)
+              let rec subst map (e : expr) : expr =
+                let go = subst map in
+                let edesc =
+                  match e.edesc with
+                  | Ident n -> (
+                      match List.assoc_opt n map with
+                      | Some n' -> Ident n'
+                      | None -> Ident n)
+                  | Binary (op, a, b) -> Binary (op, go a, go b)
+                  | Unary (op, a) -> Unary (op, go a)
+                  | Call (n, args) -> Call (n, List.map go args)
+                  | Method_call (r, m, args) ->
+                      Method_call (go r, m, List.map go args)
+                  | Assoc_call (t, m, args) ->
+                      Assoc_call (t, m, List.map go args)
+                  | Field (b, f) -> Field (go b, f)
+                  | Index (b, i) -> Index (go b, go i)
+                  | Deref a -> Deref (go a)
+                  | Ref a -> Ref (go a)
+                  | Ref_mut a -> Ref_mut (go a)
+                  | Borrow a -> Borrow (go a)
+                  | Cast (a, t) -> Cast (go a, t)
+                  | Try a -> Try (go a)
+                  | Array_lit es -> Array_lit (List.map go es)
+                  | _ -> e.edesc
+                in
+                { e with edesc }
+              in
+              let rest_idents =
+                let rec go_e acc (e : expr) =
+                  match e.edesc with
+                  | Ident n -> n :: acc
+                  | Binary (_, a, b) -> go_e (go_e acc a) b
+                  | Unary (_, a) | Deref a | Ref a | Ref_mut a
+                  | Borrow a | Cast (a, _) | Try a | Some_ctor a
+                  | Ok_ctor a | Err_ctor a | Await a
+                  | Array_repeat (a, _) -> go_e acc a
+                  | Call (_, args) | Assoc_call (_, _, args)
+                  | Array_lit args ->
+                      List.fold_left go_e acc args
+                  | Method_call (r, _, args) ->
+                      List.fold_left go_e (go_e acc r) args
+                  | Field (b, _) -> go_e acc b
+                  | Index (b, i) -> go_e (go_e acc b) i
+                  | If_expr (c, t, eopt) ->
+                      let acc = go_b (go_e acc c) t in
+                      (match eopt with
+                       | Some b -> go_b acc b
+                       | None -> acc)
+                  | Match_expr (scrut, arms) ->
+                      List.fold_left
+                        (fun acc (arm : match_arm) ->
+                           let acc =
+                             match arm.guard with
+                             | Some g -> go_e acc g
+                             | None -> acc
+                           in
+                           go_b acc arm.body)
+                        (go_e acc scrut) arms
+                  | Struct_lit (_, fields, base) ->
+                      let acc =
+                        List.fold_left
+                          (fun acc (_, v) -> go_e acc v)
+                          acc fields
+                      in
+                      (match base with
+                       | Some b -> go_e acc b
+                       | None -> acc)
+                  | Enum_lit (_, _, fields) ->
+                      List.fold_left
+                        (fun acc (_, v) -> go_e acc v)
+                        acc fields
+                  | Closure (_, body) -> go_e acc body
+                  | Apply (f, args) ->
+                      List.fold_left go_e (go_e acc f) args
+                  | _ -> acc
+                and go_b acc (b : block) =
+                  let acc =
+                    List.fold_left go_s acc b.stmts
+                  in
+                  match b.tail with
+                  | Some t -> go_e acc t
+                  | None -> acc
+                and go_s acc (st : stmt) =
+                  match st.sdesc with
+                  | Let (_, _, v) | Let_const (_, _, v)
+                  | Expr_stmt v | Return (Some v) -> go_e acc v
+                  | Place_assign (place, _, v)
+                  | Nullish_assign (place, v) ->
+                      go_e (go_e acc place) v
+                  | Block_stmt b | Arena_block b -> go_b acc b
+                  | While (c, b) -> go_b (go_e acc c) b
+                  | For (_, lo, hi, b) ->
+                      go_b (go_e (go_e acc lo) hi) b
+                  | _ -> acc
+                in
+                List.fold_left
+                  (fun acc (_, g, b) ->
+                     let acc =
+                       match g with
+                       | Some g -> go_e acc g
+                       | None -> acc
+                     in
+                     go_b acc b)
+                  [] rest
+              in
+              let (binds', map) =
+                List.fold_left
+                  (fun (acc, map) (st : stmt) ->
+                     match st.sdesc with
+                     | Let (name, ann, v)
+                       when List.mem name rest_idents
+                            && not
+                                 (String.length name > 6
+                                  && String.sub name 0 6
+                                     = "__sla_") ->
+                         let name' = fresh ("pat_" ^ name) in
+                         ( acc
+                           @ [ { st with
+                                 sdesc =
+                                   Let (name', ann, subst map v) } ],
+                           (name, name') :: map )
+                     | _ -> (acc @ [ st ], map))
+                  ([], []) binds
+              in
+              let aliases =
+                List.map
+                  (fun (name, name') ->
+                     { sdesc = Let (name, None, ident name');
+                       sspan = sp })
+                  (List.rev map)
+              in
+              { stmts = binds';
                 tail =
                   Some
                     { edesc =
-                        If_expr (g, body, Some rest_block);
+                        If_expr
+                          ( subst map g,
+                            { stmts = aliases @ body.stmts;
+                              tail = body.tail },
+                            Some rest_block );
                       espan = sp } }
         in
         { edesc = If_expr (cond, then_block, Some rest_block);

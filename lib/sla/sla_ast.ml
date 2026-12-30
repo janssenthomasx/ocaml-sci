@@ -570,6 +570,105 @@ type func_decl = {
   fspan : Sla_error.span;
 }
 
+(* Compat-only [&mut] return downgrade provenance (user ruling
+   2026-12-30): under [@rattle_compat;] a method whose receiver
+   is [&mut self] may return [&mut T] as an explicit warning
+   downgrade, but only when every value the body returns
+   provably originates in that receiver: a place rooted at
+   [self] (or a let-alias of one), a method/associated call on
+   such a place, or if/match arms that all qualify.  A return
+   sourced from a parameter, a local, a free-function call or
+   a container wrap does not qualify, and native mode never
+   consults this predicate: the frozen [&mut] rule rejects
+   there exactly as before.  Callers combine this with the
+   compat gate and a [Self_mut] receiver check. *)
+let mut_return_sourced_from_self (body : block) : bool =
+  let rec place_rooted names (e : expr) =
+    match e.edesc with
+    | Ident n -> List.mem n names
+    | Field (b, _) | Index (b, _) -> place_rooted names b
+    | Deref b -> sourced names b
+    | _ -> false
+  and sourced names (e : expr) =
+    match e.edesc with
+    | Ident n -> List.mem n names
+    | Ref p | Ref_mut p | Borrow p -> place_rooted names p
+    | Field _ | Index _ -> place_rooted names e
+    | Deref b | Cast (b, _) -> sourced names b
+    | Method_call (recv, _, _) ->
+        place_rooted names recv || sourced names recv
+    | Assoc_call (_, _, recv :: _) ->
+        place_rooted names recv || sourced names recv
+    | If_expr (_, t, el) ->
+        block_value_sourced names t
+        && (match el with
+            | Some b -> block_value_sourced names b
+            | None -> false)
+    | Match_expr (_, arms) ->
+        arms <> []
+        && List.for_all
+             (fun (arm : match_arm) ->
+                block_value_sourced names arm.body)
+             arms
+    | _ -> false
+  and block_value_sourced names (b : block) =
+    let (names, returns_ok) = scan_stmts names b.stmts in
+    returns_ok
+    && (match b.tail with
+        | Some t -> sourced names t
+        | None -> b.stmts <> [])
+  and scan_stmts names stmts =
+    List.fold_left
+      (fun (names, ok) (s : stmt) ->
+         match s.sdesc with
+         | Let (n, _, v) | Let_const (n, _, v) ->
+             let ok = ok && expr_returns_ok names v in
+             if sourced names v || place_rooted names v then
+               (n :: names, ok)
+             else (names, ok)
+         | Return (Some e) -> (names, ok && sourced names e)
+         | Return None -> (names, false)
+         | Block_stmt b | Arena_block b ->
+             let (_, inner_ok) = scan_stmts names b.stmts in
+             let tail_ok =
+               match b.tail with
+               | Some t -> expr_returns_ok names t
+               | None -> true
+             in
+             (names, ok && inner_ok && tail_ok)
+         | While (_, b) | For (_, _, _, b) | For_keys (_, _, b) ->
+             let (_, inner_ok) = scan_stmts names b.stmts in
+             (names, ok && inner_ok)
+         | Expr_stmt e -> (names, ok && expr_returns_ok names e)
+         | Place_assign (_, _, v) | Nullish_assign (_, v) ->
+             (names, ok && expr_returns_ok names v)
+         | _ -> (names, ok))
+      (names, true) stmts
+  and expr_returns_ok names (e : expr) =
+    (* A [return] nested in an if/match block inside an
+       expression still returns from the method; a closure
+       body returns from the closure, so it is not scanned. *)
+    match e.edesc with
+    | If_expr (_, t, el) ->
+        let (_, ok_t) = scan_stmts names t.stmts in
+        let ok_el =
+          match el with
+          | Some b ->
+              let (_, ok) = scan_stmts names b.stmts in
+              ok
+          | None -> true
+        in
+        ok_t && ok_el
+    | Match_expr (_, arms) ->
+        List.for_all
+          (fun (arm : match_arm) ->
+             let (_, ok) = scan_stmts names arm.body.stmts in
+             ok)
+          arms
+    | _ -> true
+  in
+  block_value_sourced [ "self" ] body
+
 type test_decl = {
   tname : string;
   tbody : block;

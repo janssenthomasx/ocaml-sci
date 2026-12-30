@@ -127,7 +127,7 @@ let strip_underscores s =
 
 let suffixes =
   [ "u128"; "i128"; "isize"; "usize"; "i16"; "i32"; "i64"; "u16";
-    "u32"; "u64"; "i8"; "u8" ]
+    "u32"; "u64"; "i8"; "u8"; "char"; "byte" ]
 
 let split_suffix lexeme =
   let clean = strip_underscores lexeme in

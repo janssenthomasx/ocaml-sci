@@ -53,7 +53,7 @@ module L = Sla_lexer
 
 type entry_kind = KFn | KStruct | KEnum | KConst | KTrait | KAlias | KMacro
 
-type entry = { mangled : string; ekind : entry_kind }
+type entry = { mangled : string; ekind : entry_kind; epub : bool }
 
 type use_item = {
   upath : string list;
@@ -78,6 +78,7 @@ type scan = {
      (ctx, name) per [#[macro_use] mod name]. *)
   macro_defs : (string list * string * bool * L.token list) list;
   macro_use_mods : (string list * string) list;
+  pub_names : (string list * string) list;
 }
 
 let path_key path = String.concat "\x00" path
@@ -181,6 +182,7 @@ let scan_tokens (toks : L.token list) : scan =
   let macros = ref [] in
   let macro_defs = ref [] in
   let macro_use_mods = ref [] in
+  let pub_names = ref [] in
   let pending_export = ref false in
   let pending_macro_use = ref false in
   (* brace stack: [Some name] for a [mod name {] brace *)
@@ -307,6 +309,26 @@ let scan_tokens (toks : L.token list) : scan =
              aliases := (ctx (), name) :: !aliases;
              incr i
          | _ -> incr i)
+     | L.Keyword "pub" when at_top () ->
+         (* record [pub fn/struct/enum/const/trait/type NAME]
+            for glob visibility (private items do not glob) *)
+         let j = ref (!i + 1) in
+         if kind_at !j = L.Symbol L.L_paren then begin
+           while !j < n && kind_at !j <> L.Symbol L.R_paren do
+             incr j
+           done;
+           incr j
+         end;
+         (match (kind_at !j, kind_at (!j + 1)) with
+          | ( L.Keyword
+                ("fn" | "struct" | "enum" | "const" | "trait"
+                | "type" | "union"),
+              L.Ident name ) ->
+              pub_names := (ctx (), name) :: !pub_names
+          | L.Ident "static", L.Ident name ->
+              pub_names := (ctx (), name) :: !pub_names
+          | _ -> ());
+         incr i
      | L.Symbol L.L_brace ->
          stack := !pending_mod :: !stack;
          pending_mod := None;
@@ -322,7 +344,8 @@ let scan_tokens (toks : L.token list) : scan =
     aliases = List.rev !aliases;
     macros = !macros;
     macro_defs = List.rev !macro_defs;
-    macro_use_mods = List.rev !macro_use_mods }
+    macro_use_mods = List.rev !macro_use_mods;
+    pub_names = List.rev !pub_names }
 
 (* ---- module tree ---- *)
 
@@ -505,12 +528,56 @@ let glob_modules env ~ctx : string list list =
 
 let resolve_unqualified env ~ctx name : entry option =
   let cur = env.file.path @ ctx in
+  let glob_hits =
+    List.filter_map
+      (fun g ->
+         match lookup env g name with
+         | Some e -> Some (g, e)
+         | None -> None)
+      (glob_modules env ~ctx)
+  in
+  let glob_hit =
+    (* own declaration in the globbed module beats a
+       re-export through another glob ([mesh::find] over
+       [lang::*] re-exporting [text::find] in render.rt) *)
+    match
+      List.find_opt
+        (fun (g, e) -> e.epub && e.mangled = mangle g name)
+        glob_hits
+    with
+    | Some (_, e) -> Some e
+    | None -> (
+        match
+          List.find_opt
+            (fun (_, e) -> e.epub || e.ekind <> KFn)
+            glob_hits
+        with
+        | Some (_, e) -> Some e
+        | None -> (
+            match glob_hits with
+            | (_, e) :: _ -> Some e
+            | [] -> None))
+  in
+  let own = lookup env env.file.path name in
+  let glob_own =
+    match
+      List.find_opt
+        (fun (g, e) -> e.epub && e.mangled = mangle g name)
+        glob_hits
+    with
+    | Some (_, e) -> Some e
+    | None -> None
+  in
+  let own_is_decl =
+    match own with
+    | Some e -> e.mangled = mangle env.file.path name
+    | None -> false
+  in
   let attempts =
     (if ctx = [] then [] else [ lookup env cur name ])
-    @ [ lookup env env.file.path name;
-        use_alias env ~ctx name ]
-    @ List.map (fun g -> lookup env g name) (glob_modules env ~ctx)
-    @ [ lookup env [] name ]
+    @ (if own_is_decl then [ own; use_alias env ~ctx name ]
+       else [ use_alias env ~ctx name; glob_own; own ])
+    @ [ glob_hit; lookup env [] name ]
   in
   List.find_map (fun x -> x) attempts
 
@@ -555,6 +622,7 @@ let decl_ctx env rawname =
 let rec rename_ty env ~ctx ty =
   let r = rename_ty env ~ctx in
   match ty with
+  | Struct_ty name when is_builtin_lane_ty_name name -> ty
   | Struct_ty name -> (
       match resolve_written env ~ctx name with
       | Some e -> Struct_ty e.mangled
@@ -830,11 +898,19 @@ and rename_assoc env ~ctx bound e qual member args =
   let args = List.map (rename_expr env ~ctx bound) args in
   if qual = "Self" then Assoc_call (qual, member, args)
   else if starts_with "std::" qual then
-    (* [std::mem::forget] -> the [mem::forget] std surface *)
+    (* [std::mem::forget] -> the [mem::forget] std surface;
+       a capitalised last segment is a std type path
+       ([std::fs::OpenOptions::new], [std::io::ErrorKind::..],
+       [std::time::Instant::now]) and keeps its full path
+       for the modelled-std rewrite. *)
     let last =
       match List.rev (split_path qual) with l :: _ -> l | [] -> qual
     in
-    Assoc_call (last, member, args)
+    if
+      String.length last > 0
+      && last.[0] >= 'A' && last.[0] <= 'Z'
+    then Assoc_call (qual, member, args)
+    else Assoc_call (last, member, args)
   else if String.contains qual '<' then
     Assoc_call (rename_encoded env ~ctx qual, member, args)
   else
@@ -1313,44 +1389,57 @@ let register_file tables module_paths enum_variants (file : mfile) =
       file.scan.inline_mods
   in
   let prog = Option.get file.prog in
+  let is_pub rawname =
+    let base =
+      match List.rev (String.split_on_char '_' rawname) with
+      | _ -> rawname
+    in
+    ignore base;
+    List.exists
+      (fun (ctx, name) ->
+         rawname = name
+         || rawname
+            = String.concat "__" (ctx @ [ name ]))
+      file.scan.pub_names
+  in
   List.iter
     (fun decl ->
       match decl with
       | Func f ->
           if f.is_extern then
-            add file.path f.fname { mangled = f.fname; ekind = KFn }
+            add file.path f.fname { mangled = f.fname; ekind = KFn; epub = true }
           else
             add_with_inline f.fname
-              { mangled = mangle file.path f.fname; ekind = KFn }
+              { mangled = mangle file.path f.fname; ekind = KFn; epub = is_pub f.fname }
       | Struct sd ->
           add_with_inline sd.sname
             { mangled =
                 (if is_builtin_lane_ty_name sd.sname then sd.sname
                  else mangle file.path sd.sname);
-              ekind = KStruct }
+              ekind = KStruct; epub = is_pub sd.sname }
       | Enum ed ->
           let mangled = mangle file.path ed.ename in
-          add_with_inline ed.ename { mangled; ekind = KEnum };
+          add_with_inline ed.ename { mangled; ekind = KEnum; epub = is_pub ed.ename };
           Hashtbl.replace enum_variants mangled
             (List.map (fun v -> v.vname) ed.evariants)
       | Const cd ->
           add_with_inline cd.cname
-            { mangled = mangle file.path cd.cname; ekind = KConst }
+            { mangled = mangle file.path cd.cname; ekind = KConst; epub = is_pub cd.cname }
       | Macro md ->
           add_with_inline md.mname
-            { mangled = mangle file.path md.mname; ekind = KMacro }
+            { mangled = mangle file.path md.mname; ekind = KMacro; epub = true }
       | Impl im -> (
           match trait_marker_name im.itype with
           | Some (_, tname) ->
               add_with_inline tname
-                { mangled = mangle file.path tname; ekind = KTrait }
+                { mangled = mangle file.path tname; ekind = KTrait; epub = is_pub tname }
           | None -> ())
       | _ -> ())
     prog.decls;
   List.iter
     (fun (ctx, name) ->
       add_if_absent (file.path @ ctx) name
-        { mangled = mangle (file.path @ ctx) name; ekind = KAlias })
+        { mangled = mangle (file.path @ ctx) name; ekind = KAlias; epub = List.mem (ctx, name) file.scan.pub_names })
     file.scan.aliases
 
 (* [pub use] re-exports, to a fixpoint (a re-export may
@@ -1400,7 +1489,18 @@ let register_reexports tables module_paths enum_variants files =
                          in
                          List.iter
                            (fun (n, e) ->
-                              if not (Hashtbl.mem dst n) then begin
+                              let dominated =
+                                match Hashtbl.find_opt dst n with
+                                | None -> false
+                                | Some old ->
+                                    not
+                                      (e.epub && e.ekind = KFn
+                                       && old.ekind = KFn
+                                       && not old.epub
+                                       && old.mangled
+                                          <> mangle here n)
+                              in
+                              if not dominated then begin
                                 Hashtbl.replace dst n e;
                                 changed := true
                               end)
@@ -1524,6 +1624,47 @@ let expand ~dir ~filename src : program option =
       end
     in
     load [] root_file src [];
+    (* Sibling extern crates ([kernel::glb] in bob
+       export.rt, the proved kernel crate beside src/):
+       a [name::] path whose name is no loaded module and
+       a [../name/src/lib.rt] (or [name/src/lib.rt]) file
+       exists loads as module [name]. *)
+    let extern_candidates =
+      List.concat_map
+        (fun mf ->
+           let toks = Array.of_list (L.tokenize mf.src) in
+           let acc = ref [] in
+           for i = 0 to Array.length toks - 2 do
+             match (toks.(i).L.kind, toks.(i + 1).L.kind) with
+             | L.Ident name, L.Symbol L.Double_colon ->
+                 if not (List.mem name !acc) then
+                   acc := name :: !acc
+             | _ -> ()
+           done;
+           !acc)
+        (List.rev !order)
+    in
+    List.iter
+      (fun name ->
+         if
+           (not (Hashtbl.mem files (path_key [ name ])))
+           && name <> "std" && name <> "crate" && name <> "super"
+           && name <> "self" && name <> "core" && name <> "alloc"
+         then
+           let root_dir = Filename.dirname root_file in
+           let candidates =
+             [ Filename.concat root_dir
+                 (Filename.concat ".."
+                    (Filename.concat name
+                       (Filename.concat "src" "lib.rt")));
+               Filename.concat root_dir
+                 (Filename.concat name
+                    (Filename.concat "src" "lib.rt")) ]
+           in
+           match List.find_opt file_exists candidates with
+           | Some f -> load [ name ] f (read_file f) []
+           | None -> ())
+      extern_candidates;
     let files = List.rev !order in
     if List.length files = 1 && not is_rt then
       (* no module file resolves: historic single-module

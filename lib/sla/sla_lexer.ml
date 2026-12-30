@@ -447,7 +447,12 @@ let next_raw st =
             | Some (code, stop) ->
                 st.i <- stop;
                 let text = String.sub src start (stop - start) in
-                make_lexeme st (Int_lit (string_of_int code)) text
+                (* slabob bob-feed: tag the codepoint so the
+                   parser can type it [char] (U32) in rattle
+                   compat; a bare integer lost the type and
+                   ['\n'.put_to(..)] could not dispatch. *)
+                make_lexeme st
+                  (Int_lit (string_of_int code ^ "char")) text
                   start
             | None ->
                 if peek_code st >= 0
@@ -633,7 +638,8 @@ let next_raw st =
               | Some (code, stop') when code < 256 ->
                   st.i <- stop';
                   let text = String.sub src start (stop' - start) in
-                  make_lexeme st (Int_lit (string_of_int code)) text
+                  make_lexeme st
+                    (Int_lit (string_of_int code ^ "byte")) text
                     start
               | _ -> make st Invalid start)
            else if stop = start + 1 && c = 'b' && stop < len
