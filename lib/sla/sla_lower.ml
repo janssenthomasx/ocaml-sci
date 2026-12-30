@@ -247,6 +247,9 @@ type ctx = {
      stack every iteration and segfaults on long string
      building ([out = out + "a"] x20000, bob from_utf8). *)
   mutable computed_str_bufs : string list;
+  (* Compat let-adopted computed buffers (buf, binder):
+     freed by [release_owned_locals] at scope exit. *)
+  mutable adopted_str_bufs : (string * string) list;
   mutable need_str_eq_helper : bool;
   mutable need_str_cmp_helper : bool;
   (* unit 20 slice B: [len] on a raw ptr is a NUL scan through
@@ -9005,6 +9008,29 @@ and release_box_base ctx base elem =
   emit ctx ("!" ^ (base))
 
 and release_owned_locals ctx env ~except =
+  let adopted_names =
+    List.filter_map
+      (fun (name, _) ->
+         if List.mem name except then None
+         else if
+           List.exists (fun (_, n) -> n = name) ctx.adopted_str_bufs
+         then Some name
+         else None)
+      env
+  in
+  List.iter
+    (fun name ->
+       let (mine, rest) =
+         List.partition (fun (_, n) -> n = name) ctx.adopted_str_bufs
+       in
+       ctx.adopted_str_bufs <- rest;
+       List.iter
+         (fun (buf, _) ->
+            ctx.need_mem_free_extern <- true;
+            emit ctx ("call @sa_mem_free(" ^ buf ^ ")");
+            emit ctx ("!" ^ buf))
+         mine)
+    adopted_names;
   let seen = ref [] in
   (* One release per register per call: shadowed or aliased
      entries for the same register must not double-release. *)
@@ -9068,7 +9094,10 @@ and release_owned_locals ctx env ~except =
                       || Hashtbl.mem ctx.str_heap_slots reg)
                then begin
                  Hashtbl.replace released_regs reg ();
-                 if Hashtbl.mem ctx.str_heap_slots reg then begin
+                 if
+                   Hashtbl.mem ctx.str_heap_slots reg
+                   && not (List.mem name adopted_names)
+                 then begin
                    ctx.need_mem_free_extern <- true;
                    emit ctx ("call @sa_mem_free(" ^ (reg) ^ ")")
                  end;
@@ -39151,10 +39180,6 @@ and drain_computed_str_bufs_except ctx since keep =
          if not (List.mem buf keep) then begin
            ctx.need_mem_free_extern <- true;
            emit ctx ("call @sa_mem_free(" ^ buf ^ ")");
-           (* Compat bindings may still read through the
-              freed buffer (pair-home copy); consuming the
-              register would trap the referee.  Native
-              piece buffers are dead here. *)
            if not (Sla_error.is_rattle_compat ()) then
              emit ctx ("!" ^ buf)
          end)
@@ -39211,8 +39236,6 @@ and lower_stmts_body ctx env stmts =
                (* The binding adopts its computed-string buffer;
                   nested piece buffers still drain. *)
                let keep =
-                 if Sla_error.is_rattle_compat () then []
-                 else
                  (match List.assoc_opt name env' with
                   | Some (reg, _, _) -> [ reg ]
                   | None -> [])
@@ -39223,7 +39246,16 @@ and lower_stmts_body ctx env stmts =
                         [ buf ]
                     | _ -> [])
                in
-               drain_computed_str_bufs_except ctx bufs_since keep
+               drain_computed_str_bufs_except ctx bufs_since keep;
+               if Sla_error.is_rattle_compat () then
+                 (match keep with
+                  | _reg :: buf :: _ ->
+                      ctx.adopted_str_bufs <-
+                        (buf, name)
+                        :: List.filter
+                             (fun (_, n) -> n <> name)
+                             ctx.adopted_str_bufs
+                  | _ -> ())
            | Expr_stmt v ->
                if temp_drain_safe v then drain_temp_roots ctx roots_since;
                drain_computed_str_bufs ctx bufs_since
@@ -45577,7 +45609,7 @@ let lower_program (prog : program) : string =
       need_str_free_extern = false; need_str_retain_extern = false;
       pending_temp_roots = [];
       packed_slice_copies = [];
-      computed_str_bufs = [];
+      computed_str_bufs = []; adopted_str_bufs = [];
       need_str_eq_helper = false;
       need_str_cmp_helper = false;
       need_cstr_len_helper = false;
