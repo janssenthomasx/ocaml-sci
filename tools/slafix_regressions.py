@@ -105,6 +105,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=pathlib.Path,
                         default=ROOT / "_build/default/bin/main.exe")
+    parser.add_argument("--run-prefix", default="",
+                        help="wrapper for running x86-64 outputs on a "
+                             "non-x86 host, e.g. qemu-x86_64")
     parser.add_argument("cases", nargs="*", choices=list(CASES))
     args = parser.parse_args()
     failed = 0
@@ -124,7 +127,7 @@ def main():
                 ok = False
                 evidence = f"compile={result.returncode}"
             else:
-                run = subprocess.run([str(binary)], capture_output=True,
+                run = subprocess.run(args.run_prefix.split() + [str(binary)], capture_output=True,
                                       text=True, encoding="utf-8", timeout=10)
                 ok = (run.returncode == expected and run.stdout == ""
                       and run.stderr == "")
