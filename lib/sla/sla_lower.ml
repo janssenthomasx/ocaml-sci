@@ -9023,12 +9023,14 @@ and release_owned_locals ctx env ~except =
        let (mine, rest) =
          List.partition (fun (_, n) -> n = name) ctx.adopted_str_bufs
        in
-       ctx.adopted_str_bufs <- rest;
+       ctx.adopted_str_bufs <- ("", name) :: rest;
        List.iter
          (fun (buf, _) ->
-            ctx.need_mem_free_extern <- true;
-            emit ctx ("call @sa_mem_free(" ^ buf ^ ")");
-            emit ctx ("!" ^ buf))
+            if buf <> "" then begin
+              ctx.need_mem_free_extern <- true;
+              emit ctx ("call @sa_mem_free(" ^ buf ^ ")");
+              emit ctx ("!" ^ buf)
+            end)
          mine)
     adopted_names;
   let seen = ref [] in
@@ -9043,6 +9045,10 @@ and release_owned_locals ctx env ~except =
          if List.mem name except then ()
          else if reg = "" then ()
          else if Hashtbl.mem ctx.place_moved name then ()
+         else if List.mem name adopted_names then
+           (* Buffer already freed above; the binding home
+              holds the same pointer. *)
+           ()
          else if Hashtbl.mem ctx.ref_slots reg then ()
          else if Hashtbl.mem ctx.ref_params name then ()
          else if Hashtbl.mem ctx.fn_params name then
