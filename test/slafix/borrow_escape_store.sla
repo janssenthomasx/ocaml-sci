@@ -1,0 +1,2 @@
+@rattle_compat;
+fn main() -> i64 { let mut v: Vec<&String> = Vec::new(); { let r: Rc<String> = Rc::new(String::from("hello world hello")); v.push(&*r); } v.at(0).len() as i64 }

@@ -1258,6 +1258,404 @@ let check_borrow_return never (m : func_decl) has_self =
   in
   check_block names m.body
 
+(* Generic borrow escape (2026-12-30): a borrow/view whose
+   source is an owned parameter or local ([&*r] over
+   [Rc<String>]/[Box<String>], [s.as_str()] over an owned
+   [String], [&local]) dies with that owner.  Returning it
+   as [&T]/[&[T]]/[&str], or storing it into a container /
+   field / outer binding declared in a shallower scope than
+   the owner, is a dangling borrow and rejects in native
+   and compat alike (the compat downgrade never covers
+   this).  Borrows of the receiver / a borrow parameter
+   (lifetime elision) and same-scope local use stay legal.
+   Syntactic taint analysis: [Tainted d] bindings carry a
+   borrow of an owner declared at scope depth [d]. *)
+let check_borrow_escape (f : func_decl) =
+  let view_methods =
+    [ "as_str"; "as_bytes"; "span"; "span_mut"; "at"; "at_mut";
+      "get_mut"; "slice"; "subslice" ]
+  in
+  let store_methods = [ "push"; "insert"; "extend"; "send" ] in
+  (* binding: name -> (kind, depth); kind: 0 borrow origin,
+     1 owned, 2 tainted (depth = owner depth), 3 unknown *)
+  let lookup env n = List.assoc_opt n env in
+  let rec root_ident (e : expr) =
+    match e.edesc with
+    | Ident n -> Some n
+    | Field (b, _) | Index (b, _) | Deref b | Cast (b, _) | Try b
+    | Ref b | Ref_mut b | Borrow b -> root_ident b
+    | _ -> None
+  in
+  let root_taint env (e : expr) =
+    match root_ident e with
+    | Some n -> (
+        match lookup env n with
+        | Some (1, d) -> Some d
+        | Some (2, d) -> Some d
+        | _ -> None)
+    | None -> None
+  in
+  let rec taint env (e : expr) =
+    match e.edesc with
+    | Ref p | Ref_mut p | Borrow p -> root_taint env p
+    | Ident n -> (
+        match lookup env n with Some (2, d) -> Some d | _ -> None)
+    | Field _ | Index _ -> (
+        (* a field/element load of a tainted aggregate *)
+        match root_ident e with
+        | Some n -> (
+            match lookup env n with
+            | Some (2, d) -> Some d
+            | _ -> None)
+        | None -> None)
+    | Method_call (recv, m, _) when List.mem m view_methods ->
+        root_taint env recv
+    | Cast (b, _) | Some_ctor b | Ok_ctor b | Err_ctor b | Try b ->
+        taint env b
+    | Struct_lit (_, fields, _) ->
+        List.fold_left
+          (fun acc (_, v) ->
+             match acc with Some _ -> acc | None -> taint env v)
+          None fields
+    | Enum_lit (_, _, fields) ->
+        List.fold_left
+          (fun acc (_, v) ->
+             match acc with Some _ -> acc | None -> taint env v)
+          None fields
+    | If_expr (_, t, el) -> (
+        match block_taint env t with
+        | Some _ as s -> s
+        | None -> (
+            match el with Some b -> block_taint env b | None -> None))
+    | Match_expr (scrut, arms) ->
+        (* A payload binder of a borrowed scrutinee
+           ([match v { Value::Str(s) => s.as_str() }] over
+           [v: &Value], bob lang.rt word) borrows the
+           scrutinee origin even though monomorphisation
+           materialises it as an arm-local copy; arm-local
+           taint (depth 999) does not escape past the
+           scrutinee borrow. *)
+        let scrut_borrow =
+          match root_ident scrut with
+          | Some m -> (
+              match lookup env m with
+              | Some (0, _) | None | Some (3, _) -> true
+              | _ -> false)
+          | None -> false
+        in
+        List.fold_left
+          (fun acc (arm : match_arm) ->
+             match acc with
+             | Some _ -> acc
+             | None -> (
+                 match block_taint env arm.body with
+                 | Some 999 when scrut_borrow -> None
+                 | other -> other))
+          None arms
+    | _ -> None
+  and block_taint env (b : block) =
+    let env =
+      List.fold_left
+        (fun env (s : stmt) ->
+           match s.sdesc with
+           | Let (n, _, v) | Let_const (n, _, v) ->
+               let kind =
+                 match taint env v with
+                 | Some d -> (2, d)
+                 | None -> (
+                     match v.edesc with
+                     | Match_expr (scrut, _) -> (
+                         match root_ident scrut with
+                         | Some m -> (
+                             match lookup env m with
+                             | Some (0, _) -> (0, 999)
+                             | None | Some (3, _) -> (3, 999)
+                             | _ -> (1, 999))
+                         | None -> (1, 999))
+                     | _ -> (
+                         match root_ident v with
+                         | Some m -> (
+                             match lookup env m with
+                             | Some (0, _) -> (0, 999)
+                             | None | Some (3, _) -> (3, 999)
+                             | _ -> (1, 999))
+                         | None -> (1, 999)))
+               in
+               (n, kind) :: List.remove_assoc n env
+           | _ -> env)
+        env b.stmts
+    in
+    match b.tail with Some t -> taint env t | None -> None
+  in
+  (* [&str] returns parse as [Prim Ptr], indistinguishable
+     from an owned [String] return: only a tainted borrow
+     reaching the return rejects there, an owned move stays
+     legal.  The ident-coercion / call-forwarding arms below
+     therefore apply only to true borrow return types. *)
+  let ret_is_view =
+    match f.ret_ty with
+    | Ref_ty _ | Slice_ty _ | Struct_ty "Str" | Prim Sa_types.Ptr ->
+        true
+    | _ -> false
+  in
+  let ret_is_borrow_ty =
+    match f.ret_ty with
+    | Ref_ty _ | Slice_ty _ | Struct_ty "Str" -> true
+    | _ -> false
+  in
+  let escape_err span what =
+    err span
+      (Printf.sprintf
+         "borrow escapes in sla (error.BorrowEscape: %s borrows \
+          an owned parameter/local whose storage dies before \
+          the borrow is used; return/store an owned value, or \
+          borrow the receiver / a borrow parameter)"
+         what)
+  in
+  (* A value derived from a borrow origin (receiver / borrow
+     parameter) through a method call, field load or deref
+     still borrows that origin: [let args = self.step_of(e)]
+     in bob lang.rt, then [e = args.far(0)] reassigns an
+     outer [&Expr] binding from it, which is lifetime
+     elision, not an escape of a frame-local owner. *)
+  let rec borrow_origin env (e : expr) =
+    match e.edesc with
+    | Ident n -> (
+        match lookup env n with Some (0, _) -> true | _ -> false)
+    | Field (b, _) | Index (b, _) | Deref b | Ref b | Ref_mut b
+    | Borrow b | Cast (b, _) | Try b ->
+        borrow_origin env b
+    | Method_call (recv, _, _) -> borrow_origin env recv
+    | Call (_, args) | Assoc_call (_, _, args) ->
+        List.exists (borrow_origin env) args
+    | Match_expr (scrut, _) -> borrow_origin env scrut
+    | If_expr (c, _, _) -> borrow_origin env c
+    | _ -> false
+  in
+  let rec walk_expr env depth (e : expr) =
+    match e.edesc with
+    | Method_call (recv, m, args) ->
+        if List.mem m store_methods then begin
+          let target_depth =
+            match root_ident recv with
+            | Some n -> (
+                match lookup env n with
+                | Some (_, d) -> d
+                | None -> depth)
+            | None -> depth
+          in
+          List.iter
+            (fun a ->
+               match taint env a with
+               | Some d when d > target_depth ->
+                   escape_err a.espan "the stored value"
+               | _ -> ())
+            args
+        end;
+        walk_expr env depth recv;
+        List.iter (walk_expr env depth) args
+    | Call (_, args) | Assoc_call (_, _, args)
+    | Generic_call (_, _, args) ->
+        List.iter (walk_expr env depth) args
+    | If_expr (c, t, el) ->
+        walk_expr env depth c;
+        walk_block env (depth + 1) t;
+        (match el with
+         | Some b -> walk_block env (depth + 1) b
+         | None -> ())
+    | Match_expr (scrut, arms) ->
+        walk_expr env depth scrut;
+        List.iter
+          (fun (arm : match_arm) ->
+             (match arm.guard with
+              | Some g -> walk_expr env depth g
+              | None -> ());
+             walk_block env (depth + 1) arm.body)
+          arms
+    | Binary (_, a, b) ->
+        walk_expr env depth a;
+        walk_expr env depth b
+    | Unary (_, a) | Field (a, _) | Cast (a, _) | Ref a
+    | Ref_mut a | Borrow a | Deref a | Try a | Some_ctor a
+    | Ok_ctor a | Err_ctor a | Await a | Array_repeat (a, _) ->
+        walk_expr env depth a
+    | Index (a, b) ->
+        walk_expr env depth a;
+        walk_expr env depth b
+    | Struct_lit (_, fields, update) ->
+        List.iter (fun (_, v) -> walk_expr env depth v) fields;
+        (match update with
+         | Some u -> walk_expr env depth u
+         | None -> ())
+    | Enum_lit (_, _, fields) ->
+        List.iter (fun (_, v) -> walk_expr env depth v) fields
+    | Array_lit elems -> List.iter (walk_expr env depth) elems
+    | Unsafe_expr b -> walk_block env (depth + 1) b
+    | _ -> ()
+  and walk_block env depth (b : block) =
+    let env =
+      List.fold_left
+        (fun env (s : stmt) ->
+           match s.sdesc with
+           | Let (n, lty, v) | Let_const (n, lty, v) ->
+               walk_expr env depth v;
+               let kind =
+                 match taint env v with
+                 | Some d -> (2, d)
+                 | None ->
+                     if borrow_origin env v then (0, depth)
+                     else
+                       (match lty with
+                        | Some (Ref_ty _ | Slice_ty _) ->
+                            (* a borrow-typed binding (match
+                               payload [&Vec<..>], [&Expr] local)
+                               borrows its source; the source
+                               chain through destructuring temps
+                               is not syntactic, and treating it
+                               as an owned frame local would
+                               misreject lifetime-elision
+                               reassignments (bob lang.rt:2509) *)
+                            (0, depth)
+                        | _ -> (
+                            match root_ident v with
+                            | Some m -> (
+                                match lookup env m with
+                                | None | Some (3, _) ->
+                                    (* synthetic scrutinee /
+                                       destructuring temps of
+                                       unknown provenance: not a
+                                       proven frame-local owner *)
+                                    (3, depth)
+                                | _ -> (1, depth))
+                            | None -> (1, depth)))
+               in
+               (n, kind) :: List.remove_assoc n env
+           | Place_assign (target, _, v) ->
+               walk_expr env depth v;
+               let target_depth =
+                 match root_ident target with
+                 | Some n -> (
+                     match lookup env n with
+                     | Some (_, d) -> d
+                     | None -> depth)
+                 | None -> depth
+               in
+               (match taint env v with
+                | Some d when d > target_depth ->
+                    escape_err v.espan "the assigned value"
+                | _ -> ());
+               env
+           | Return (Some e) ->
+               walk_expr env depth e;
+               if ret_is_view then begin
+                 match taint env e with
+                 | Some _ -> escape_err e.espan "the returned value"
+                 | None when ret_is_borrow_ty -> (
+                     (* owned String coerced to a [&str] view *)
+                     match e.edesc with
+                     | Ident _ | Field _ | Index _ -> (
+                         match root_taint env e with
+                         | Some _ ->
+                             escape_err e.espan "the returned value"
+                         | None -> ())
+                     | Call (_, args) ->
+                         List.iter
+                           (fun a ->
+                              match taint env a with
+                              | Some _ ->
+                                  escape_err e.espan
+                                    "the returned value"
+                              | None -> ())
+                           args
+                     | _ -> ())
+                 | None -> ()
+               end;
+               env
+           | Expr_stmt e ->
+               walk_expr env depth e;
+               env
+           | Block_stmt blk | Arena_block blk ->
+               walk_block env (depth + 1) blk;
+               env
+           | While (c, blk) ->
+               walk_expr env depth c;
+               walk_block env (depth + 1) blk;
+               env
+           | For (n, lo, hi, blk) ->
+               walk_expr env depth lo;
+               walk_expr env depth hi;
+               walk_block
+                 ((n, (1, depth + 1)) :: List.remove_assoc n env)
+                 (depth + 1) blk;
+               env
+           | For_keys (n, recv, blk) ->
+               walk_expr env depth recv;
+               walk_block
+                 ((n, (1, depth + 1)) :: List.remove_assoc n env)
+                 (depth + 1) blk;
+               env
+           | _ -> env)
+        env b.stmts
+    in
+    match b.tail with
+    | Some t -> walk_expr env depth t
+    | None -> ()
+  in
+  let env0 =
+    List.map
+      (fun (p : param) ->
+         let kind =
+           if p.pmut then 1
+           else if p.pref || p.pborrow || p.pstr then 0
+           else
+             match p.pty with
+             | Ref_ty _ | Slice_ty _ -> 0
+             | _ -> 1
+         in
+         (p.pname, (kind, 0)))
+      f.params
+  in
+  (* body tail is a return site *)
+  (match f.body.tail with
+   | Some t when ret_is_view -> (
+       (* walk statements first via walk_block, then check tail
+          with the let's in scope: approximate by re-walking
+          with env extended by top-level lets *)
+       let env =
+         List.fold_left
+           (fun env (s : stmt) ->
+              match s.sdesc with
+              | Let (n, _, v) | Let_const (n, _, v) ->
+                  let kind =
+                    match taint env v with
+                    | Some d -> (2, d)
+                    | None ->
+                        if borrow_origin env v then (0, 1)
+                        else (1, 1)
+                  in
+                  (n, kind) :: List.remove_assoc n env
+              | _ -> env)
+           env0 f.body.stmts
+       in
+       match taint env t with
+       | Some _ -> escape_err t.espan "the returned value"
+       | None when ret_is_borrow_ty -> (
+           match t.edesc with
+           | Ident _ | Field _ | Index _ -> (
+               match root_taint env t with
+               | Some _ -> escape_err t.espan "the returned value"
+               | None -> ())
+           | Call (_, args) ->
+               List.iter
+                 (fun a ->
+                    match taint env a with
+                    | Some _ -> escape_err t.espan "the returned value"
+                    | None -> ())
+                 args
+           | _ -> ())
+       | None -> ())
+   | _ -> ());
+  walk_block env0 1 f.body
 
 (* Compat-only [&mut] return downgrade (user ruling
    2026-12-30): only under [@rattle_compat;], only for a
@@ -42776,6 +43174,7 @@ let lower_func_body ctx (f : func_decl) =
             rule: &mut is parameter-only and never escapes the \
             call)"
    | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ -> err f.fspan "internal: generic type was not monomorphized");
+  check_borrow_escape f;
   List.iter
     (fun (p0 : param) ->
        let p = norm_param p0 in

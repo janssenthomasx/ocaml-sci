@@ -1,0 +1,2 @@
+fn leak(b: Box<String>) -> &str { &*b }
+fn main() -> i64 { leak(Box::new(String::from("hello"))).len() as i64 }

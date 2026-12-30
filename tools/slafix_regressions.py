@@ -92,6 +92,12 @@ CASES = {
     "box_str_owned_reject": (None, "ref argument passed to plain parameter"),
     "box_str_mut_borrow_reject": (None, "ref argument passed to plain parameter"),
     "box_nonstr_borrow_reject": (None, "expected a string"),
+    "borrow_escape_rc_return": (None, "error.BorrowEscape"),
+    "borrow_escape_box_return": (None, "error.BorrowEscape"),
+    "borrow_escape_store": (None, "error.BorrowEscape"),
+    "borrow_escape_asstr_return": (None, "error.BorrowEscape"),
+    "borrow_escape_local_use": (42, None),
+    "borrow_escape_self_view": (42, None),
 }
 
 

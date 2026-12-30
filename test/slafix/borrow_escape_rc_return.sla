@@ -1,0 +1,3 @@
+@rattle_compat;
+fn leak(r: Rc<String>) -> &str { &*r }
+fn main() -> i64 { leak(Rc::new(String::from("hello"))).len() as i64 }

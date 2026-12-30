@@ -1,0 +1,4 @@
+@rattle_compat;
+struct Rig { name: String }
+impl Rig { fn name(&self) -> &str { self.name.as_str() } }
+fn main() -> i64 { let r = Rig { name: String::from("hello") }; r.name().len() as i64 + 37 }
