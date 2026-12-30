@@ -1,0 +1,14 @@
+@rattle_compat;
+fn which(a: usize) -> usize { a * 3 }
+fn main() -> i32 {
+    let k = which(4);          // 12
+    let mut n = 0;
+    if (10..25).contains(&k) { n += 20; }
+    if (13..25).contains(&k) { n += 100; }
+    if (0..12).contains(&k) { n += 100; }
+    if (12..13).contains(&k) { n += 20; }
+    let lo = 5;
+    if (lo..=12).contains(&k) { n += 2; }
+    if (12..).contains(&k) { n += 0; }
+    return n;
+}

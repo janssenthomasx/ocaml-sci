@@ -23034,6 +23034,34 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                           espan = e.espan } },
                   Some { stmts = []; tail = Some d } );
             espan = e.espan }
+    | Call ("__sla_range", [ lo; hi ]), "contains", [ arg ]
+      when (let rec pure (x : expr) =
+              match x.edesc with
+              | Ident _ | Int_lit _ -> true
+              | Field (b, _) | Deref b | Ref b | Borrow b -> pure b
+              | _ -> false
+            in
+            pure arg) ->
+        (* bob cli.rt:178 [(10..25).contains(&k)]: a half-open
+           value range membership test is [lo <= v && v < hi]
+           ([lo..] has no upper test).  The probe [v] is a pure
+           place (read twice, no effects); [lo]/[hi] read once. *)
+        let sp = e.espan in
+        let v =
+          match arg.edesc with
+          | Ref p | Borrow p -> p
+          | _ -> { edesc = Deref arg; espan = arg.espan }
+        in
+        let ge = { edesc = Binary (Le, lo, v); espan = sp } in
+        let cond =
+          match hi.edesc with
+          | Call ("__sla_range_end", []) -> ge
+          | _ ->
+              { edesc =
+                  Binary (And, ge, { edesc = Binary (Lt, v, hi); espan = sp });
+                espan = sp }
+        in
+        lower_expr ctx env ~expected:None cond
     | Int_lit (_, None), _, _ when Sla_error.is_char_literal recv.espan -> (
         (* char literal receiver ([' '.put_to(out)], bob
            [words!(s, '\n')]): [char] is modelled as [u32], so an

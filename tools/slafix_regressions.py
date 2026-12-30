@@ -117,6 +117,8 @@ CASES = {
     "bob_char_literal_recv": (42, None),
     # bob wall cli.rt:166 cli.as_str().span(4, n)
     "bob_as_str_span": (42, None),
+    # bob wall cli.rt:178 (10..25).contains(&k)
+    "bob_range_contains": (42, None),
 }
 
 
