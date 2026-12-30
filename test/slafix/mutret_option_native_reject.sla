@@ -1,0 +1,5 @@
+struct P { x: i32 }
+impl P {
+    fn opt(&mut self) -> Option<&mut i32> { Some(&mut self.x) }
+}
+fn main() -> i32 { let mut p = P { x: 1 }; return 42; }

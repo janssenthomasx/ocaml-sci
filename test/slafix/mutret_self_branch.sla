@@ -1,0 +1,16 @@
+@rattle_compat;
+struct P { x: i32, y: i32 }
+impl P {
+    fn pick(&mut self, first: bool) -> &mut i32 {
+        if first { &mut self.x } else { &mut self.y }
+    }
+    fn arm(&mut self, k: i32) -> &mut i32 {
+        match k { 0 => &mut self.x, _ => &mut self.y }
+    }
+}
+fn main() -> i32 {
+    let mut p = P { x: 0, y: 0 };
+    *p.pick(true) = 20;
+    *p.arm(1) = 22;
+    return p.x + p.y;
+}

@@ -1,0 +1,9 @@
+struct P { x: i32 }
+impl P {
+    fn x_mut(&mut self) -> &mut i32 { &mut self.x }
+}
+fn main() -> i32 {
+    let mut p = P { x: 1 };
+    *p.x_mut() = 42;
+    return p.x;
+}

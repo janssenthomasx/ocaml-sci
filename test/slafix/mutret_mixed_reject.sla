@@ -1,0 +1,6 @@
+@rattle_compat;
+struct P { x: i32 }
+impl P {
+    fn either(&mut self, c: bool, o: &mut i32) -> &mut i32 { if c { &mut self.x } else { o } }
+}
+fn main() -> i32 { let mut p = P { x: 1 }; let mut q = 2; *p.either(false, &mut q) = 42; return q; }

@@ -1,0 +1,6 @@
+@rattle_compat;
+struct P { x: i32 }
+impl P {
+    fn tup(&mut self) -> (&mut i32, i32) { (&mut self.x, 1) }
+}
+fn main() -> i32 { let mut p = P { x: 1 }; return 42; }

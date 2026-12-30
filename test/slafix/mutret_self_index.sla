@@ -1,0 +1,20 @@
+@rattle_compat;
+struct Bone { x: i32, on: bool }
+struct Rig { bones: Vec<Bone> }
+impl Rig {
+    fn get_mut(&mut self, i: usize) -> &mut Bone { self.bones.at_mut(i) }
+    fn get_mut2(&mut self, i: usize) -> &mut Bone { &mut self.bones[i] }
+    fn set(&mut self, i: usize, x: i32) {
+        let b = Bone { x, on: true };
+        if i < self.bones.len() { *self.get_mut(i) = b } else { self.bones.push(b) }
+    }
+}
+fn main() -> i32 {
+    let mut r = Rig { bones: Vec::new() };
+    r.set(0, 1);
+    r.set(1, 2);
+    r.set(1, 30);
+    r.get_mut2(0).x = 12;
+    if r.bones.len() != 2 { return 2; }
+    return r.bones[0].x + r.bones[1].x;
+}

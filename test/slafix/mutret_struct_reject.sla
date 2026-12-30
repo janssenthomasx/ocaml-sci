@@ -1,0 +1,7 @@
+@rattle_compat;
+struct W<'a> { r: &'a mut i32 }
+struct P { x: i32 }
+impl P {
+    fn wrap(&mut self) -> W { W { r: &mut self.x } }
+}
+fn main() -> i32 { let mut p = P { x: 1 }; return 42; }

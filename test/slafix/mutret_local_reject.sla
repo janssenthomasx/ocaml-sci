@@ -1,0 +1,6 @@
+@rattle_compat;
+struct P { x: i32 }
+impl P {
+    fn loc(&mut self) -> &mut i32 { let mut l = self.x; &mut l }
+}
+fn main() -> i32 { let mut p = P { x: 1 }; *p.loc() = 42; return p.x; }

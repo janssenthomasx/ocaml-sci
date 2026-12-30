@@ -1,0 +1,7 @@
+@rattle_compat;
+struct P { x: i32 }
+impl P {
+    fn x_mut(&mut self) -> &mut i32 { &mut self.x }
+    fn steal(&mut self, o: &mut P) -> &mut i32 { o.x_mut() }
+}
+fn main() -> i32 { let mut p = P { x: 1 }; let mut q = P { x: 2 }; *p.steal(&mut q) = 42; return q.x; }

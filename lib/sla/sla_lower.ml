@@ -1136,6 +1136,169 @@ and block_borrows never names (b : block) =
         (fun (s : stmt) ->
            match s.sdesc with Return _ -> true | _ -> false)
         b.stmts
+(* S-2 (ruling 2026-12-30 09:12 CST): [&mut] returns stay frozen
+   (the unified &mut rule) except one rattle-compat downgrade: a
+   method with a [&mut self] receiver may return a [&mut] whose
+   provenance is the receiver itself.  Provenance is syntactic and
+   type-checked against the struct layouts, and deliberately
+   strict:
+   - allowed: [&mut <self place>] where the place is [self] /
+     [*self] followed by a chain of owned-field projections
+     ([.f] on a struct field that is not a borrow/slice/raw ptr)
+     and [Vec]/array indexing; [self] itself (a reborrow); the
+     modelled checked-index [<self place>.at_mut(i)] /
+     [.far_mut(i)] on a Vec/array place; a call of another
+     [&mut self] -> [&mut] method of the receiver's type on a
+     self place (that callee is held to this same rule when it
+     is lowered); [if]/[match]/[unsafe] whose every value arm is
+     self-derived.  Every [return e] is checked the same way.
+   - rejected: everything else, e.g. another &mut parameter, a
+     local (even a local alias of a self place), a static, a
+     closure call, a free-function helper, a qualified
+     [Type::m(self, ..)] call, a deref of a field.
+   Native SLA is unchanged: every [&mut] return is rejected. *)
+let mut_self_receiver_ty (f : func_decl) : ty option =
+  match f.params with
+  | { pname = "self"; pty = Mut_ref_ty t; pref = true; pmut = true; _ } :: _
+    -> Some t
+  | _ -> None
+
+let mut_self_return_downgrade (f : func_decl) : ty option =
+  if Sla_error.is_rattle_compat () && f.ftparams = [] then
+    mut_self_receiver_ty f
+  else None
+
+let rec mut_self_place_ty ctx self_ty (e : expr) : ty option =
+  match e.edesc with
+  | Ident "self" -> Some self_ty
+  | Deref { edesc = Ident "self"; _ } -> Some self_ty
+  | Field (b, n) -> (
+      match mut_self_place_ty ctx self_ty b with
+      | Some (Struct_ty s) -> (
+          match Hashtbl.find_opt ctx.structs s with
+          | Some sl when not sl.sl_union -> (
+              match
+                List.find_opt (fun (fn, _, _) -> fn = n) sl.sl_fields
+              with
+              | Some (_, fty, _) -> (
+                  match fty with
+                  | Ref_ty _ | Mut_ref_ty _ | Slice_ty _ | Raw_ptr
+                  | Prim Sa_types.Ptr | Closure_ty _ | Iter_ty _ ->
+                      None
+                  | t -> Some t)
+              | None -> None)
+          | _ -> None)
+      | _ -> None)
+  | Index (b, _) -> (
+      match mut_self_place_ty ctx self_ty b with
+      | Some (Vec_ty el) | Some (Array_ty (el, _)) -> Some el
+      | _ -> None)
+  | _ -> None
+
+let rec mut_self_derived ctx self_ty (e : expr) : bool =
+  match e.edesc with
+  | Ref_mut p -> mut_self_place_ty ctx self_ty p <> None
+  | Ident "self" -> true
+  | Method_call (recv, ("at_mut" | "far_mut"), [ _ ]) -> (
+      match mut_self_place_ty ctx self_ty recv with
+      | Some (Vec_ty _) | Some (Array_ty _) -> true
+      | _ -> false)
+  | Method_call (recv, m, _) -> (
+      match mut_self_place_ty ctx self_ty recv with
+      | Some (Struct_ty n) | Some (Enum_ty n) -> (
+          match Hashtbl.find_opt ctx.methods (n, m) with
+          | Some (mf, Self_mut) -> (
+              match mf.ret_ty with Mut_ref_ty _ -> true | _ -> false)
+          | _ -> false)
+      | _ -> false)
+  | If_expr (_, t, Some el) ->
+      mut_self_derived_block ctx self_ty t
+      && mut_self_derived_block ctx self_ty el
+  | Match_expr (_, arms) ->
+      arms <> []
+      && List.for_all
+           (fun (a : match_arm) -> mut_self_derived_block ctx self_ty a.body)
+           arms
+  | Switch_expr (_, cases) ->
+      cases <> []
+      && List.for_all
+           (fun (c : switch_case) -> mut_self_derived_block ctx self_ty c.sbody)
+           cases
+  | Unsafe_expr b -> mut_self_derived_block ctx self_ty b
+  | Call (("panic" | "unreachable" | "todo" | "unimplemented"), _) ->
+      (* a diverging arm (the match desugar's fall-through
+         [panic]) yields no value, so no &mut escapes *)
+      true
+  | _ -> false
+
+and mut_self_derived_block ctx self_ty (b : block) : bool =
+  match b.tail with
+  | Some t -> mut_self_derived ctx self_ty t
+  | None ->
+      (* a value block without a tail only type-checks when it
+         diverges; its [return]s are checked at their own site *)
+      List.exists
+        (fun (s : stmt) -> match s.sdesc with Return _ -> true | _ -> false)
+        b.stmts
+
+(* Shared check for a [&mut] return value [e] in the current
+   function: rejects unless the S-2 compat downgrade applies and
+   [e] is provably derived from the [&mut self] receiver. *)
+let check_mut_self_return ctx span (e : expr) =
+  let frozen =
+    "&mut return values are frozen (the unified &mut rule: &mut is \
+     parameter-only and never escapes the call)"
+  in
+  match Hashtbl.find_opt ctx.sigs ctx.cur_fname with
+  | None -> err span frozen
+  | Some f -> (
+      match mut_self_return_downgrade f with
+      | None -> err span frozen
+      | Some self_ty ->
+          if not (mut_self_derived ctx self_ty e) then begin
+            err span
+              (frozen
+               ^ "; rattle-compat only allows a &mut return derived \
+                  from the &mut self receiver (a self field/index \
+                  projection, self, or another &mut-self method of \
+                  self), and this value's provenance is not provably \
+                  the receiver (S-2)") end)
+
+(* A return type that carries a [&mut] inside an aggregate
+   (struct/tuple/enum/Option payload, Box/Vec element) is the
+   wrapped form of an escaping [&mut]: frozen in both modes, even
+   where the compat layer downgrades a stored &mut field. *)
+let ty_wraps_mut_ref ctx (t : ty) : bool =
+  let seen = Hashtbl.create 8 in
+  let rec go t =
+    match t with
+    | Mut_ref_ty _ -> true
+    | Ref_ty t | Box_ty t | Vec_ty t | Array_ty (t, _) | Slice_ty t
+    | Refcell_ty t | Rc_ty (_, t) -> go t
+    | Struct_ty n ->
+        if Hashtbl.mem seen n then false
+        else begin
+          Hashtbl.add seen n ();
+          match Hashtbl.find_opt ctx.structs n with
+          | Some sl -> List.exists (fun (_, ft, _) -> go ft) sl.sl_fields
+          | None -> false
+        end
+    | Enum_ty n ->
+        if Hashtbl.mem seen n then false
+        else begin
+          Hashtbl.add seen n ();
+          match Hashtbl.find_opt ctx.enums n with
+          | Some el ->
+              List.exists
+                (fun (_, _, fields, _) ->
+                   List.exists (fun (_, ft, _) -> go ft) fields)
+                el.el_variants
+          | None -> false
+        end
+    | _ -> false
+  in
+  match t with Mut_ref_ty _ -> false | t -> go t
+
 let check_borrow_return never (m : func_decl) has_self =
   let names =
     List.fold_left
@@ -7316,6 +7479,9 @@ and deref_pointer ctx env (e : expr) : string * ty option =
   | Ref place | Ref_mut place -> 
       let (addr, pointee) = ref_value_addr ctx env place in
       (addr, Some pointee)
+  | Method_call _ when s2_mut_call ctx env e ->
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      pointer_of_value ~gate:false ctx e.espan opnd ty
   | _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:None e in
       pointer_of_value ctx e.espan opnd ty
@@ -32682,6 +32848,31 @@ and elem_field_addr ctx ptr elem off =
       addr_of ctx base off
   | _ -> addr_of ctx ptr off
 
+(* S-2: a call of a [&mut self] -> [&mut T] method, which only
+   lowers under the rattle-compat receiver-provenance downgrade.
+   Its result is a borrow word addressing a place inside the
+   receiver, so dereferencing / projecting it is a place access,
+   not a typed raw-pointer dereference. *)
+and s2_mut_call ctx env (e : expr) : bool =
+  Sla_error.is_rattle_compat ()
+  &&
+  match e.edesc with
+  | Method_call (recv, m, _) -> (
+      let rec tname = function
+        | Some (Struct_ty n) | Some (Enum_ty n) -> Some n
+        | Some (Ref_ty t) | Some (Mut_ref_ty t) | Some (Box_ty t) ->
+            tname (Some t)
+        | _ -> None
+      in
+      match tname (static_ty ctx env recv) with
+      | Some n -> (
+          match Hashtbl.find_opt ctx.methods (n, m) with
+          | Some (mf, Self_mut) -> (
+              match mf.ret_ty with Mut_ref_ty _ -> true | _ -> false)
+          | _ -> false)
+      | None -> false)
+  | _ -> false
+
 and resolve_place ctx env (e : expr) : string * ty * string option =
   (* A place rooted at a top-level const (unit 17 array
      consts included) is not writable: consts are immutable,
@@ -32774,6 +32965,10 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                       | _ ->
                           let (home, _) = aggregate_home ctx env base in
                           (addr_of ctx home off, fty, None))
+                 | Method_call _ when s2_mut_call ctx env base ->
+                     let (opnd, _) = lower_expr ctx env ~expected:None base in
+                     let (ptr, _mat) = ptr_reg_of ctx opnd in
+                     (addr_of ctx ptr off, fty, None)
                  | _ ->
                      let (home, _) = aggregate_home ctx env base in
                      (addr_of ctx home off, fty, None)))
@@ -35210,6 +35405,10 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                  (* slabob r9r: [v.at_mut(i).field = x] -- the
                     borrow word addresses the element place. *)
                  rooted recv
+             | Method_call _ when s2_mut_call ctx env p ->
+                 (* S-2: [self.get_mut(i).f = x] writes through the
+                    receiver-derived borrow word *)
+                 true
              | _ -> false
            in
            if not (rooted place) then
@@ -35491,11 +35690,22 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            release_for_return ctx env (Some e);
            emit_terminator ctx
              (Printf.sprintf "return %s" (operand_text opnd))
-       | Some _, Mut_ref_ty _ ->
-           err s.sspan
-             "&mut return values are frozen (the unified &mut \
-              rule: &mut is parameter-only and never escapes \
-              the call)"
+       | Some e, Mut_ref_ty elem ->
+           (* S-2: compat-only &mut-self return downgrade *)
+           check_mut_self_return ctx s.sspan e;
+           let (opnd, ty) =
+             lower_expr ctx env ~expected:(Some (Mut_ref_ty elem)) e
+           in
+           (match ty with
+            | Mut_ref_ty t when t = elem -> ()
+            | _ ->
+                err s.sspan
+                  (Printf.sprintf
+                     "return value has type %s, expected &mut %s"
+                     (ty_name ty) (ty_name elem)));
+           release_for_return ctx env (Some e);
+           emit_terminator ctx
+             (Printf.sprintf "return %s" (operand_text opnd))
        | Some e, (Rc_ty (kind, _) as ret) ->
            let (opnd, ty) = lower_expr ctx env ~expected:(Some ret) e in
            if ty <> ret then
@@ -36491,6 +36701,16 @@ let lower_func_body ctx (f : func_decl) =
                   return &[u8][%s] in v1, not a borrow of \
                   another type)"
                  (display_fname f.fname) origin)));
+  (* S-2: a &mut wrapped in a returned aggregate is frozen in
+     both modes (only a bare &mut-self return is downgraded). *)
+  if ty_wraps_mut_ref ctx f.ret_ty then
+    err f.fspan
+      (Printf.sprintf
+         "&mut return values are frozen: '%s' returns %s, which \
+          wraps a &mut (struct/tuple/enum/Option payload or \
+          container element); wrapped &mut returns stay rejected \
+          in native and rattle-compat SLA (S-2)"
+         (display_fname f.fname) (ty_name f.ret_ty));
   (match f.ret_ty with
    | Prim t -> check_lowerable_ty f.fspan t
    | Raw_ptr -> ()
@@ -36529,11 +36749,26 @@ let lower_func_body ctx (f : func_decl) =
            (never_call
               (Hashtbl.fold (fun _ g acc -> g :: acc) ctx.sigs []))
            f No_self
-   | Mut_ref_ty _ ->
-       err f.fspan
-         "&mut return values are frozen (the unified &mut \
-          rule: &mut is parameter-only and never escapes the \
-          call)"
+   | Mut_ref_ty _ -> (
+       match mut_self_return_downgrade f with
+       | Some _ ->
+           (* S-2 (ruling 2026-12-30): compat-only downgrade; the
+              provenance of every returned value is checked at
+              its return site (check_mut_self_return). *)
+           Sla_error.warn f.fspan
+             (Printf.sprintf
+                "&mut return from the &mut self receiver of '%s' \
+                 is downgraded in the rattle-compat layer \
+                 (downgrade S-2: the returned &mut must derive \
+                 from self; its exclusivity/lifetime against the \
+                 caller's receiver borrow is not modelled; native \
+                 SLA keeps the &mut return freeze)"
+                (display_fname f.fname))
+       | None ->
+           err f.fspan
+             "&mut return values are frozen (the unified &mut \
+              rule: &mut is parameter-only and never escapes the \
+              call)")
    | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ -> err f.fspan "internal: generic type was not monomorphized");
   List.iter
     (fun (p0 : param) ->
@@ -36678,7 +36913,7 @@ let lower_func_body ctx (f : func_decl) =
     | Raw_ptr -> "ptr"
     | Box_ty _ | Refcell_ty _ -> "ptr"
     | Rc_ty _ -> "ptr"
-    | Ref_ty _ -> "ptr"
+    | Ref_ty _ | Mut_ref_ty _ -> "ptr"
     | Prim t -> prim_name t
     | Enum_ty n when f.is_extern && res_payloads_ty ctx n <> None ->
         (* A fallible extern prototype declares its [T!]
@@ -37154,6 +37389,22 @@ let lower_func_body ctx (f : func_decl) =
                err t.espan
                  (Printf.sprintf
                     "function tail has type %s, expected &%s"
+                    (ty_name ty) (ty_name elem)));
+          release_for_return ctx env' (Some t);
+          emit_terminator ctx
+            (Printf.sprintf "return %s" (operand_text opnd))
+      | Some t, Mut_ref_ty elem ->
+          (* S-2: compat-only &mut-self return downgrade *)
+          check_mut_self_return ctx t.espan t;
+          let (opnd, ty) =
+            lower_expr ctx env' ~expected:(Some (Mut_ref_ty elem)) t
+          in
+          (match ty with
+           | Mut_ref_ty ty' when ty' = elem -> ()
+           | _ ->
+               err t.espan
+                 (Printf.sprintf
+                    "function tail has type %s, expected &mut %s"
                     (ty_name ty) (ty_name elem)));
           release_for_return ctx env' (Some t);
           emit_terminator ctx

@@ -1,0 +1,7 @@
+@rattle_compat;
+static mut G: i32 = 0;
+struct P { x: i32 }
+impl P {
+    fn glob(&mut self) -> &mut i32 { unsafe { &mut G } }
+}
+fn main() -> i32 { let mut p = P { x: 1 }; *p.glob() = 42; return p.x; }

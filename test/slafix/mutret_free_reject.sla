@@ -1,0 +1,4 @@
+@rattle_compat;
+struct P { x: i32 }
+fn x_of(p: &mut P) -> &mut i32 { &mut p.x }
+fn main() -> i32 { let mut p = P { x: 1 }; *x_of(&mut p) = 42; return p.x; }

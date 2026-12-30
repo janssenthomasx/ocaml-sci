@@ -92,6 +92,27 @@ CASES = {
     "box_str_owned_reject": (None, "ref argument passed to plain parameter"),
     "box_str_mut_borrow_reject": (None, "ref argument passed to plain parameter"),
     "box_nonstr_borrow_reject": (None, "expected a string"),
+    # S-2 (ruling 2026-12-30): compat-only &mut-self return downgrade
+    "mutret_self_field": (42, None),
+    "mutret_self_index": (42, None),
+    "mutret_self_branch": (42, None),
+    "mutret_self_forward": (42, None),
+    "mutret_self_generic": (42, None),
+    "mutret_native_reject": (None, "&mut return values are frozen"),
+    "mutret_param_reject": (None, "provenance is not provably"),
+    "mutret_mixed_reject": (None, "provenance is not provably"),
+    "mutret_alias_reject": (None, "provenance is not provably"),
+    "mutret_alias_pure_reject": (None, "provenance is not provably"),
+    "mutret_local_reject": (None, "provenance is not provably"),
+    "mutret_forward_other_reject": (None, "provenance is not provably"),
+    "mutret_closure_reject": (None, "provenance is not provably"),
+    "mutret_free_reject": (None, "&mut return values are frozen"),
+    "mutret_static_reject": (None, "undefined variable 'G'"),
+    "mutret_option_reject": (None, "wraps a &mut"),
+    "mutret_option_native_reject": (None, "wraps a &mut"),
+    "mutret_tuple_reject": (None, "wraps a &mut"),
+    "mutret_struct_reject": (None, "wraps a &mut"),
+    "mutret_vec_reject": (None, "wraps a &mut"),
 }
 
 
@@ -99,6 +120,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=pathlib.Path,
                         default=ROOT / "_build/default/bin/main.exe")
+    parser.add_argument("--run-prefix", default="",
+                        help="wrapper for running x86-64 outputs on a "
+                             "non-x86 host, e.g. qemu-x86_64")
     parser.add_argument("cases", nargs="*", choices=list(CASES))
     args = parser.parse_args()
     failed = 0
@@ -118,10 +142,15 @@ def main():
                 ok = False
                 evidence = f"compile={result.returncode}"
             else:
-                run = subprocess.run([str(binary)], capture_output=True,
+                run = subprocess.run(args.run_prefix.split() + [str(binary)], capture_output=True,
                                       text=True, encoding="utf-8", timeout=10)
                 ok = (run.returncode == expected and run.stdout == ""
                       and run.stderr == "")
+                if name.startswith("mutret_self_"):
+                    # the downgrade must be explicit, with file:line
+                    marker = f"warning: {source}:"
+                    ok = ok and marker in result.stderr and \
+                        "downgrade S-2" in result.stderr
                 evidence = (f"native exit={run.returncode}, expected={expected}, "
                             f"stdout={run.stdout!r}, stderr={run.stderr!r}")
             print(f"{'PASS' if ok else 'FAIL'} {name}: {evidence}", flush=True)
